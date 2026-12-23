@@ -173,14 +173,37 @@ pub enum RuntimeWake {
     WorkflowResult,
 }
 
-/// Whether `prompt` is one Risso writes to start a turn of its own: a wake,
-/// a goal's next step, an interaction's continuation, a finished workflow's
-/// result. Such a turn keeps what the last one read, live and after a
-/// reload alike. A person who types one only gets more confirmations.
+/// Whether Risso wrote `prompt`: to start a turn of its own (a wake, a
+/// goal's next step, an interaction's continuation, a finished workflow's
+/// result), or as context it pins to the conversation (see
+/// [`pinned_by_risso`]). Such a turn keeps what the last one read, live and
+/// after a reload alike. A person who types one only gets more
+/// confirmations. Messages saved before Risso recorded who wrote them are
+/// told by this text.
 pub(crate) fn written_by_risso(prompt: &str) -> bool {
     runtime_wake_for_prompt(prompt).is_some()
-        || prompt.starts_with("[Goal continuation #")
+        || is_goal_continuation(prompt)
         || prompt.starts_with("[Interaction continuation]\n")
+        || pinned_by_risso(prompt)
+}
+
+/// Whether `prompt` is the one Risso writes for a goal's next step.
+pub(crate) fn is_goal_continuation(prompt: &str) -> bool {
+    prompt.starts_with("[Goal continuation #")
+}
+
+/// The first line of the context `/remember` pins to the conversation.
+pub const REMEMBERED_NOTE_HEADER: &str = "[Pinned remembered note]\n";
+
+/// Whether `text` is context Risso pins to a conversation as a user
+/// message, outside a turn's prompt: a remembered note, the context of a
+/// delegated agent (a recurring task's among it), a skill's instructions,
+/// the request to end a read-only investigation.
+fn pinned_by_risso(text: &str) -> bool {
+    text.starts_with(REMEMBERED_NOTE_HEADER)
+        || crate::agent_continuation::is_delegated_child_context(text)
+        || text.starts_with(orca_core::conversation::SKILL_INVOCATION_PREFIX)
+        || text == crate::investigation_convergence::FINAL_REPORT_PROMPT
 }
 
 /// Why Risso started the turn whose prompt is `text`, when nobody typed it
@@ -12189,6 +12212,7 @@ fn bootstrap_recorded_surface(
     // A crash between a rewind's record and its surface batch, or a file an
     // older version rewound, still shows what the rewind removed. Opening the
     // conversation does not depend on it: the rows stay if this fails.
+    let mut unended_backtrack = None;
     if bootstrap_state.holds_rewind
         && let Err(error) = crate::rewind_view::cut_rewound_items(
             &mut coordinator,
@@ -12196,13 +12220,14 @@ fn bootstrap_recorded_surface(
             &host_incarnation,
         )
     {
-        // An end that did not commit leaves the operation open until the
-        // next open: no actor runs yet to try it again.
         tracing::warn!(
             error = %error.error,
             unended = error.unended.is_some(),
             "a reopened conversation keeps rewound messages in view"
         );
+        // An end that did not commit goes to the thread's actor once it
+        // runs, as after Esc, so the operation does not hold the next turn.
+        unended_backtrack = error.unended;
     }
     reconcile_main_session_task_mirrors_on_start(thread, coordinator.state().snapshot());
     hydrate_session_pinned_context_from_surface(
@@ -12236,7 +12261,7 @@ fn bootstrap_recorded_surface(
     interactions.extend(recovered_permission_interactions);
     interactions.extend(recovered_continuation_interactions);
     let coordinator = coordinator.map_ledger(surface::RuntimeSurfaceCommitLedger::Recorded);
-    bind_runtime_surface(
+    let (handle, mut resident) = bind_runtime_surface(
         coordinator,
         host_incarnation,
         command_tx,
@@ -12247,7 +12272,17 @@ fn bootstrap_recorded_surface(
         cold_recovery_owners,
         cold_recovery_permission_owners,
         continuation_turn_owners,
-    )
+    )?;
+    match unended_backtrack.map(later_backtrack_end) {
+        Some(LaterBacktrackEnd::Repair(repair)) => {
+            resident.commit.prepare_admission_repair(*repair);
+        }
+        Some(LaterBacktrackEnd::Terminal(terminal)) => {
+            resident.commit.prepare_admission_terminal(*terminal);
+        }
+        None => {}
+    }
+    Ok((handle, resident))
 }
 
 fn bootstrap_ephemeral_surface(
@@ -12402,6 +12437,78 @@ fn bind_runtime_surface(
             commit: SurfaceCommitController::new(terminals),
         },
     ))
+}
+
+/// What the thread's actor tries again later for the end of a Backtrack
+/// operation that did not commit: its stop and Terminal, or its Terminal.
+enum LaterBacktrackEnd {
+    Repair(Box<PendingSurfaceAdmissionRepair>),
+    Terminal(Box<PendingSurfaceAdmissionTerminal>),
+}
+
+/// Hands the end of a Backtrack operation that did not commit to the
+/// actor's admission repair, as for a turn whose admission failed.
+fn later_backtrack_end(unended: Box<crate::rewind_view::UnendedBacktrack>) -> LaterBacktrackEnd {
+    let crate::rewind_view::UnendedBacktrack {
+        fence,
+        request_id,
+        finalize_intent_id,
+        terminal_commit_id,
+        terminal,
+        batch,
+        stopped,
+    } = *unended;
+    let retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+    if !stopped {
+        return LaterBacktrackEnd::Repair(Box::new(PendingSurfaceAdmissionRepair {
+            fence,
+            batch,
+            original_request_id: request_id,
+            finalize_intent_id,
+            terminal_commit_id,
+            terminal,
+            legacy_completion: None,
+            legacy_terminal: None,
+            goal_recovery_owned: false,
+            retry_at,
+        }));
+    }
+    let operation_id = fence.operation_id.clone();
+    let repair = surface::RetryFinalizationToken::new(
+        request_id,
+        fence.thread_id,
+        operation_id.clone(),
+        finalize_intent_id.clone(),
+        terminal_commit_id.clone(),
+        fence.thread_owner_epoch,
+        batch.batch_digest,
+    );
+    let value = surface::OperationTerminalAtCursor {
+        operation_id: operation_id.clone(),
+        terminal,
+        completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+            "a backtrack runs no tools and has no verifier",
+        ),
+        cursor: batch.cursor_after.clone(),
+        commit_class: batch.commit_class.clone(),
+        batch_digest: batch.batch_digest,
+    };
+    LaterBacktrackEnd::Terminal(Box::new(PendingSurfaceAdmissionTerminal {
+        pending: PendingSurfaceTerminalCommit {
+            batch,
+            value,
+            failure: surface::WaitOperationTerminalResult::TerminalCommitFailure {
+                operation_id,
+                finalize_intent_id,
+                commit_id: terminal_commit_id,
+                repair,
+            },
+            legacy_completion: None,
+            legacy_terminal: None,
+        },
+        goal_recovery_owned: false,
+        retry_at,
+    }))
 }
 
 fn hydrate_session_pinned_context_from_surface(
@@ -19944,12 +20051,21 @@ impl ThreadActor {
                                 .is_some_and(|resident| {
                                     !resident.capability.transitions_empty()
                                 });
+                            let has_admission_recovery = |actor: &Self| {
+                                actor
+                                    .resident_surface
+                                    .0
+                                    .as_ref()
+                                    .is_some_and(|resident| resident.commit.has_admission_recovery())
+                            };
+                            let bounded_admission_recovery = has_admission_recovery(&self);
                             let bounded_surface_recovery = bounded_goal_recovery
                                 || bounded_workflow_recovery
                                 || bounded_provider_transfer_recovery
                                 || bounded_background_control_recovery
                                 || bounded_task_ownership_recovery
-                                || bounded_capability_transition_recovery;
+                                || bounded_capability_transition_recovery
+                                || bounded_admission_recovery;
                             let goal_recovery_operation_id =
                                 self.pending_goal_completion_recovery_operation_id();
                             let cold_goal_handoff = bounded_goal_recovery
@@ -19990,12 +20106,18 @@ impl ThreadActor {
                                 .is_some_and(|resident| {
                                     !resident.capability.transitions_empty()
                                 });
+                            // The end of an operation whose admission failed
+                            // (a Backtrack's, say) that keeps failing stays
+                            // for the next open, as the others do.
+                            let admission_recovery_still_pending =
+                                bounded_admission_recovery && has_admission_recovery(&self);
                             if goal_recovery_still_pending
                                 || workflow_recovery_still_pending
                                 || provider_transfer_still_pending
                                 || background_control_still_pending
                                 || task_ownership_still_pending
                                 || capability_transition_still_pending
+                                || admission_recovery_still_pending
                             {
                                 if let Some(operation_id) = goal_recovery_operation_id {
                                     for waiter in self
@@ -20042,7 +20164,18 @@ impl ThreadActor {
                                 let background_control_operation_ids = self
                                     .background_controller
                                     .pending_control_operation_ids();
-                                for operation_id in background_control_operation_ids {
+                                let admission_recovery_operation_ids =
+                                    if admission_recovery_still_pending {
+                                        self.resident_surface
+                                            .commit
+                                            .admission_recovery_operation_ids()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                for operation_id in background_control_operation_ids
+                                    .into_iter()
+                                    .chain(admission_recovery_operation_ids)
+                                {
                                     for waiter in self
                                         .resident_surface
                                         .commit
@@ -20068,6 +20201,9 @@ impl ThreadActor {
                                             .to_string()
                                     } else if workflow_recovery_still_pending {
                                         "typed workflow completion recovery was retained for cold restart"
+                                            .to_string()
+                                    } else if admission_recovery_still_pending {
+                                        "typed admission repair was retained for cold restart"
                                             .to_string()
                                     } else {
                                         "typed Goal completion recovery was retained for cold restart"
@@ -21032,10 +21168,6 @@ impl ThreadActor {
         }
     }
 
-    /// Takes what a rewind or Esc removed out of the surface's view, before
-    /// the reply lets a client read the surface again: the items of the turns
-    /// the saved rewinds removed (see `crate::rewind_view`). A conversation
-    /// saved nowhere has no surface to cut.
     /// Refuses a rewind that would take back, or cut before, a message of
     /// a turn that still runs in the background: that turn goes on writing
     /// into the conversation.
@@ -21045,6 +21177,16 @@ impl ThreadActor {
         mode: orca_core::rewind::RewindMode,
     ) -> Result<(), RuntimeHostError> {
         let Some(resident) = self.resident_surface.0.as_ref() else {
+            let a_turn_runs_in_the_background = self
+                .background_controller
+                .tasks()
+                .any(|task| task.provider().is_some());
+            if crate::rewind_background::cuts_without_a_surface(a_turn_runs_in_the_background, mode)
+            {
+                return Err(RuntimeHostError::RewindFailed {
+                    message: crate::rewind_background::A_TURN_STILL_RUNS.to_string(),
+                });
+            }
             return Ok(());
         };
         let saved = self
@@ -21067,6 +21209,10 @@ impl ThreadActor {
         }
     }
 
+    /// Takes what a rewind or Esc removed out of the surface's view, before
+    /// the reply lets a client read the surface again: the items of the turns
+    /// the saved rewinds removed (see `crate::rewind_view`). A conversation
+    /// saved nowhere has no surface to cut.
     fn cut_rewound_surface_items(&mut self) {
         let Some(path) = self
             .state
@@ -21095,70 +21241,17 @@ impl ThreadActor {
     /// Tries again later the end of a Backtrack operation that did not
     /// commit, as for a turn whose admission failed, so the operation does
     /// not hold the next turn.
-    fn end_backtrack_later(&mut self, unended: crate::rewind_view::UnendedBacktrack) {
-        let crate::rewind_view::UnendedBacktrack {
-            fence,
-            request_id,
-            finalize_intent_id,
-            terminal_commit_id,
-            terminal,
-            batch,
-            stopped,
-        } = unended;
-        let retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
-        if !stopped {
-            self.resident_surface
-                .commit
-                .prepare_admission_repair(PendingSurfaceAdmissionRepair {
-                    fence,
-                    batch,
-                    original_request_id: request_id,
-                    finalize_intent_id,
-                    terminal_commit_id,
-                    terminal,
-                    legacy_completion: None,
-                    legacy_terminal: None,
-                    goal_recovery_owned: false,
-                    retry_at,
-                });
-            return;
+    fn end_backtrack_later(&mut self, unended: Box<crate::rewind_view::UnendedBacktrack>) {
+        match later_backtrack_end(unended) {
+            LaterBacktrackEnd::Repair(repair) => {
+                self.resident_surface
+                    .commit
+                    .prepare_admission_repair(*repair);
+            }
+            LaterBacktrackEnd::Terminal(terminal) => {
+                self.cache_surface_admission_terminal_failure(*terminal);
+            }
         }
-        let operation_id = fence.operation_id.clone();
-        let repair = surface::RetryFinalizationToken::new(
-            request_id,
-            fence.thread_id,
-            operation_id.clone(),
-            finalize_intent_id.clone(),
-            terminal_commit_id.clone(),
-            fence.thread_owner_epoch,
-            batch.batch_digest.clone(),
-        );
-        let value = surface::OperationTerminalAtCursor {
-            operation_id: operation_id.clone(),
-            terminal,
-            completion_proof: surface::SurfaceOperationCompletionProof::unverified(
-                "a backtrack runs no tools and has no verifier",
-            ),
-            cursor: batch.cursor_after.clone(),
-            commit_class: batch.commit_class.clone(),
-            batch_digest: batch.batch_digest.clone(),
-        };
-        self.cache_surface_admission_terminal_failure(PendingSurfaceAdmissionTerminal {
-            pending: PendingSurfaceTerminalCommit {
-                batch,
-                value,
-                failure: surface::WaitOperationTerminalResult::TerminalCommitFailure {
-                    operation_id,
-                    finalize_intent_id,
-                    commit_id: terminal_commit_id,
-                    repair,
-                },
-                legacy_completion: None,
-                legacy_terminal: None,
-            },
-            goal_recovery_owned: false,
-            retry_at,
-        });
     }
 
     /// Publish a stream-only runtime event produced by an idle command.

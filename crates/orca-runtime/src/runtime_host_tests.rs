@@ -1065,7 +1065,7 @@ impl surface::SurfaceCommitLedger for StepFailingLedger {
         batch: &surface::SurfaceCommitBatch,
     ) -> Result<surface::SurfaceBatchReceipt, surface::SurfaceLedgerError> {
         if self.batches.last() != Some(&batch.batch_digest) {
-            self.batches.push(batch.batch_digest.clone());
+            self.batches.push(batch.batch_digest);
         }
         if self.batches.len() == self.step + 1 && !self.tries.is_empty() {
             match self.tries.remove(0) {
@@ -1113,24 +1113,52 @@ fn surface_item_ids(snapshot: &surface::SurfaceSnapshot) -> Vec<surface::Surface
 }
 
 /// Commits the end of a Backtrack operation that did not commit, as the
-/// thread's actor does when it tries again: the stop if it is left, then the
-/// terminal.
+/// thread's actor does when it tries again (see
+/// `retry_surface_admission_repair`): it tries every so often until the end
+/// commits.
 fn end_backtrack_as_the_actor_does<L: surface::SurfaceCommitLedger>(
     coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
     unended: &crate::rewind_view::UnendedBacktrack,
 ) {
+    let mut tries = Vec::new();
+    for _ in 0..4 * SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+        match try_to_end_backtrack(coordinator, unended) {
+            Ok(()) => return,
+            Err(error) => tries.push(error),
+        }
+    }
+    panic!("the end never commits: {tries:?}");
+}
+
+/// One try of the actor at a Backtrack operation's end: the stop if it is
+/// left, built on the surface as it is now, then the terminal.
+fn try_to_end_backtrack<L: surface::SurfaceCommitLedger>(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
+    unended: &crate::rewind_view::UnendedBacktrack,
+) -> Result<(), surface::SurfaceCommitError> {
     let operation_id = unended.fence.operation_id.clone();
     let terminal = if unended.stopped {
         unended.batch.clone()
     } else {
-        coordinator
-            .commit_live_generation_stop_disposition_batch(
+        let crate::rewind_view::BacktrackRetry::End { stop, terminal } =
+            crate::rewind_view::retry_backtrack_end(
+                coordinator,
+                &unended.fence,
+                &unended.finalize_intent_id,
+                &unended.terminal_commit_id,
+                &unended.terminal,
+            )?
+        else {
+            panic!("the handed-over end is a Backtrack's");
+        };
+        if let Some(stop) = stop {
+            coordinator.commit_live_generation_stop_disposition_batch(
                 unended.fence.clone(),
                 operation_id.clone(),
                 unended.finalize_intent_id.clone(),
-                &unended.batch,
-            )
-            .expect("the stop commits later");
+                &stop,
+            )?;
+        }
         runtime_surface_event_batch(
             coordinator.state().snapshot(),
             vec![(
@@ -1141,7 +1169,7 @@ fn end_backtrack_as_the_actor_does<L: surface::SurfaceCommitLedger>(
                     record: surface::OperationTerminalRecord {
                         operation_id: operation_id.clone(),
                         finalize_intent_id: unended.finalize_intent_id.clone(),
-                        terminal: unended.terminal.clone(),
+                        terminal,
                         usage: surface::UsageTotals::default(),
                         source_diagnostic_digest: None,
                         settlement_receipts: Vec::new(),
@@ -1155,9 +1183,12 @@ fn end_backtrack_as_the_actor_does<L: surface::SurfaceCommitLedger>(
             Some(unended.terminal_commit_id.clone()),
         )
     };
-    coordinator
-        .commit_finalizer_batch(operation_id, unended.finalize_intent_id.clone(), &terminal)
-        .expect("the terminal commits later");
+    coordinator.commit_finalizer_batch(
+        operation_id,
+        unended.finalize_intent_id.clone(),
+        &terminal,
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -1168,16 +1199,28 @@ fn a_backtrack_retries_each_commit_and_always_ends() {
     // The Backtrack operation commits, in order: its start, its generation's
     // start, the removals, its generation's stop and its end.
     let steps = 5;
+    // A batch that reached the ledger in part (or was not checkpointed) holds
+    // every later commit until it is completed: it is completed before the
+    // operation's end, and when that fails too, by the actor with the end.
     let cases = [
         vec![TryFailure::Append],
         vec![TryFailure::Partial],
         vec![TryFailure::Checkpoint],
         vec![TryFailure::Partial, TryFailure::Checkpoint],
         vec![TryFailure::Append; attempts],
+        vec![TryFailure::Partial; attempts],
+        vec![TryFailure::Checkpoint; attempts],
+        vec![TryFailure::Partial; 2 * attempts],
+        vec![TryFailure::Checkpoint; 2 * attempts],
     ];
     for step in 0..steps {
         for tries in &cases {
             let case = format!("step {step}, {tries:?}");
+            let absorbed = tries.len() < attempts;
+            let outlasts_the_completion = tries.len() >= 2 * attempts;
+            // The end did not commit in its tries, or a batch left in part
+            // could not be completed before it.
+            let handed_over = !absorbed && (step >= 3 || outlasts_the_completion);
             let raw_thread_id = uuid::Uuid::now_v7();
             let thread_id =
                 surface::SurfaceThreadId::try_from_bytes(*raw_thread_id.as_bytes()).unwrap();
@@ -1228,7 +1271,7 @@ fn a_backtrack_retries_each_commit_and_always_ends() {
                 crate::rewind_view::cut_items(&mut coordinator, items.clone(), &host_incarnation);
 
             // A failure the tries absorb changes nothing.
-            if tries.len() < attempts {
+            if absorbed {
                 assert_eq!(cut.as_ref().ok(), Some(&items.len()), "{case}: {cut:?}");
                 assert!(
                     surface_item_ids(coordinator.state().snapshot()).is_empty(),
@@ -1243,7 +1286,7 @@ fn a_backtrack_retries_each_commit_and_always_ends() {
                 .and_then(|failure| failure.unended.as_ref());
             assert_eq!(
                 unended.map(|unended| unended.stopped),
-                (tries.len() == attempts && step >= 3).then_some(step == 4),
+                handed_over.then_some(step == 4),
                 "{case}: {cut:?}"
             );
             if let Some(unended) = unended {
@@ -1265,7 +1308,7 @@ fn a_backtrack_retries_each_commit_and_always_ends() {
             );
             if let Some(ended) = snapshot.operation_history.last() {
                 // An end committed later is the success the operation chose.
-                let failed = cut.is_err() && !(tries.len() == attempts && step >= 3);
+                let failed = !absorbed && step < 3;
                 assert_eq!(
                     matches!(
                         ended.terminal.as_ref().map(|record| &record.terminal),
@@ -1387,6 +1430,235 @@ fn an_esc_whose_backtrack_cannot_end_at_once_holds_no_later_turn() {
     assert_eq!(user_items(), 1, "the second turn is cut");
     assert!(run("third"));
     assert_eq!(user_items(), 2, "the first and third turns stay");
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// Runs one turn on the surface and tells whether it succeeded.
+fn surface_turn_succeeds(attachment: &surface::FreshSurfaceAttachment, prompt: &str) -> bool {
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
+            )
+            .unwrap_or_else(|error| panic!("reserve {prompt}: {error:?}")),
+    );
+    committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                reserved.operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .unwrap_or_else(|error| panic!("admit {prompt}: {error:?}")),
+    );
+    match attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+        .expect("wait turn terminal")
+    {
+        surface::WaitOperationTerminalResult::Terminal { value } => {
+            matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+        }
+        _ => false,
+    }
+}
+
+/// The person's messages on the thread's surface.
+fn surface_user_items(thread: &RuntimeThreadHandle) -> usize {
+    fresh_surface_attachment(&thread.surface())
+        .baseline
+        .snapshot
+        .items
+        .iter()
+        .filter(|item| matches!(item, surface::SurfaceItem::UserMessage { .. }))
+        .count()
+}
+
+/// How the last Backtrack operation on the surface ended, once it did.
+fn ended_backtrack(snapshot: &surface::SurfaceSnapshot) -> Option<surface::OperationTerminal> {
+    snapshot
+        .operation_history
+        .iter()
+        .rev()
+        .find(|operation| {
+            matches!(
+                operation.intent.kind,
+                surface::OperationKind::Backtrack { .. }
+            )
+        })
+        .and_then(|operation| operation.terminal.as_ref())
+        .map(|record| record.terminal.clone())
+}
+
+#[test]
+fn quitting_while_a_backtrack_cannot_end_returns_promptly() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a backtrack that cannot end",
+        )
+        .expect("start recorded runtime thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "first"));
+    assert!(surface_turn_succeeds(&attachment, "second"));
+
+    // Every try of the end of Esc's Backtrack operation fails, for as long
+    // as the test runs.
+    surface::JsonlSurfaceCommitLedger::inject_admission_repair_append_failures(
+        transcript_path.clone(),
+        usize::MAX,
+    );
+    assert_eq!(
+        thread
+            .backtrack_last_user()
+            .expect("Esc")
+            .map(|prompt| prompt.text),
+        Some("second".to_string())
+    );
+
+    let (quit_tx, quit_rx) = std::sync::mpsc::channel();
+    let quitting = std::thread::spawn(move || {
+        let started = Instant::now();
+        let quit = host.shutdown();
+        let _ = quit_tx.send(started.elapsed());
+        quit
+    });
+    let waited = quit_rx.recv_timeout(Duration::from_secs(10));
+    // Let a quit that hangs end, so the test does not.
+    surface::JsonlSurfaceCommitLedger::clear_admission_repair_append_failures(
+        transcript_path.clone(),
+    );
+    let quit = quitting.join().expect("quit");
+    let waited = waited.expect("quitting returns while the end keeps failing");
+    assert!(waited < Duration::from_secs(5), "quitting took {waited:?}");
+    // The end stays for the next open, as other recoveries that keep
+    // failing do, and quitting says so.
+    assert!(
+        matches!(
+            &quit,
+            Err(RuntimeHostError::ThreadStartFailed { message })
+                if message == "typed admission repair was retained for cold restart"
+        ),
+        "{quit:?}"
+    );
+
+    // The next open ends the operation, and the next turn runs.
+    let host = RuntimeHost::start().expect("start runtime host again");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "a backtrack that cannot end",
+        )
+        .expect("open the conversation again");
+    let snapshot = fresh_surface_attachment(&thread.surface())
+        .baseline
+        .snapshot;
+    assert!(
+        snapshot.foreground_operation.is_none() && snapshot.queued_operations.is_empty(),
+        "{:?}",
+        snapshot.foreground_operation
+    );
+    assert!(ended_backtrack(&snapshot).is_some());
+    assert_eq!(surface_user_items(&thread), 1, "the second turn is cut");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "third"));
+    host.shutdown().expect("shutdown runtime host");
+}
+
+#[test]
+fn a_backtrack_that_cannot_end_as_the_conversation_opens_holds_no_later_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a backtrack ended after the open",
+        )
+        .expect("start recorded runtime thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "first"));
+    assert!(surface_turn_succeeds(&attachment, "second"));
+
+    // Esc saves its rewind, but no try of the removal commits: the rows stay
+    // until the conversation opens again.
+    surface::JsonlSurfaceCommitLedger::inject_item_removal_append_failures(
+        transcript_path.clone(),
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    assert_eq!(
+        thread
+            .backtrack_last_user()
+            .expect("Esc")
+            .map(|prompt| prompt.text),
+        Some("second".to_string())
+    );
+    surface::JsonlSurfaceCommitLedger::clear_item_removal_append_failures(transcript_path.clone());
+    assert!(matches!(
+        ended_backtrack(
+            &fresh_surface_attachment(&thread.surface())
+                .baseline
+                .snapshot
+        ),
+        Some(surface::OperationTerminal::Failed { .. })
+    ));
+    assert_eq!(surface_user_items(&thread), 2);
+    drop(attachment);
+    drop(thread);
+    host.shutdown().expect("shutdown runtime host");
+
+    // Opening it again cuts the rows, and no try of that cut's end commits.
+    surface::JsonlSurfaceCommitLedger::inject_admission_repair_append_failures(
+        transcript_path.clone(),
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    let host = RuntimeHost::start().expect("start runtime host again");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "a backtrack ended after the open",
+        )
+        .expect("open the conversation again");
+    surface::JsonlSurfaceCommitLedger::clear_admission_repair_append_failures(
+        transcript_path.clone(),
+    );
+
+    // The actor ends that operation, and the next turn runs.
+    wait_for_kept_surface_effect(&thread, |snapshot| {
+        matches!(
+            ended_backtrack(snapshot),
+            Some(surface::OperationTerminal::Succeeded { .. })
+        )
+        .then_some(())
+    });
+    assert_eq!(surface_user_items(&thread), 1, "the second turn is cut");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "third"));
+    assert_eq!(
+        surface_user_items(&thread),
+        2,
+        "the first and third turns stay"
+    );
     host.shutdown().expect("shutdown runtime host");
 }
 

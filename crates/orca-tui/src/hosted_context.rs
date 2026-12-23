@@ -45,7 +45,11 @@ pub(crate) fn handle_hosted_context_action(
 ) {
     match action {
         HostedContextAction::Remember { scope, note } => {
-            let context = format!("[Pinned remembered note]\n{}", note.trim());
+            let context = format!(
+                "{}{}",
+                orca_runtime::runtime_host::REMEMBERED_NOTE_HEADER,
+                note.trim()
+            );
             let thread_was_missing = thread.is_none();
             if thread.is_none()
                 && let Err(error) = ensure_hosted_thread(
