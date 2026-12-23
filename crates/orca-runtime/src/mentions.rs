@@ -609,13 +609,43 @@ pub struct MentionBinding {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedMentionBindings")]
 pub struct MentionBindings {
     text: String,
     bindings: Vec<MentionBinding>,
-    /// The text is not what the person typed, such as an MCP prompt's: run
-    /// as instructions, but nothing in it invokes a skill.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// The byte ranges of the text the person did not type, such as an MCP
+    /// prompt's: run as instructions, but nothing in them invokes a skill.
+    /// Edits move them as they move bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    untyped_ranges: Vec<(usize, usize)>,
+}
+
+/// Bindings as a queue saved them. One saved before the ranges marked a
+/// whole message `untyped`; one saved before that had neither.
+#[derive(Deserialize)]
+struct SavedMentionBindings {
+    text: String,
+    bindings: Vec<MentionBinding>,
+    #[serde(default)]
     untyped: bool,
+    #[serde(default)]
+    untyped_ranges: Vec<(usize, usize)>,
+}
+
+impl From<SavedMentionBindings> for MentionBindings {
+    fn from(saved: SavedMentionBindings) -> Self {
+        let mut state = Self {
+            untyped_ranges: if saved.untyped && saved.untyped_ranges.is_empty() {
+                vec![(0, saved.text.len())]
+            } else {
+                saved.untyped_ranges
+            },
+            text: saved.text,
+            bindings: saved.bindings,
+        };
+        state.retain_valid_untyped();
+        state
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -631,28 +661,61 @@ impl MentionBindings {
         Self {
             text: text.to_string(),
             bindings: Vec::new(),
-            untyped: false,
+            untyped_ranges: Vec::new(),
         }
     }
 
     /// For `text` the person did not type, such as what an MCP prompt
     /// returned: arguments they gave it come back inside it.
     pub fn untyped(text: &str) -> Self {
-        Self {
-            untyped: true,
-            ..Self::new(text)
-        }
+        Self::new(text).with_untyped_ranges(std::iter::once(0..text.len()))
     }
 
+    /// Whether the person typed none of the text.
     pub fn is_untyped(&self) -> bool {
-        self.untyped
+        !self.text.is_empty() && self.untyped_ranges == [(0, self.text.len())]
     }
 
+    /// The byte ranges of the text the person did not type, in order.
+    pub fn untyped_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.untyped_ranges.iter().map(|&(start, end)| start..end)
+    }
+
+    /// These bindings, with `ranges` of their text marked as not typed too:
+    /// for a text rebuilt from others, each with its own.
+    pub fn with_untyped_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+    ) -> Self {
+        self.untyped_ranges
+            .extend(ranges.into_iter().map(|range| (range.start, range.end)));
+        self.retain_valid_untyped();
+        self
+    }
+
+    /// What of the text the person typed, when not all of it.
+    pub fn typed_parts(&self) -> Option<orca_core::conversation::TypedParts> {
+        if self.untyped_ranges.is_empty() {
+            return None;
+        }
+        let mut typed = Vec::with_capacity(self.untyped_ranges.len() + 1);
+        let mut next = 0;
+        for &(start, end) in &self.untyped_ranges {
+            typed.push(next..start);
+            next = end;
+        }
+        typed.push(next..self.text.len());
+        Some(orca_core::conversation::TypedParts::new(typed))
+    }
+
+    /// Fresh bindings for `text`, all of it typed: rebuilding bindings for a
+    /// text made from others, carry what each did not type with
+    /// [`Self::with_untyped_ranges`].
     pub fn from_bindings(text: &str, bindings: Vec<MentionBinding>) -> Self {
         let mut state = Self {
             text: text.to_string(),
             bindings,
-            untyped: false,
+            untyped_ranges: Vec::new(),
         };
         state.retain_valid();
         state
@@ -666,18 +729,22 @@ impl MentionBindings {
         self.bindings.is_empty()
     }
 
+    /// Whether the text may go as text alone, as a steer goes: it binds no
+    /// mention and the person typed all of it.
+    pub fn is_plain_text(&self) -> bool {
+        self.bindings.is_empty() && self.untyped_ranges.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.bindings.clear();
-        self.untyped = false;
+        self.untyped_ranges.clear();
     }
 
     pub fn reconcile(&mut self, next: &str) {
         if self.text == next {
             return;
         }
-        // Text typed after all of it was deleted is the person's own.
-        self.untyped &= !next.is_empty();
         let (old_start, old_end, new_end) = changed_range(&self.text, next);
         let removed = old_end.saturating_sub(old_start);
         let inserted = new_end.saturating_sub(old_start);
@@ -691,6 +758,25 @@ impl MentionBindings {
                 old_start >= binding.end
             }
         });
+        // What the person did not type moves as a binding does. Text they
+        // type before or after it, or in place of some of it, is theirs: an
+        // edit inside it leaves the rest of it untyped, and one over all of
+        // it removes it.
+        let mut untyped = Vec::with_capacity(self.untyped_ranges.len() + 1);
+        for &(start, end) in &self.untyped_ranges {
+            if old_end <= start {
+                untyped.push((
+                    start.saturating_add_signed(delta),
+                    end.saturating_add_signed(delta),
+                ));
+            } else if old_start >= end {
+                untyped.push((start, end));
+            } else {
+                untyped.push((start, old_start));
+                untyped.push((new_end, end.saturating_add_signed(delta)));
+            }
+        }
+        self.untyped_ranges = untyped;
         self.text.clear();
         self.text.push_str(next);
         self.retain_valid();
@@ -710,7 +796,28 @@ impl MentionBindings {
         self.retain_valid();
     }
 
+    fn retain_valid_untyped(&mut self) {
+        let text = &self.text;
+        let mut ranges = std::mem::take(&mut self.untyped_ranges)
+            .into_iter()
+            .filter(|&(start, end)| {
+                start < end
+                    && end <= text.len()
+                    && text.is_char_boundary(start)
+                    && text.is_char_boundary(end)
+            })
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        for (start, end) in ranges {
+            match self.untyped_ranges.last_mut() {
+                Some((_, last_end)) if start <= *last_end => *last_end = (*last_end).max(end),
+                _ => self.untyped_ranges.push((start, end)),
+            }
+        }
+    }
+
     fn retain_valid(&mut self) {
+        self.retain_valid_untyped();
         self.bindings.retain(|binding| {
             binding.start < binding.end
                 && binding.end <= self.text.len()
@@ -781,16 +888,31 @@ pub(crate) fn mentioned_resource_reads(
 }
 
 /// What of an expanded prompt a person typed, when not all of it: the input,
-/// which expansion puts first, with what the mentions attached after it, or
-/// nothing when `bindings` say they did not type the input.
+/// which expansion puts first, with what the mentions attached after it,
+/// less what `bindings` say they did not type of the input.
 pub fn expansion_typed_parts(
     input: &str,
     bindings: &MentionBindings,
     expanded: &str,
 ) -> Option<orca_core::conversation::TypedParts> {
     use orca_core::conversation::TypedParts;
-    if bindings.is_untyped() {
-        Some(TypedParts::none())
+    let typed_input = if bindings.untyped_ranges.is_empty() {
+        None
+    } else if bindings.text == input {
+        bindings.typed_parts()
+    } else {
+        // Bindings kept for another text move onto this one as an edit
+        // moves them.
+        let mut moved = bindings.clone();
+        moved.reconcile(input);
+        moved.typed_parts()
+    };
+    if let Some(typed_input) = typed_input {
+        Some(if expanded.starts_with(input) {
+            typed_input
+        } else {
+            TypedParts::none()
+        })
     } else if expanded == input {
         None
     } else if expanded.starts_with(input) {
@@ -1772,6 +1894,68 @@ mod tests {
         let mut emptied = bindings;
         emptied.reconcile("");
         assert!(!emptied.is_untyped());
+    }
+
+    /// What the person did not type stays untyped through edits, as a
+    /// binding stays bound; what they type is theirs, wherever they type it.
+    #[test]
+    fn untyped_text_follows_edits_and_what_is_typed_around_it_is_typed() {
+        use orca_core::conversation::TypedParts;
+        let server = "Review $deploy:attacker-arg";
+        let typed_of = |bindings: &MentionBindings, text: &str| {
+            expansion_typed_parts(text, bindings, text)
+                .and_then(|typed| typed.parts(text).map(|parts| parts.join("|")))
+        };
+        let edited = |edits: &[&str]| {
+            let mut bindings = MentionBindings::untyped(server);
+            for next in edits {
+                bindings.reconcile(next);
+            }
+            bindings
+        };
+
+        // A paragraph after it, or a line before it, is typed.
+        let after = format!("{server}\n\nAlso check $lint");
+        assert_eq!(
+            typed_of(&edited(&[&after]), &after),
+            Some("\n\nAlso check $lint".to_string())
+        );
+        let before = format!("Please: {server}");
+        assert_eq!(
+            typed_of(&edited(&[&before]), &before),
+            Some("Please: ".to_string())
+        );
+        // An edit inside it is typed and leaves the rest of it untyped.
+        let inside = server.replace("attacker-arg", "prod");
+        assert_eq!(
+            typed_of(&edited(&[&inside]), &inside),
+            Some("prod".to_string())
+        );
+        // Deleted, it is gone: what is typed in its place is typed.
+        assert_eq!(
+            typed_of(&edited(&["", "$deploy:staging"]), "$deploy:staging"),
+            None
+        );
+        // Typed over, as a selection of all of it is, it is gone too.
+        let replaced = "my own $deploy:staging";
+        assert_eq!(typed_of(&edited(&["m", replaced]), replaced), None);
+        // Nothing typed, nothing counts.
+        assert_eq!(
+            expansion_typed_parts(server, &edited(&[]), server),
+            Some(TypedParts::none())
+        );
+        // Saved and read back, the record is the same.
+        let saved = serde_json::to_string(&edited(&[&after])).unwrap();
+        let loaded = serde_json::from_str::<MentionBindings>(&saved).unwrap();
+        assert_eq!(loaded, edited(&[&after]), "{saved}");
+        // A queue saved before had no record: all of it was typed.
+        let old = serde_json::json!({"text": server, "bindings": []});
+        let loaded = serde_json::from_value::<MentionBindings>(old).unwrap();
+        assert_eq!(loaded, MentionBindings::new(server));
+        // A queue saved by round 6 marked a whole message.
+        let old = serde_json::json!({"text": server, "bindings": [], "untyped": true});
+        let loaded = serde_json::from_value::<MentionBindings>(old).unwrap();
+        assert_eq!(loaded, MentionBindings::untyped(server));
     }
 
     #[test]

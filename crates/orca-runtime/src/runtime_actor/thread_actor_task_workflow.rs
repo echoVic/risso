@@ -527,8 +527,14 @@ impl ThreadActor {
                 message: "typed provider task revision is invalid".to_string(),
             })?;
         let usage = surface_usage_totals(outcome.usage.unwrap_or_default());
-        let failure_message = surface::SafeDiagnosticText::try_new("background provider failed")
-            .expect("fixed diagnostic is bounded");
+        let failure_message = surface::SafeDiagnosticText::try_new(
+            if outcome.error.as_deref() == Some(TURN_THAT_CANNOT_PARK) {
+                TURN_THAT_CANNOT_PARK
+            } else {
+                "background provider failed"
+            },
+        )
+        .expect("fixed diagnostic is bounded");
         let approval_message =
             surface::SafeDiagnosticText::try_new("background provider requires approval")
                 .expect("fixed diagnostic is bounded");
@@ -725,7 +731,9 @@ impl ThreadActor {
                 task: surface::SurfaceTaskFence {
                     task_id: typed.task_id.clone(),
                     task_revision: next_task_revision,
-                    background_owner: Some(typed.fence.clone()),
+                    // None for a turn brought back to the foreground before
+                    // the model answered: it parks in the conversation.
+                    background_owner: task.background_fence.clone(),
                 },
                 mcp_definition_changed: change.is_some(),
                 mcp_definition_digest: change
@@ -877,12 +885,18 @@ impl ThreadActor {
                 )?;
             }
             let completion = if pending.background_approval.is_some() {
-                self.resident_surface
-                    .coordinator
-                    .commit_provider_background_suspend_batch(
-                        pending.typed.fence.clone(),
-                        &pending.completion_batch,
-                    )
+                if crate::background_turn::parking_refused_for_test(
+                    pending.typed.task_registry.session_id(),
+                ) {
+                    Err(surface::SurfaceCommitError::StalePublisherPermit)
+                } else {
+                    self.resident_surface
+                        .coordinator
+                        .commit_provider_background_suspend_batch(
+                            pending.typed.fence.clone(),
+                            &pending.completion_batch,
+                        )
+                }
             } else {
                 self.resident_surface
                     .coordinator
@@ -893,6 +907,18 @@ impl ThreadActor {
                         &pending.completion_batch,
                     )
             };
+            if pending.background_approval.is_some()
+                && matches!(
+                    completion,
+                    Err(surface::SurfaceCommitError::StalePublisherPermit)
+                )
+            {
+                // Prepared just now, at the cursor the surface is at, and
+                // under the permit the actor holds for as long as it lives:
+                // a rule refused to park the call, and will each time. The
+                // turn would run for good; it ends as failed instead.
+                return self.end_typed_provider_turn_that_cannot_park(pending);
+            }
             completion.map_err(|error| RuntimeHostError::ThreadStartFailed {
                 message: format!("failed to commit typed provider completion: {error:?}"),
             })?;
@@ -1155,6 +1181,44 @@ impl ThreadActor {
                 typed.task_id.as_str()
             );
         }
+    }
+
+    /// Ends as failed the turn `pending` would park, whose call the runtime
+    /// refuses to park: it says why, and is saved so, so that a resume does
+    /// not try to park the call again.
+    fn end_typed_provider_turn_that_cannot_park(
+        &mut self,
+        pending: &mut PendingTypedProviderCompletion,
+    ) -> Result<(), RuntimeHostError> {
+        let failed = {
+            let mut outcome = pending
+                .typed
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let outcome = outcome
+                .as_mut()
+                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
+                    message: "typed provider task outcome disappeared before completion"
+                        .to_string(),
+                })?;
+            outcome.status = RunStatus::Failed;
+            outcome.error = Some(TURN_THAT_CANNOT_PARK.to_string());
+            outcome.clone()
+        };
+        pending
+            .typed
+            .task_registry
+            .record_typed_provider_outcome(
+                pending.typed.task_id.as_str(),
+                durable_typed_provider_outcome(&failed),
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to persist the failed typed provider outcome: {error}"),
+            })?;
+        *pending =
+            self.prepare_typed_provider_completion(pending.typed.clone(), pending.shutdown_reason)?;
+        self.settle_typed_provider_completion(pending)
     }
 
     pub(super) fn retry_typed_provider_completion(

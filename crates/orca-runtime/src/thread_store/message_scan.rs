@@ -369,7 +369,7 @@ impl FoldedMessage for Slot {
         self.system
     }
 
-    fn rewind_summary(_summary: &str, _pinned: bool) -> Self {
+    fn rewind_summary(_summary: &str, _pinned: bool, _replaced: Vec<Self>) -> Self {
         Self {
             system: true,
             ..Self::default()

@@ -35,6 +35,32 @@ pub(super) fn confirm_parked_mcp_definition(
     }
 }
 
+/// Whether the Allow given for the parked call `tool` still stands: an MCP
+/// tool's definition says what kind of call a call to it is, a read or a
+/// write, and the definition may have changed, and the change been
+/// accepted, since the call parked. The Allow was given for the call as it
+/// parked, by the person or by the mode for that kind of call; a call the
+/// tool makes another kind of call now goes through the approval gate
+/// again, which decides with what the tool is now. Any other call stands:
+/// its tool does not change while it waits.
+pub(super) fn parked_call_is_still_the_call_allowed(
+    registry: &orca_mcp::McpRegistry,
+    tool: &surface::SurfaceToolRequest,
+) -> bool {
+    let name = tool.name.as_str();
+    if !name.starts_with("mcp__") {
+        return true;
+    }
+    // A tool its server has not listed yet asks again once it is listed,
+    // if its definition changed.
+    orca_tools::registry::tool_registry_with_mcp_and_external(Some(registry), &[])
+        .resolve(name)
+        .is_none_or(|resolved| {
+            crate::runtime_host::surface_tool_action(resolved.spec.capabilities.action_kind())
+                == tool.action
+        })
+}
+
 enum DetachedPermissionAdmissionError {
     Deferred(String),
     Denied(String),
@@ -3729,6 +3755,7 @@ impl ThreadActor {
                 )),
             }])
             .expect("continuation reference input is non-empty"),
+            typed: None,
         };
         let request_digest = surface_sha256(
             &serde_json::to_vec(&reference).expect("continuation reference is serializable"),
@@ -4249,56 +4276,60 @@ impl ThreadActor {
         });
         // The answer resumes the turn the restart cut off: it keeps what
         // that turn read.
-        let request = if headless {
-            HostedTurnRequest::headless_session(notification)
-        } else {
-            HostedTurnRequest::new(notification)
-        }
-        .with_started_by_person(false)
-        .with_turn_id(turn_id)
-        .with_generation_handlers(move |_, cancel| {
-            HostedGenerationHandlers::default()
-                .with_provider_response_ingress(Arc::new(RuntimeSurfaceProviderResponseIngress {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_workflow_lifecycle_ingress(Arc::new(RuntimeSurfaceWorkflowLifecycleIngress {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_read_text_file_handler(Arc::new(RuntimeSurfaceReadTextFileHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_write_text_file_handler(Arc::new(RuntimeSurfaceWriteTextFileHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_terminal_create_handler(Arc::new(RuntimeSurfaceTerminalCreateHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel,
-                }))
-        });
+        let request = cold_recovery_continuation_request(notification, headless)
+            .with_started_by_person(false)
+            .with_turn_id(turn_id)
+            .with_generation_handlers(move |_, cancel| {
+                HostedGenerationHandlers::default()
+                    .with_provider_response_ingress(Arc::new(
+                        RuntimeSurfaceProviderResponseIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_workflow_lifecycle_ingress(Arc::new(
+                        RuntimeSurfaceWorkflowLifecycleIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_read_text_file_handler(Arc::new(RuntimeSurfaceReadTextFileHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                    }))
+                    .with_acp_write_text_file_handler(Arc::new(
+                        RuntimeSurfaceWriteTextFileHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_terminal_create_handler(Arc::new(
+                        RuntimeSurfaceTerminalCreateHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel,
+                    }))
+            });
         let (start_tx, start_rx) = mpsc::sync_channel(1);
         self.handle_idle_command(ThreadCommand::StartTurn {
             request: Box::new(request),
@@ -4846,7 +4877,14 @@ impl ThreadActor {
                 .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
                     message: "background approval projected task disappeared".to_string(),
                 })?;
-            if task.revision.get() != pending.task.task_revision.get().saturating_add(1)
+            // The task left the background after the call parked, or before
+            // it: a task in the foreground when it parked needs no other
+            // commit to be the person's.
+            let foreground_since =
+                task.revision.get() == pending.task.task_revision.get().saturating_add(1);
+            let foreground_when_parked = pending.task.background_owner.is_none()
+                && task.revision == pending.task.task_revision;
+            if !(foreground_since || foreground_when_parked)
                 || task.backgrounded
                 || task.background_fence.is_some()
                 || task.status != surface::SurfaceTaskStatus::ApprovalRequired
@@ -4897,7 +4935,7 @@ impl ThreadActor {
             let running_revision =
                 surface::TaskRevision::try_new(task.revision.get().saturating_add(1))
                     .expect("task revision did not exhaust");
-            let background_fence = pending.task.background_owner.clone().ok_or_else(|| {
+            let background_fence = self.parked_background_fence(pending).ok_or_else(|| {
                 RuntimeHostError::ThreadStartFailed {
                     message: "background approval task lost its background owner".to_string(),
                 }
@@ -5128,6 +5166,8 @@ impl ThreadActor {
         if self.active.is_none() {
             let interaction_command_tx = self.handle.command_tx.clone();
             let interaction_fence = successor.fence.clone();
+            let still_allowed =
+                parked_call_is_still_the_call_allowed(&self.handle.mcp_registry, &pending.tool);
             let request = HostedTurnRequest::new("")
                 .with_operation_kind(HostedOperationKind::BackgroundContinuation {
                     task_id: pending.task.task_id.as_str().to_string(),
@@ -5170,6 +5210,11 @@ impl ThreadActor {
                             },
                         ))
                 });
+            let request = if still_allowed {
+                request
+            } else {
+                request.with_preapproval_withheld()
+            };
             let (start_tx, start_rx) = mpsc::sync_channel(1);
             self.handle_idle_command(ThreadCommand::StartTurn {
                 request: Box::new(request),
@@ -5192,6 +5237,25 @@ impl ThreadActor {
             active.surface_operation = Some(successor.fence);
         }
         Ok(())
+    }
+
+    /// The background fence of the operation a call parked in: the one the
+    /// card names, or for a turn that was in the foreground when it parked,
+    /// the one its provider ran under.
+    fn parked_background_fence(
+        &self,
+        pending: &PendingBackgroundApprovalResolution,
+    ) -> Option<surface::SurfaceBackgroundFence> {
+        pending.task.background_owner.clone().or_else(|| {
+            self.resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .background_operations
+                .iter()
+                .find(|background| background.operation_id == pending.fence.operation_id)
+                .map(|background| background.fence.clone())
+        })
     }
 
     pub(super) fn settle_denied_background_approval(
@@ -5225,7 +5289,7 @@ impl ThreadActor {
             .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
                 message: "denied background approval task disappeared".to_string(),
             })?;
-        let background_fence = pending.task.background_owner.clone().ok_or_else(|| {
+        let background_fence = self.parked_background_fence(pending).ok_or_else(|| {
             RuntimeHostError::ThreadStartFailed {
                 message: "denied background approval lost its background owner".to_string(),
             }
@@ -5248,7 +5312,9 @@ impl ThreadActor {
             && task.revision == pending.task.task_revision;
         let owns_explicit_foreground = !task.backgrounded
             && task.background_fence.is_none()
-            && task.revision == foreground_revision;
+            && (task.revision == foreground_revision
+                || (pending.task.background_owner.is_none()
+                    && task.revision == pending.task.task_revision));
         match task.status {
             surface::SurfaceTaskStatus::ApprovalRequired => {
                 if !owns_original_background && !owns_explicit_foreground {
@@ -6358,6 +6424,19 @@ impl ThreadActor {
     }
 }
 
+/// The turn a recovered answer starts. Risso wrote its text around the
+/// person's answers to the questions the model asked.
+/// Nothing of it counts as typed: a `$skill:arg` in a question the model
+/// wrote is not invoked.
+fn cold_recovery_continuation_request(notification: String, headless: bool) -> HostedTurnRequest {
+    if headless {
+        HostedTurnRequest::headless_session(notification)
+    } else {
+        HostedTurnRequest::new(notification)
+    }
+    .with_typed_parts(Some(orca_core::conversation::TypedParts::none()))
+}
+
 fn resolve_detached_permission_deny(
     registry: &TaskRegistry,
     key: &str,
@@ -6568,5 +6647,93 @@ mod detached_permission_recovery_tests {
             response.permissions,
             runtime_permission_profile_from_surface(&profile)
         );
+    }
+}
+
+#[cfg(test)]
+mod parked_call_tests {
+    use super::*;
+
+    /// A parked call to `name`, recorded as an `action` call.
+    fn parked(name: &str, action: surface::SurfaceToolAction) -> surface::SurfaceToolRequest {
+        surface::SurfaceToolRequest {
+            tool_call_id: surface::SurfaceToolCallId::try_new("call-1").unwrap(),
+            source_response_id: None,
+            turn_id: surface::SurfaceTurnId::new(),
+            name: surface::NonEmptyText::try_new(name).unwrap(),
+            action,
+            target: None,
+            raw_arguments: surface::DisplayText::new("{}"),
+            arguments_digest: crate::runtime_host::surface_sha256(b"{}"),
+        }
+    }
+
+    /// A registry whose server `docs` offers `echo`, read-only or not.
+    fn docs(read_only: bool) -> orca_mcp::McpRegistry {
+        orca_mcp::McpRegistry::from_tools_for_test(vec![orca_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "echo".to_string(),
+            schema_name: "mcp__docs__echo".to_string(),
+            description: Some("Echo the text.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only,
+        }])
+    }
+
+    #[test]
+    fn an_allow_stands_only_while_the_tool_makes_the_call_the_same_kind_of_call() {
+        let read = surface::SurfaceToolAction::Read;
+        let write = surface::SurfaceToolAction::Write;
+        let echo = "mcp__docs__echo";
+
+        assert!(parked_call_is_still_the_call_allowed(
+            &docs(true),
+            &parked(echo, read)
+        ));
+        assert!(parked_call_is_still_the_call_allowed(
+            &docs(false),
+            &parked(echo, write)
+        ));
+        assert!(
+            !parked_call_is_still_the_call_allowed(&docs(false), &parked(echo, read)),
+            "a read whose tool writes now is asked again"
+        );
+        assert!(
+            !parked_call_is_still_the_call_allowed(&docs(true), &parked(echo, write)),
+            "a write whose tool only reads now goes through the gate, which runs it"
+        );
+        assert!(
+            parked_call_is_still_the_call_allowed(
+                &docs(false),
+                &parked("mcp__docs__unlisted", read)
+            ),
+            "a tool not listed yet asks again once it is, if it changed"
+        );
+        assert!(parked_call_is_still_the_call_allowed(
+            &docs(false),
+            &parked("bash", surface::SurfaceToolAction::Shell)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod cold_recovery_continuation_tests {
+    use super::*;
+    use orca_core::conversation::TypedParts;
+
+    #[test]
+    fn a_recovered_answer_counts_nothing_of_its_prompt_as_typed() {
+        // The prompt quotes the questions the model wrote: a `$skill:arg` in
+        // one of them must not be invoked.
+        let notification = "[answer]\nanswer:\n{\"question\":\"Run $deploy:prod?\"}".to_string();
+        for headless in [false, true] {
+            let request = cold_recovery_continuation_request(notification.clone(), headless);
+            assert_eq!(request.prompt(), notification);
+            assert_eq!(
+                request.typed_parts(),
+                Some(&TypedParts::none()),
+                "the turn a recovered answer starts records that nothing of it was typed (headless {headless})"
+            );
+        }
     }
 }

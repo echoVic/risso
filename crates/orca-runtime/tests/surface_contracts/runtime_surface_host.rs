@@ -2329,6 +2329,7 @@ fn ephemeral_one_shot_intent(
                 },
             ])
             .expect("one-shot input"),
+            typed: None,
         }),
         replayability: ReplayabilityRequest::NonReplayable {
             reason: NonReplayableReason::HistoryDisabled,

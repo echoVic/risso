@@ -1445,7 +1445,8 @@ fn run_threaded_agent_worker(
         task_registry: task_registry.clone(),
         description: description.clone(),
         prompt: request.prompt,
-        typed: None,
+        // The model wrote the prompt: a skill it names is not invoked.
+        typed: Some(orca_core::conversation::TypedParts::none()),
         model: request.model,
         reasoning_effort: request.reasoning_effort,
         subagent_type: request.subagent_type,

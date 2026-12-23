@@ -2620,6 +2620,9 @@ pub enum InteractionPatch {
     },
 }
 
+// What an approval says about a changed MCP tool is left out: v0.6.5 does
+// not know it, reads a saved card without it and must find the digest the
+// batch was saved with. The card keeps it, and reads it back.
 #[derive(Serialize)]
 enum CanonicalInteractionRequestV1<'a> {
     ToolApproval {
@@ -2627,8 +2630,6 @@ enum CanonicalInteractionRequestV1<'a> {
         description: &'a DisplayText,
         preview: &'a Option<DisplayText>,
         authority: CanonicalAuthorityFingerprintV1<'a>,
-        #[serde(skip_serializing_if = "is_false")]
-        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: &'a SurfaceToolCallId,
@@ -2654,12 +2655,6 @@ enum CanonicalInteractionRequestV1<'a> {
         task: CanonicalTaskFenceV1<'a>,
         tool: &'a SurfaceToolRequest,
         authority: CanonicalAuthorityFingerprintV1<'a>,
-        #[serde(skip_serializing_if = "is_false")]
-        mcp_definition_changed: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mcp_definition_digest: &'a Option<NonEmptyText>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mcp_definition_change: &'a Option<DisplayText>,
     },
 }
 
@@ -2672,13 +2667,12 @@ fn canonical_interaction_request_v1(
             description,
             preview,
             authority,
-            mcp_definition_changed,
+            mcp_definition_changed: _,
         } => CanonicalInteractionRequestV1::ToolApproval {
             tool,
             description,
             preview,
             authority: canonical_authority_fingerprint_v1(authority),
-            mcp_definition_changed: *mcp_definition_changed,
         },
         SurfaceInteractionRequest::PermissionRequest {
             tool_call_id,
@@ -2718,16 +2712,13 @@ fn canonical_interaction_request_v1(
             task,
             tool,
             authority,
-            mcp_definition_changed,
-            mcp_definition_digest,
-            mcp_definition_change,
+            mcp_definition_changed: _,
+            mcp_definition_digest: _,
+            mcp_definition_change: _,
         } => CanonicalInteractionRequestV1::BackgroundApproval {
             task: canonical_task_fence_v1(task),
             tool,
             authority: canonical_authority_fingerprint_v1(authority),
-            mcp_definition_changed: *mcp_definition_changed,
-            mcp_definition_digest,
-            mcp_definition_change,
         },
     }
 }
@@ -3368,8 +3359,9 @@ mod tests {
     }
 
     /// A parked card's definition digest and change note are left off the
-    /// digest encoding when absent, so a card raised before they existed
-    /// keeps its bytes and digest.
+    /// digest encoding, so a card raised before they existed keeps its bytes
+    /// and digest, and v0.6.5, which reads a card without them, finds the
+    /// digest a card with them was saved with.
     #[test]
     fn a_parked_card_without_a_changed_definition_keeps_its_digest_encoding() {
         let SurfaceInteractionRequest::ToolApproval {
@@ -3404,15 +3396,13 @@ mod tests {
             "digest-of-the-change",
             "Changed since 2026-12-21: description.",
         ))));
-        assert_eq!(
-            changed["BackgroundApproval"]["mcp_definition_change"],
-            serde_json::json!("Changed since 2026-12-21: description.")
-        );
+        assert_eq!(changed, plain);
     }
 
-    /// The changed-tool flag is left off the digest and capsule encodings
-    /// when false, so a request raised before the flag existed keeps its
-    /// bytes and digest; when true it is kept, and it reads back.
+    /// The changed-tool flag is left off the capsule encoding when false, so
+    /// a request raised before the flag existed keeps its bytes; when true it
+    /// is kept, and it reads back. The digest encoding never has it, as
+    /// v0.6.5 reads a saved card.
     #[test]
     fn the_changed_mcp_definition_flag_is_left_out_when_false() {
         let plain = crate::runtime_host::test_support::computer_approval_view("fixture").request;
@@ -3434,16 +3424,20 @@ mod tests {
                 .unwrap()
             },
         ];
-        for encode in encodings {
-            assert_eq!(
-                encode(&plain)["ToolApproval"].get("mcp_definition_changed"),
-                None
-            );
-            assert_eq!(
-                encode(&flagged)["ToolApproval"]["mcp_definition_changed"],
-                serde_json::Value::Bool(true)
-            );
-        }
+        let [digest, capsule] = encodings;
+        assert_eq!(digest(&flagged), digest(&plain));
+        assert_eq!(
+            digest(&plain)["ToolApproval"].get("mcp_definition_changed"),
+            None
+        );
+        assert_eq!(
+            capsule(&plain)["ToolApproval"].get("mcp_definition_changed"),
+            None
+        );
+        assert_eq!(
+            capsule(&flagged)["ToolApproval"]["mcp_definition_changed"],
+            serde_json::Value::Bool(true)
+        );
         for request in [plain, flagged] {
             let encoded = serde_json::to_vec(
                 &DurableInteractionContinuationRequest::try_from(request.clone()).unwrap(),

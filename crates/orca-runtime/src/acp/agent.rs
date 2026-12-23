@@ -1583,7 +1583,10 @@ fn decode_prompt_content(
     }
     let blocks = NonEmptyVec::try_new(decoded)
         .map_err(|error| format!("invalid ACP prompt content: {error}"))?;
-    Ok(SurfaceInputRequest { blocks })
+    Ok(SurfaceInputRequest {
+        blocks,
+        typed: None,
+    })
 }
 
 fn content_block_name(block: &ContentBlock) -> &'static str {

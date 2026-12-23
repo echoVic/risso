@@ -659,10 +659,23 @@ pub struct AppState {
     pub approval_allowlist: std::collections::HashSet<String>,
     /// Parked background tool calls already resumed on the session's policy.
     pub(crate) continued_background_approvals: std::collections::HashSet<String>,
-    /// The definitions of changed MCP tools the person accepted in `/mcp`
-    /// this session, as (tool, digest): a call parked on one of them no
-    /// longer waits for the person on its account.
-    pub(crate) accepted_mcp_definitions: std::collections::HashSet<(String, String)>,
+    /// Whether the settings of the conversation in view have reached the
+    /// view since it came into view: until they have, the approval mode
+    /// here is the config's or another conversation's, and no parked call
+    /// goes on by itself.
+    pub(crate) conversation_settings_in_view: bool,
+    /// Parked calls whose card was opened by itself or answered: a call of
+    /// a turn in the foreground that parks opens its card once, and waits
+    /// in the dock if the person closes it.
+    pub(crate) asked_parked_calls: std::collections::HashSet<String>,
+    /// The definition of each changed MCP tool the person accepted last in
+    /// `/mcp` this session, by tool: a call parked on it no longer waits for
+    /// the person on its account. One accepted before it no longer counts.
+    pub(crate) accepted_mcp_definitions: std::collections::HashMap<String, String>,
+    /// Parked calls to an MCP tool the person accepted another definition
+    /// of while the call waited: the definition the call parked with is not
+    /// the one trusted now, so it waits for the person.
+    pub(crate) parked_on_a_replaced_definition: std::collections::HashSet<String>,
     /// The user just denied an approval, so the turn's "approval required"
     /// stop is their answer, not a failure to ask.
     pub(crate) denied_approval_stops_turn: bool,
@@ -719,6 +732,9 @@ pub struct AppState {
     pub(crate) alarm_time_zone: Option<chrono::FixedOffset>,
     pub history_cursor: Option<usize>,
     pub draft_before_history: Option<String>,
+    /// The bindings of `draft_before_history`, with what of it the person
+    /// did not type.
+    pub(crate) bindings_before_history: Option<MentionBindings>,
     pub last_ctrl_c: Option<Instant>,
     pub last_completed_at: Option<Instant>,
     pub(crate) surface_metrics: SurfaceMetricsState,
@@ -1264,7 +1280,10 @@ impl AppState {
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
             continued_background_approvals: std::collections::HashSet::new(),
-            accepted_mcp_definitions: std::collections::HashSet::new(),
+            conversation_settings_in_view: false,
+            asked_parked_calls: std::collections::HashSet::new(),
+            accepted_mcp_definitions: std::collections::HashMap::new(),
+            parked_on_a_replaced_definition: std::collections::HashSet::new(),
             denied_approval_stops_turn: false,
             runtime_turn_id: None,
             startup_history_pending: false,
@@ -1292,6 +1311,7 @@ impl AppState {
             alarm_time_zone: None,
             history_cursor: None,
             draft_before_history: None,
+            bindings_before_history: None,
             last_ctrl_c: None,
             last_completed_at: None,
             surface_metrics: SurfaceMetricsState::default(),
@@ -1503,10 +1523,6 @@ impl AppState {
         let structure_changed =
             self.transcript.message_revisions.len() != self.transcript.messages.len();
         if self.transcript.message_revisions.len() > self.transcript.messages.len() {
-            let len = self.transcript.messages.len();
-            self.transcript
-                .risso_turn_starts
-                .retain(|start| *start <= len);
             self.transcript
                 .message_revisions
                 .truncate(self.transcript.messages.len());
@@ -1598,15 +1614,12 @@ impl AppState {
         self.surface_operation.assert_matches_projection(projection);
     }
 
-    /// Marks that a turn Risso started on its own begins here, below every
-    /// row shown so far: its prompt is the next user message the runtime
-    /// counts, and its first model call starts here, so its reply cannot
-    /// take the place of an earlier reply when no row comes between them.
-    pub(crate) fn mark_risso_turn_start(&mut self) {
+    /// A turn Risso started on its own begins its first model call here,
+    /// below every row shown so far, so its reply cannot take the place of
+    /// an earlier reply when no row comes between them.
+    pub(crate) fn start_risso_turn_call(&mut self) {
         self.reconcile_message_tracking();
-        let start = self.transcript.messages.len();
-        self.transcript.risso_turn_starts.push(start);
-        self.transcript.call_start = start;
+        self.transcript.call_start = self.transcript.messages.len();
     }
 
     pub(crate) fn push_message(&mut self, message: ChatMessage) {
@@ -1670,13 +1683,9 @@ impl AppState {
         self.transcript
             .messages
             .truncate(self.transcript.welcome_notice_count);
-        let (shown, turn_starts) = crate::transcript_state::shown_history(messages);
-        let welcome = self.transcript.messages.len();
-        self.transcript.risso_turn_starts = turn_starts
-            .into_iter()
-            .map(|start| welcome + start)
-            .collect();
-        self.transcript.messages.extend(shown);
+        self.transcript
+            .messages
+            .extend(crate::transcript_state::shown_history(messages));
         self.turn_diagnostic_seen = self
             .transcript
             .messages
@@ -1700,7 +1709,6 @@ impl AppState {
         self.reset_queued_user_messages();
         self.transcript.search.reset();
         self.transcript.messages.clear();
-        self.transcript.risso_turn_starts.clear();
         self.transcript.welcome_notice_count = 0;
         self.transcript.awaiting_conversation = false;
         self.turn_diagnostic_seen = false;
@@ -1807,9 +1815,6 @@ impl AppState {
             self.clear_pending_edit_highlights();
         }
         self.transcript.messages.truncate(len);
-        self.transcript
-            .risso_turn_starts
-            .retain(|start| *start <= len);
         self.transcript.welcome_notice_count = self.transcript.welcome_notice_count.min(len);
         self.transcript.message_revisions.truncate(len);
         self.transcript.render_cache.truncate(len);
@@ -1938,14 +1943,6 @@ impl AppState {
             }
         }
         self.transcript.render_cache.retain(&retained_mask);
-        // A turn that began before a row that is gone now begins before the
-        // next row kept.
-        for start in &mut self.transcript.risso_turn_starts {
-            *start = retained_mask[..(*start).min(retained_mask.len())]
-                .iter()
-                .filter(|retain| **retain)
-                .count();
-        }
         self.rebuild_tool_call_indices();
         if active_tail.is_some() {
             if retained_tail.is_some() {
@@ -2266,12 +2263,13 @@ impl AppState {
             .any(|listed| listed.rule_name == tool && listed.definition_change.is_some())
     }
 
-    /// Whether the person accepted in `/mcp`, this session, the definition
-    /// `digest` of the MCP tool `tool`.
+    /// Whether the definition `digest` of the MCP tool `tool` is the one
+    /// the person accepted last in `/mcp`, this session.
     pub(crate) fn mcp_definition_accepted(&self, tool: &str, digest: Option<&str>) -> bool {
         digest.is_some_and(|digest| {
             self.accepted_mcp_definitions
-                .contains(&(tool.to_string(), digest.to_string()))
+                .get(tool)
+                .is_some_and(|accepted| accepted == digest)
         })
     }
 

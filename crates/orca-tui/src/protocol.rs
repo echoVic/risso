@@ -672,6 +672,13 @@ pub enum TuiEvent {
         messages: Vec<ChatMessage>,
         plan: Option<(Option<String>, Vec<PlanItem>)>,
     },
+    /// The conversation a rewind or Esc kept, read again from the surface
+    /// after the runtime removed the turns it cut.
+    ConversationRewound {
+        agent_lines: crate::subagent_lines::AnnouncedAgentLines,
+        messages: Vec<ChatMessage>,
+        plan: Option<(Option<String>, Vec<PlanItem>)>,
+    },
     /// Authoritative ACP replica replacement; preserves live interaction state.
     AcpTranscriptSynced {
         messages: Vec<ChatMessage>,
@@ -863,6 +870,12 @@ pub enum TuiEvent {
     GoalStatus(Option<orca_core::goal_types::ThreadGoal>),
     Backtracked {
         prompt: String,
+        /// The conversation has no surface to read again, as with history
+        /// off: its only view is cut where the person's last message began.
+        cut_in_view: bool,
+        /// The person typed none of `prompt`: it goes back to the composer
+        /// marked so, and sent again, invokes nothing.
+        untyped: bool,
     },
     NothingToBacktrack,
     /// The rewindable checkpoints of the conversation in view, listed when
@@ -1160,6 +1173,16 @@ pub struct ScheduleRunRequest {
     pub(crate) run_id: String,
 }
 
+/// Where the "always allow" rule chosen with an answer to an approval was
+/// kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptApprovalRule {
+    /// In the session's allowlist.
+    ForTheSession,
+    /// In the session's allowlist, and saved to the user config.
+    InTheConfig,
+}
+
 #[derive(Debug, Clone)]
 pub enum UserAction {
     OpenToolImages {
@@ -1281,6 +1304,12 @@ pub enum UserAction {
         /// On an approval, the digest of the changed MCP tool definition
         /// whose change the card showed, which the approval confirms.
         confirmed_mcp_definition_digest: Option<String>,
+        /// The "always allow" rule the person chose with the answer, which
+        /// the TUI kept as they chose it, whatever becomes of the answer.
+        kept_rule: Option<KeptApprovalRule>,
+        /// The approval mode let the call go on, not a person, and a line
+        /// said so already.
+        by_the_mode: bool,
     },
     StopTask {
         task_id: String,

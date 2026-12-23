@@ -109,6 +109,7 @@ pub(crate) fn saved_workflow_result_note(
 }
 
 /// Whether `text` is a finished workflow's note.
+#[cfg(test)]
 pub(crate) fn is_workflow_result_note(text: &str) -> bool {
     text == WORKFLOW_RESULT_NOTE
         || WORKFLOW_RESULT_STATUSES.iter().any(|status| {
@@ -700,21 +701,12 @@ impl AppState {
                 agent_lines,
                 messages,
                 plan,
-            } => {
-                self.transcript.awaiting_conversation = false;
-                self.announced_subagent_batches = agent_lines.batches;
-                self.announced_subagent_terminals = agent_lines.terminals;
-                self.replace_messages(messages);
-                for text in self.returned_queue_notices.clone() {
-                    self.push_message(ChatMessage::System {
-                        text,
-                        expanded: false,
-                    });
-                }
-                self.settle_restored_command_rows();
-                self.restore_plan(plan);
-                self.transcript.finalized_count = self.transcript.messages.len();
-            }
+            } => self.show_reprojected_conversation(agent_lines, messages, plan),
+            TuiEvent::ConversationRewound {
+                agent_lines,
+                messages,
+                plan,
+            } => self.show_rewound_conversation(agent_lines, messages, plan),
             TuiEvent::TurnStarted { started_at_ms, .. } => {
                 self.begin_main_turn_usage(started_at_ms);
                 self.invalidate_recap();
@@ -736,7 +728,7 @@ impl AppState {
                     match self.queued_message_for_turn(&turn_id) {
                         Some((text, images)) => self.push_user_message_with_images(text, &images),
                         None => {
-                            self.mark_risso_turn_start();
+                            self.start_risso_turn_call();
                             let row =
                                 runtime_wake_message(wake.unwrap_or(RuntimeWake::ChildResults));
                             if !row.is_alarm_wake_note()
@@ -1548,7 +1540,21 @@ impl AppState {
                 self.mcp_actions_in_flight.remove(&server);
             }
             TuiEvent::McpToolDefinitionAccepted { tool, digest } => {
-                self.accepted_mcp_definitions.insert((tool, digest));
+                // A call to the tool that waits on another definition, as
+                // on the one trusted before this change, no longer waits on
+                // the definition trusted now.
+                let replaced = self
+                    .workflow_tasks()
+                    .iter()
+                    .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
+                    .filter_map(|task| task.pending_tool_call.as_ref())
+                    .filter(|call| {
+                        call.name == tool && call.mcp_definition_digest.as_ref() != Some(&digest)
+                    })
+                    .map(|call| call.id.clone())
+                    .collect::<Vec<_>>();
+                self.parked_on_a_replaced_definition.extend(replaced);
+                self.accepted_mcp_definitions.insert(tool, digest);
             }
             TuiEvent::McpPromptExpanded {
                 server,
@@ -1840,9 +1846,18 @@ impl AppState {
                     self.set_status(AppStatus::Idle);
                 }
             }
-            TuiEvent::Backtracked { prompt } => {
+            TuiEvent::Backtracked {
+                prompt,
+                cut_in_view,
+                ..
+            } => {
+                // The kept conversation was shown just before, read again
+                // from the surface (`TuiEvent::ConversationRewound`), unless
+                // there is no surface to read.
                 self.invalidate_recap();
-                self.remove_after_last_user();
+                if cut_in_view {
+                    self.remove_after_last_user();
+                }
                 self.push_message(ChatMessage::System {
                     text: format!("Backtracked to previous prompt: {}", prompt.trim()),
                     expanded: false,
@@ -1895,11 +1910,12 @@ impl AppState {
         }
     }
 
-    /// Applies an applied rewind to the view: the conversation is cut where
-    /// the `user_ordinal`-th user message the runtime counts (the message
-    /// the rewind targeted) begins, with a rule marking where, and the files
-    /// report becomes a notice. The prompt of the target message goes back
-    /// to the composer in `runtime_event_actions`.
+    /// Applies an applied rewind to the view. A truncate's kept
+    /// conversation was shown just before, read again from the surface
+    /// (`TuiEvent::ConversationRewound`); a rule marks where it was cut, at
+    /// the target message numbered as `/rewind` lists it. The files report
+    /// becomes a notice. The prompt of the target message goes back to the
+    /// composer in `runtime_event_actions`.
     fn apply_rewind_completed(&mut self, outcome: orca_core::rewind::RewindOutcome) {
         self.rewind = None;
         if self
@@ -1910,19 +1926,18 @@ impl AppState {
             self.clear_command_surface();
         }
         self.invalidate_recap();
-        let mode = orca_core::rewind::RewindMode::parse(&outcome.report.mode);
-        let conversation_kind = outcome
-            .report
-            .conversation
-            .as_ref()
-            .map(|conversation| conversation.kind.as_str());
-        let touches_conversation = mode.is_some_and(|mode| mode.includes_conversation())
-            || conversation_kind == Some("truncate");
-        let summarized = mode.is_some_and(|mode| mode.is_summarize())
-            || matches!(
-                conversation_kind,
-                Some("summarize_from" | "summarize_up_to")
-            );
+        let summarized = orca_core::rewind::RewindMode::parse(&outcome.report.mode)
+            .is_some_and(orca_core::rewind::RewindMode::is_summarize)
+            || outcome
+                .report
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| {
+                    matches!(
+                        conversation.kind.as_str(),
+                        "summarize_from" | "summarize_up_to"
+                    )
+                });
         if summarized {
             // The visible history is not cut by a summarize: the summary
             // replaces earlier context only.
@@ -1930,27 +1945,11 @@ impl AppState {
                 text: "Conversation summarized (Ctrl+O for history)".to_string(),
                 expanded: false,
             });
-        } else if touches_conversation {
-            let ordinal = outcome.user_ordinal as usize;
-            match self.transcript.user_message_start(ordinal) {
-                Some((index, earlier_turn_starts)) => {
-                    self.transcript
-                        .risso_turn_starts
-                        .truncate(earlier_turn_starts);
-                    self.truncate_messages(index);
-                    self.push_message(ChatMessage::System {
-                        text: format!("── Rewound to message #{} ──", ordinal + 1),
-                        expanded: false,
-                    });
-                }
-                None => {
-                    self.truncate_messages(0);
-                    self.push_message(ChatMessage::Error(format!(
-                        "the conversation has no message #{}, so the view was cleared",
-                        ordinal + 1
-                    )));
-                }
-            }
+        } else if crate::rewound_view::cuts_conversation(&outcome) {
+            self.push_message(ChatMessage::System {
+                text: format!("── Rewound to message #{} ──", outcome.user_ordinal + 1),
+                expanded: false,
+            });
         }
         let files = &outcome.report.files;
         let skipped = files.skipped.len();

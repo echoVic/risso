@@ -922,6 +922,14 @@ impl HostedConversation {
         }
     }
 
+    pub(crate) fn into_rewound_event(self) -> TuiEvent {
+        TuiEvent::ConversationRewound {
+            agent_lines: self.agent_lines,
+            messages: self.messages,
+            plan: self.plan,
+        }
+    }
+
     pub(crate) fn into_event(self, label: Option<&str>) -> TuiEvent {
         let Self {
             messages,
@@ -1149,7 +1157,7 @@ fn place_deliveries<'a>(
 /// the alarm's turn began; only what shows rows without counting messages,
 /// such as a preview, leaves it out here.
 pub(crate) fn remove_delivered_alarm_wake_notes(rows: &mut Vec<ChatMessage>) {
-    *rows = crate::transcript_state::shown_history(std::mem::take(rows)).0;
+    *rows = crate::transcript_state::shown_history(std::mem::take(rows));
 }
 
 /// The rows read back from the surface, with what only the saved
@@ -2630,7 +2638,7 @@ mod delivery_history_tests {
         let TuiEvent::HistoryLoaded { messages, .. } = receive.recv().unwrap() else {
             panic!("history")
         };
-        crate::transcript_state::shown_history(messages).0
+        crate::transcript_state::shown_history(messages)
     }
 
     #[test]
@@ -3038,13 +3046,12 @@ mod delivery_history_tests {
         );
     }
 
-    /// A reopened conversation counts its messages as the runtime does: each
-    /// prompt the person sent, and each turn Risso started when an alarm
-    /// was due, background agents finished or a workflow finished. A rewind
-    /// to any of them cuts the view where that message began, the alarm's
-    /// turn whose note is left out next to the alarm included.
+    /// A reopened conversation shows each prompt the person sent, and a note
+    /// where each turn Risso started when an alarm was due, background
+    /// agents finished or a workflow finished, except an alarm's note next
+    /// to the alarm it announces.
     #[test]
-    fn a_reopened_conversation_rewinds_to_where_each_message_began() {
+    fn a_reopened_conversation_shows_where_each_turn_risso_started_began() {
         use orca_runtime::runtime_host::{ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT};
         use orca_runtime::schedules::delivery::DeliveryKind;
         use orca_runtime::workflow_notice::{WORKFLOW_RESULT_PROMPT, WorkflowResultNotice};
@@ -3149,41 +3156,6 @@ mod delivery_history_tests {
                 "notice: Resumed saved conversation.",
             ]
         );
-        for (ordinal, first_cut) in [
-            (0, "user: First question."),
-            (1, "assistant: CI is green."),
-            (
-                2,
-                "notice: Background agents finished; continuing with their results.",
-            ),
-            (3, "user: Second question."),
-            (4, "notice: Workflow completed. Review: Two findings."),
-            (5, "user: Third question."),
-        ] {
-            let mut state = reopened();
-            let outcome = orca_core::rewind::RewindOutcome {
-                report: orca_core::rewind::RewindReport {
-                    target_message_id: format!("item_{ordinal}"),
-                    ordinal,
-                    mode: orca_core::rewind::RewindMode::Conversation
-                        .as_str()
-                        .to_string(),
-                    conversation: Some(orca_core::rewind::ConversationRewindReport {
-                        kind: "truncate".to_string(),
-                        kept_messages: ordinal,
-                    }),
-                    rewind_id: Some("rw_test".to_string()),
-                    ..Default::default()
-                },
-                prompt: Some(format!("prompt {ordinal}")),
-                user_ordinal: ordinal,
-            };
-            state.update(TuiEvent::RewindCompleted(outcome));
-            let end = all.iter().position(|line| line == first_cut).unwrap();
-            let mut expected = all[..end].to_vec();
-            expected.push(format!("notice: ── Rewound to message #{} ──", ordinal + 1));
-            assert_eq!(shown(&state), expected, "message #{}", ordinal + 1);
-        }
     }
 
     #[test]

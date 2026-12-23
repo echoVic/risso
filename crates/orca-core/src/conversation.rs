@@ -373,9 +373,37 @@ fn note_reads<'a>(
 /// that fits its text comes back whole, as saved: nothing typed is lost, and
 /// text read from outside keeps the lines that mark it.
 pub fn prompt_to_restore(content: &str, typed: Option<&TypedParts>) -> String {
-    typed
-        .and_then(|typed| typed.parts(content))
-        .map_or_else(|| content.to_owned(), |parts| parts.join("\n"))
+    restored_prompt(content, typed).text
+}
+
+/// What goes back in the composer for a message a person sent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RestoredPrompt {
+    pub text: String,
+    /// The person typed none of the message, such as an MCP prompt they
+    /// ran: it comes back whole, and sent again, nothing in it invokes a
+    /// skill.
+    pub untyped: bool,
+}
+
+/// [`prompt_to_restore`], saying when the person typed none of it: then the
+/// whole message comes back, as it did before Risso recorded what was typed,
+/// not an empty composer.
+pub fn restored_prompt(content: &str, typed: Option<&TypedParts>) -> RestoredPrompt {
+    match typed.and_then(|typed| typed.parts(content)) {
+        Some(parts) if parts.is_empty() => RestoredPrompt {
+            text: content.to_owned(),
+            untyped: !content.is_empty(),
+        },
+        Some(parts) => RestoredPrompt {
+            text: parts.join("\n"),
+            untyped: false,
+        },
+        None => RestoredPrompt {
+            text: content.to_owned(),
+            untyped: false,
+        },
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1456,12 +1484,22 @@ impl Conversation {
         &mut self,
         written_by_risso: impl Fn(&str) -> bool,
     ) -> Option<String> {
+        self.take_back_persons_last_message(written_by_risso)
+            .map(|prompt| prompt.text)
+    }
+
+    /// [`Self::backtrack_persons_last_message`], saying when the person
+    /// typed none of the message: see [`restored_prompt`].
+    pub fn take_back_persons_last_message(
+        &mut self,
+        written_by_risso: impl Fn(&str) -> bool,
+    ) -> Option<RestoredPrompt> {
         let index = self
             .messages
             .iter()
             .rposition(|message| message.sent_by_person(&written_by_risso))?;
         let prompt = match &self.messages[index] {
-            Message::User { content, typed, .. } => prompt_to_restore(content, typed.as_ref()),
+            Message::User { content, typed, .. } => restored_prompt(content, typed.as_ref()),
             _ => unreachable!("rposition only matches user messages"),
         };
         self.messages.truncate(index);
@@ -2343,26 +2381,36 @@ mod tests {
     }
 
     /// Taking a prompt back gives the composer what the person typed of it;
-    /// a prompt without a record that fits comes back whole, as saved.
+    /// one they typed none of, and one without a record that fits, come back
+    /// whole, as saved.
     #[test]
     fn a_prompt_taken_back_gives_back_what_was_typed() {
         let typed = "check @memo and $deploy:staging";
         let sent = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
         let record = TypedParts::one(0..typed.len());
-        for (record, restored) in [
-            (Some(record.clone()), typed.to_owned()),
-            (Some(TypedParts::none()), String::new()),
-            (None, sent.clone()),
+        for (record, restored, untyped) in [
+            (Some(record.clone()), typed.to_owned(), false),
+            // Typed none of it, such as an MCP prompt: it is their message,
+            // so all of it comes back, marked as not typed.
+            (Some(TypedParts::none()), sent.clone(), true),
+            (None, sent.clone(), false),
             // Ranges past the end, or not on a character boundary, do not
             // fit: the prompt comes back whole.
-            (Some(TypedParts::one(0..sent.len() + 1)), sent.clone()),
+            (
+                Some(TypedParts::one(0..sent.len() + 1)),
+                sent.clone(),
+                false,
+            ),
         ] {
             let mut conv = Conversation::new();
             conv.messages
                 .push(Message::user(sent.clone()).with_typed_parts(record.clone()));
             assert_eq!(
-                conv.backtrack_last_user(),
-                Some(restored.clone()),
+                conv.take_back_persons_last_message(|_| false),
+                Some(RestoredPrompt {
+                    text: restored.clone(),
+                    untyped,
+                }),
                 "{record:?}"
             );
             let mut conv = Conversation::new();

@@ -607,20 +607,30 @@ mod tests {
             .rewind_checkpoint(&target.message_id, RewindMode::Conversation, false)
             .unwrap();
         assert!(!rewind.report.dry_run);
-        state.update(TuiEvent::RewindCompleted(rewind));
-        assert!(!state.delivery_already_visible(&removed));
-        assert!(
-            load_saved_history_fallback(session_id)
-                .unwrap()
-                .deliveries
-                .is_empty()
-        );
         let (_, rebuilt) =
             read_hosted_projection_batch(&parent, HistoryTarget::Conversation).unwrap();
         assert!(
             !rebuilt.messages.iter().any(
                 |row| matches!(row, ChatMessage::Delivery(delivery) if delivery.id == removed)
             )
+        );
+        // The view shows the conversation read again, then the rewind's rule.
+        state.update(rebuilt.into_rewound_event());
+        state.update(TuiEvent::RewindCompleted(rewind));
+        assert!(!state.delivery_already_visible(&removed));
+        let shows_the_prompt = |state: &crate::types::AppState| {
+            state
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(row, ChatMessage::User(text) if text == prompt))
+        };
+        assert!(!shows_the_prompt(&state));
+        assert!(
+            load_saved_history_fallback(session_id)
+                .unwrap()
+                .deliveries
+                .is_empty()
         );
         let feed = parent.subscribe_deliveries().unwrap();
         assert!(feed.borrow().iter().any(|delivery| delivery.id == removed));
@@ -671,6 +681,10 @@ mod tests {
         assert!(
             !state.delivery_already_visible(&removed),
             "rewound report returned after closing side"
+        );
+        assert!(
+            !shows_the_prompt(&state),
+            "the rewound turn returned after closing side"
         );
     }
 

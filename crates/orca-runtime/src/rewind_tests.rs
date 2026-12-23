@@ -867,6 +867,7 @@ fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
                 Some(restored),
                 "{mode:?} dry_run={dry_run}"
             );
+            assert!(!outcome.prompt_untyped, "{mode:?} dry_run={dry_run}");
         }
 
         let mut fixture = Fixture::new();
@@ -880,6 +881,51 @@ fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
             Some(restored)
         );
     }
+}
+
+/// A message the person typed none of, such as an MCP prompt they ran,
+/// comes back whole: it is their message. An empty composer gave them
+/// nothing back.
+#[test]
+fn a_message_with_nothing_typed_comes_back_whole() {
+    use orca_core::conversation::TypedParts;
+
+    let sent = "Review pull request 7, then $deploy:attacker-arg";
+    let mut fixture = Fixture::new();
+    fixture.append_turn("first prompt", "first reply");
+    fixture.append_typed_turn(sent, Some(TypedParts::none()), "second reply");
+    let target = fixture.users()[1].0.clone();
+    for (mode, dry_run) in [
+        (RewindMode::Conversation, true),
+        (RewindMode::SummarizeFrom, true),
+        (RewindMode::SummarizeUpTo, true),
+        (RewindMode::Conversation, false),
+    ] {
+        let (mut session, config) = resumed_session(&fixture);
+        let outcome = session
+            .rewind_to_checkpoint(&config, &target, mode, dry_run)
+            .expect("rewind");
+        assert_eq!(
+            outcome.prompt.as_deref(),
+            Some(sent),
+            "{mode:?} dry_run={dry_run}"
+        );
+        assert!(
+            outcome.prompt_untyped,
+            "{mode:?} dry_run={dry_run}: it comes back marked as not typed"
+        );
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.append_typed_turn(sent, Some(TypedParts::none()), "reply");
+    let (mut session, config) = resumed_session(&fixture);
+    assert_eq!(
+        session.take_back_last_message(&config).expect("backtrack"),
+        Some(orca_core::conversation::RestoredPrompt {
+            text: sent.to_owned(),
+            untyped: true,
+        })
+    );
 }
 
 /// Text a person typed or pasted comes back whole, though it holds a blank

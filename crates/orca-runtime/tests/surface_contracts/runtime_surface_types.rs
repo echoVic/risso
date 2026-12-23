@@ -442,7 +442,10 @@ fn operation_input_and_replayability_values_are_closed() {
         text: DisplayText::new("prompt"),
     }])
     .unwrap();
-    let request = SurfaceInputRequest { blocks };
+    let request = SurfaceInputRequest {
+        blocks,
+        typed: None,
+    };
     let kinds = [
         OperationKind::UserTurn,
         OperationKind::GoalRun {

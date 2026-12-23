@@ -2741,7 +2741,7 @@ fn background_approval_resolution_sends_request_scoped_action() {
 
     assert!(matches!(
         rx.try_recv(),
-        Ok(UserAction::ResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest: None })
+        Ok(UserAction::ResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest: None, kept_rule: None, .. })
             if id == "approval-background" && approved
     ));
     assert_eq!(state.status, AppStatus::Idle);
@@ -3034,6 +3034,8 @@ fn background_approval_action_denial_stops_task_and_refreshes_tasks() {
                 id: approval_id,
                 approved: false,
                 confirmed_mcp_definition_digest: None,
+                kept_rule: None,
+                by_the_mode: false,
             })
             .unwrap();
         let mut stopped = false;
@@ -3436,6 +3438,8 @@ fn visiting_background_approval_denies_mains_request() {
             id: row.pending_tool_call.unwrap().id,
             approved: false,
             confirmed_mcp_definition_digest: None,
+            kept_rule: None,
+            by_the_mode: false,
         });
         let answer = harness.recv_until(|event| {
             matches!(event, TuiEvent::Notice(text) if text.starts_with("Denied;"))
@@ -8229,6 +8233,8 @@ fn approved_background_tool_call_executes_and_completes_session() {
                 id: approval_id,
                 approved: true,
                 confirmed_mcp_definition_digest: None,
+                kept_rule: None,
+                by_the_mode: false,
             })
             .unwrap();
 
@@ -8340,6 +8346,8 @@ fn approved_background_tool_call_does_not_prompt_again_for_same_tool() {
                 id: approval_id,
                 approved: true,
                 confirmed_mcp_definition_digest: None,
+                kept_rule: None,
+                by_the_mode: false,
             })
             .unwrap();
 
@@ -9649,6 +9657,7 @@ fn rewind_outcome(
             previews: Vec::new(),
         },
         prompt: conversation_rewound.then(|| format!("prompt {user_ordinal}")),
+        prompt_untyped: false,
         user_ordinal,
     }
 }
@@ -10238,8 +10247,11 @@ fn a_failed_rewind_keeps_the_dialog_open_and_can_be_retried() {
     assert!(state.transcript.messages.is_empty());
 }
 
+/// A rewind of the conversation shows the conversation it kept, read again
+/// from the surface, then a rule, the files report and the target's prompt
+/// in the composer.
 #[test]
-fn rewind_completed_truncates_the_view_and_restores_the_prompt() {
+fn rewind_completed_shows_the_kept_conversation_and_restores_the_prompt() {
     let (mut state, _rx) = test_state();
     state.push_message(ChatMessage::User("first".to_string()));
     state.push_message(ChatMessage::Assistant("answer one".to_string()));
@@ -10259,20 +10271,32 @@ fn rewind_completed_truncates_the_view_and_restores_the_prompt() {
         },
     );
 
-    crate::runtime_event_actions::handle_runtime_event(
+    for event in [
+        TuiEvent::ConversationRewound {
+            agent_lines: Default::default(),
+            messages: vec![
+                ChatMessage::User("first".to_string()),
+                ChatMessage::Assistant("answer one".to_string()),
+            ],
+            plan: None,
+        },
         TuiEvent::RewindCompleted(rewind_outcome(
             orca_core::rewind::RewindMode::Both,
             1,
             false,
         )),
-        &mut state,
-        &action_tx,
-        &pending,
-        &mut textarea,
-        &mut vim_state,
-        &theme,
-        &mut presentation,
-    );
+    ] {
+        crate::runtime_event_actions::handle_runtime_event(
+            event,
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim_state,
+            &theme,
+            &mut presentation,
+        );
+    }
 
     assert!(state.rewind.is_none());
     assert_eq!(textarea_text(&textarea), "prompt 1");
@@ -10301,57 +10325,6 @@ fn rewind_completed_truncates_the_view_and_restores_the_prompt() {
         "{:?}",
         state.transcript.messages
     );
-}
-
-/// The runtime counts the prompt of a finished workflow's turn among the
-/// conversation's user messages, and a reopened conversation shows a note
-/// in its place. A rewind names its message by the runtime's count, so the
-/// note counts too: the cut falls before the message the rewind targeted.
-#[test]
-fn a_rewind_counts_the_note_shown_for_a_workflow_turn_as_its_message() {
-    for note in [
-        "Workflow completed. Review: Two findings.",
-        crate::state_reducer::WORKFLOW_RESULT_NOTE,
-    ] {
-        let (mut state, _rx) = test_state();
-        state.update(TuiEvent::HistoryLoaded {
-            agent_lines: Default::default(),
-            messages: vec![
-                ChatMessage::User("first".to_string()),
-                ChatMessage::System {
-                    text: note.to_string(),
-                    expanded: false,
-                },
-                ChatMessage::Assistant("fixed both".to_string()),
-                ChatMessage::User("second".to_string()),
-                ChatMessage::Assistant("answer two".to_string()),
-            ],
-            plan: None,
-            label: "Resumed saved conversation.".to_string(),
-        });
-        state.update(TuiEvent::RewindCompleted(rewind_outcome(
-            orca_core::rewind::RewindMode::Both,
-            2,
-            false,
-        )));
-        assert!(
-            matches!(
-                state.transcript.messages.as_slice(),
-                [
-                    ChatMessage::User(first),
-                    ChatMessage::System { text: kept, .. },
-                    ChatMessage::Assistant(reply),
-                    ChatMessage::System { text: rule, .. },
-                    ..
-                ] if first == "first"
-                    && kept == note
-                    && reply == "fixed both"
-                    && rule == "── Rewound to message #3 ──"
-            ),
-            "{:?}",
-            state.transcript.messages
-        );
-    }
 }
 
 /// The terminal UI as the app runs it: each event goes through the reducer
@@ -10458,14 +10431,6 @@ impl DrivenTui {
         started
     }
 
-    fn rewinds_to(&mut self, ordinal: u32) {
-        self.send(TuiEvent::RewindCompleted(rewind_outcome(
-            orca_core::rewind::RewindMode::Conversation,
-            ordinal,
-            false,
-        )));
-    }
-
     fn shown(&self) -> Vec<String> {
         self.state
             .transcript
@@ -10481,19 +10446,6 @@ impl DrivenTui {
                 _ => None,
             })
             .collect()
-    }
-
-    /// What the view shows before `line`, then the rule a rewind to message
-    /// `number` leaves.
-    fn rewound_before(&self, line: &str, number: u32) -> Vec<String> {
-        let shown = self.shown();
-        let end = shown
-            .iter()
-            .position(|shown| shown == line)
-            .unwrap_or_else(|| panic!("{line:?} is not shown: {shown:?}"));
-        let mut kept = shown[..end].to_vec();
-        kept.push(format!("notice: ── Rewound to message #{number} ──"));
-        kept
     }
 }
 
@@ -10549,66 +10501,29 @@ fn workflow_finished_mid_reply_with_a_message_queued() -> (DrivenTui, Vec<String
     (tui, before_workflow_turn)
 }
 
-/// A rewind to the queued message cuts the view where that message begins,
-/// not at the workflow's note above it: the rest of the first reply, which
-/// the conversation keeps, stays in view.
+/// The queued message's turn goes before the workflow's: the workflow's
+/// note stays inside the first reply, the rest of that reply below it, and
+/// the workflow's reply shows after the second answer.
 #[test]
-fn a_rewind_to_a_queued_message_keeps_the_reply_a_workflow_note_interrupted() {
-    let (mut tui, _) = workflow_finished_mid_reply_with_a_message_queued();
-    let expected = tui.rewound_before("user: Second question.", 2);
-    let note = expected
+fn a_workflow_turn_started_after_a_queued_message_shows_below_it() {
+    let (tui, before_workflow_turn) = workflow_finished_mid_reply_with_a_message_queued();
+    let note = before_workflow_turn
         .iter()
         .position(|line| line == "notice: Workflow completed. workflow: Two findings.")
-        .unwrap_or_else(|| panic!("the note stays: {expected:?}"));
+        .unwrap_or_else(|| panic!("the note shows: {before_workflow_turn:?}"));
     assert!(
-        expected[note + 1..]
+        before_workflow_turn[note + 1..]
             .iter()
             .any(|line| line.starts_with("assistant:") && line.contains("Part two.")),
-        "the reply goes on below the note: {expected:?}"
+        "the reply goes on below the note: {before_workflow_turn:?}"
     );
-
-    tui.rewinds_to(1);
-
-    assert_eq!(tui.shown(), expected);
-}
-
-/// A rewind to the prompt of the workflow's turn cuts the view where that
-/// turn began, after the queued message's turn, not at the queued message.
-#[test]
-fn a_rewind_to_a_workflow_turn_started_after_a_queued_message_cuts_where_it_began() {
-    let (mut tui, before_workflow_turn) = workflow_finished_mid_reply_with_a_message_queued();
-    let mut expected = before_workflow_turn;
-    expected.push("notice: ── Rewound to message #3 ──".to_string());
-
-    tui.rewinds_to(2);
-
-    assert_eq!(tui.shown(), expected);
-}
-
-/// Without a queue the workflow's turn starts when the first reply ends. A
-/// rewind to its prompt keeps the whole first reply, the part below the
-/// note included; a rewind to the next message the person sent still cuts
-/// at that message.
-#[test]
-fn a_rewind_to_a_workflow_turn_keeps_the_reply_its_note_interrupted() {
-    let run = || {
-        let mut tui = DrivenTui::new();
-        tui.typed("First question.");
-        tui.streams("Part one. ");
-        tui.workflow_finishes();
-        tui.streams("Part two.");
-        tui.turn_ends("Part one. Part two.");
-        let before_workflow_turn = tui.shown();
-        assert!(tui.starts_the_workflow_turn(), "{before_workflow_turn:?}");
-        tui.streams("Workflow reply.");
-        tui.turn_ends("Workflow reply.");
-        tui.typed("Second question.");
-        tui.streams("Answer two.");
-        tui.turn_ends("Answer two.");
-        (tui, before_workflow_turn)
-    };
-
-    let (mut tui, before_workflow_turn) = run();
+    assert!(
+        before_workflow_turn.ends_with(&[
+            "user: Second question.".to_string(),
+            "assistant: Answer two.".to_string()
+        ]),
+        "{before_workflow_turn:?}"
+    );
     assert!(
         tui.shown().starts_with(
             &[
@@ -10617,32 +10532,51 @@ fn a_rewind_to_a_workflow_turn_keeps_the_reply_its_note_interrupted() {
             ]
             .concat()
         ),
+        "{:?}",
+        tui.shown()
+    );
+}
+
+/// Without a queue the workflow's turn starts when the first reply ends.
+/// Its reply shows below the whole first reply, the part below the note
+/// included: it does not take the place of the first reply's end.
+#[test]
+fn a_workflow_turn_reply_does_not_take_the_place_of_the_reply_its_note_interrupted() {
+    let mut tui = DrivenTui::new();
+    tui.typed("First question.");
+    tui.streams("Part one. ");
+    tui.workflow_finishes();
+    tui.streams("Part two.");
+    tui.turn_ends("Part one. Part two.");
+    let before_workflow_turn = tui.shown();
+    assert!(tui.starts_the_workflow_turn(), "{before_workflow_turn:?}");
+    tui.streams("Workflow reply.");
+    tui.turn_ends("Workflow reply.");
+    assert!(
+        before_workflow_turn
+            .iter()
+            .any(|line| line.starts_with("assistant:") && line.contains("Part two.")),
+        "{before_workflow_turn:?}"
+    );
+    assert!(
+        tui.shown().starts_with(
+            &[
+                before_workflow_turn,
+                vec!["assistant: Workflow reply.".to_string()]
+            ]
+            .concat()
+        ),
         "the workflow's reply does not take the place of the first reply's end: {:?}",
         tui.shown()
     );
-    let mut expected = before_workflow_turn;
-    expected.push("notice: ── Rewound to message #2 ──".to_string());
-    assert!(
-        expected
-            .iter()
-            .any(|line| line.starts_with("assistant:") && line.contains("Part two.")),
-        "{expected:?}"
-    );
-    tui.rewinds_to(1);
-    assert_eq!(tui.shown(), expected);
-
-    let (mut tui, _) = run();
-    let expected = tui.rewound_before("user: Second question.", 3);
-    tui.rewinds_to(2);
-    assert_eq!(tui.shown(), expected);
 }
 
-/// The runtime also counts the prompts of the turns Risso starts when an
-/// alarm is due or background agents finish. A rewind names its message by
-/// that count, so each such turn counts where it began, the one whose
-/// alarm's note the view leaves out next to the alarm included.
+/// Each turn Risso starts when an alarm is due or background agents finish
+/// shows its note where it begins, except an alarm's note next to the alarm
+/// it announces. Each reply starts below the note: none takes the place of
+/// an earlier reply.
 #[test]
-fn a_rewind_counts_the_turns_alarms_and_finished_agents_started() {
+fn turns_alarms_and_finished_agents_started_show_where_they_begin() {
     use orca_runtime::runtime_host::RuntimeWake;
 
     let run = || {
@@ -10685,47 +10619,20 @@ fn a_rewind_counts_the_turns_alarms_and_finished_agents_started() {
             ]),
         "the alarm's note is left out next to the alarm: {shown:?}"
     );
-    for (ordinal, first_cut) in [
-        (1, "notice: Alarm due"),
-        (2, "assistant: CI is green."),
-        (
-            3,
+    assert_eq!(
+        shown,
+        [
+            "user: First question.",
+            "assistant: Answer one.",
+            "notice: Alarm due",
+            "assistant: The alarm fired.",
+            "delivery: Alarm due: check CI",
+            "assistant: CI is green.",
             "notice: Background agents finished; continuing with their results.",
-        ),
-        (4, "user: Second question."),
-    ] {
-        let mut tui = run();
-        let expected = tui.rewound_before(first_cut, ordinal + 1);
-        tui.rewinds_to(ordinal);
-        assert_eq!(tui.shown(), expected, "message #{}", ordinal + 1);
-    }
-}
-
-#[test]
-fn rewind_completed_out_of_range_clears_the_view_and_reports() {
-    let (mut state, _rx) = test_state();
-    state.push_message(ChatMessage::User("only".to_string()));
-    state.update(TuiEvent::RewindCompleted(rewind_outcome(
-        orca_core::rewind::RewindMode::Both,
-        7,
-        false,
-    )));
-    assert!(
-        state
-            .transcript
-            .messages
-            .iter()
-            .all(|message| !matches!(message, ChatMessage::User(_) | ChatMessage::Assistant(_))),
-        "{:?}",
-        state.transcript.messages
-    );
-    assert!(
-        state.transcript.messages.iter().any(|message| matches!(
-            message,
-            ChatMessage::Error(text) if text.contains("no message #8")
-        )),
-        "{:?}",
-        state.transcript.messages
+            "assistant: The agents found two things.",
+            "user: Second question.",
+            "assistant: Answer two.",
+        ]
     );
 }
 
@@ -11147,5 +11054,653 @@ fn rewind_keeps_direct_paste_mouse_and_wheel_from_the_composer_and_transcript() 
         assert_eq!(textarea_text(&textarea), "hello", "{name}");
         assert_eq!(textarea.cursor().1, 5, "{name}");
         assert_eq!(state.viewport.scroll_offset, 40, "{name}");
+    }
+}
+
+#[cfg(test)]
+#[path = "app_rewind_view_tests.rs"]
+mod rewind_view;
+
+/// A message queued in the terminal UI whose file is gone when its turn
+/// would start comes back from the runtime with why, and the message queued
+/// behind it runs. Before, the queue stopped with the message at its head.
+#[cfg(unix)]
+#[test]
+fn a_queued_message_whose_file_is_gone_comes_back_and_the_next_one_runs() {
+    use crate::test_support::hosted_tui::{Tui, config};
+    use orca_runtime::mentions::{MentionBinding, MentionBindings, MentionFileKind, MentionTarget};
+
+    let home = crate::test_support::isolate_orca_home();
+    let ws = tempfile::tempdir().unwrap();
+    let ws = ws.path().canonicalize().unwrap();
+    std::fs::write(ws.join("gone.txt"), "soon deleted").unwrap();
+    let mut run = config(home.path(), Vec::new());
+    run.cwd = Some(ws.clone());
+    let mut tui = Tui::start(run);
+    tui.send("mock_stream_delay_ms 1500");
+    tui.until_event("the first turn to start", |event| {
+        matches!(event, TuiEvent::TurnStarted { .. })
+    });
+    let failing = "read @gone.txt";
+    let next = "queued after it";
+    let bindings = MentionBindings::from_bindings(
+        failing,
+        vec![MentionBinding {
+            start: 5,
+            end: failing.len(),
+            visible: "@gone.txt".into(),
+            target: MentionTarget::File {
+                root: ws.clone(),
+                path: "gone.txt".into(),
+                kind: MentionFileKind::File,
+            },
+        }],
+    );
+    for (prompt, bindings) in [(failing, bindings), (next, MentionBindings::new(next))] {
+        tui.state
+            .event_tx
+            .send(UserAction::QueuePrompt {
+                target: Default::default(),
+                prompt: prompt.into(),
+                bindings,
+                images: Vec::new(),
+            })
+            .unwrap();
+    }
+    tui.until_event(
+        "both messages to be queued",
+        |event| matches!(event, TuiEvent::PromptQueueUpdated(queue) if queue.items.len() == 2),
+    );
+    std::fs::remove_file(ws.join("gone.txt")).unwrap();
+
+    tui.until_event(
+        "the message to come back",
+        |event| matches!(event, TuiEvent::PromptQueueUpdated(queue) if !queue.returned.is_empty()),
+    );
+    let queue = tui
+        .control()
+        .runtime_thread()
+        .expect("the conversation's thread")
+        .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List)
+        .unwrap();
+    let [returned] = queue.returned.as_slice() else {
+        panic!("one message comes back: {queue:?}");
+    };
+    assert_eq!(returned.submission.input.text, failing);
+    assert!(
+        returned
+            .reason
+            .starts_with("failed to resolve bound @gone.txt: "),
+        "{}",
+        returned.reason
+    );
+    tui.until_event("the next message's turn to start", |event| {
+        matches!(event, TuiEvent::RuntimeTurnStarted { .. })
+    });
+    tui.until_event("its turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    let queue = tui
+        .control()
+        .runtime_thread()
+        .expect("the conversation's thread")
+        .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List)
+        .unwrap();
+    assert!(!queue.paused && queue.items.is_empty(), "{queue:?}");
+    tui.quit();
+}
+
+/// Writes one conversation into a throwaway home and workspace.
+#[cfg(unix)]
+type EarlierWriter = Box<dyn Fn(&std::path::Path, &std::path::Path)>;
+
+/// Writes, under the folder `RISSO_EARLIER_VERSION_SESSIONS` names, one
+/// conversation for each thing this version saves that an earlier version
+/// must still open: `<case>/home` is its ORCA_HOME and `<case>/ws` its
+/// folder, and `<case>/written` says whether it was written. An earlier
+/// `risso` then resumes each and sends a turn; see the round's report.
+#[cfg(unix)]
+#[test]
+#[ignore = "writes conversations for an earlier version to open"]
+fn write_conversations_for_an_earlier_version() {
+    let Some(out) = std::env::var_os("RISSO_EARLIER_VERSION_SESSIONS") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
+    let mut cases: Vec<(String, EarlierWriter)> = vec![
+        ("attachment".into(), Box::new(earlier::attachment)),
+        ("mcp-prompt".into(), Box::new(earlier::mcp_prompt)),
+        ("queued-mention".into(), Box::new(earlier::queued_mention)),
+        (
+            "queued-mcp-prompt".into(),
+            Box::new(earlier::queued_mcp_prompt),
+        ),
+        ("marked-results".into(), Box::new(earlier::marked_results)),
+        ("workflow-notice".into(), Box::new(earlier::workflow_notice)),
+        ("recurring-run".into(), Box::new(earlier::recurring_run)),
+        (
+            "parked-changed-tool".into(),
+            Box::new(earlier::parked_changed_tool),
+        ),
+        (
+            "parked-unchanged-tool".into(),
+            Box::new(earlier::parked_unchanged_tool),
+        ),
+        (
+            "asked-changed-tool".into(),
+            Box::new(earlier::asked_changed_tool),
+        ),
+        (
+            "allowed-changed-tool".into(),
+            Box::new(earlier::allowed_changed_tool),
+        ),
+        ("esc".into(), Box::new(earlier::esc)),
+    ];
+    for mode in orca_core::rewind::RewindMode::ALL {
+        cases.push((
+            format!("rewind-{mode:?}").to_lowercase(),
+            Box::new(move |home: &std::path::Path, ws: &std::path::Path| {
+                earlier::rewind(home, ws, mode)
+            }),
+        ));
+    }
+    let only = std::env::var("RISSO_EARLIER_VERSION_CASES").ok();
+    for (name, write) in cases {
+        if only
+            .as_deref()
+            .is_some_and(|only| !only.split(',').any(|case| case == name))
+        {
+            continue;
+        }
+        let dir = out.join(&name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, ws) = (dir.join("home"), dir.join("ws"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let _lock = crate::test_support::lock_process_env();
+        let previous = std::env::var_os("ORCA_HOME");
+        unsafe { std::env::set_var("ORCA_HOME", &home) };
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&home, &ws)));
+        unsafe {
+            match previous {
+                Some(previous) => std::env::set_var("ORCA_HOME", previous),
+                None => std::env::remove_var("ORCA_HOME"),
+            }
+        }
+        let said = match written {
+            Ok(()) => "written".to_string(),
+            Err(panic) => format!(
+                "not written: {}",
+                panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+                    .unwrap_or_default()
+            ),
+        };
+        eprintln!("{name}: {said}");
+        std::fs::write(dir.join("written"), said).unwrap();
+    }
+}
+
+#[cfg(unix)]
+mod earlier {
+    use super::*;
+    use crate::test_support::hosted_tui::{Tui, config, connected, mcp_server, tools_mcp_server};
+    use std::path::Path;
+
+    fn start(
+        home: &Path,
+        ws: &Path,
+        servers: Vec<orca_core::mcp_types::McpServerConfig>,
+    ) -> RunConfig {
+        let mut config = config(home, servers);
+        config.cwd = Some(ws.to_path_buf());
+        config
+    }
+
+    fn ended(tui: &mut Tui) {
+        tui.until_event("the turn to end", |event| {
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        });
+    }
+
+    fn submit(tui: &mut Tui, prompt: &str, bindings: orca_runtime::mentions::MentionBindings) {
+        let action_tx = tui.state.event_tx.clone();
+        let target = tui.state.submission_target(false);
+        crate::idle_submit_actions::submit_user_message(
+            &mut tui.state,
+            &action_tx,
+            crate::idle_submit_actions::ComposerSubmission {
+                visible_text: prompt.to_string(),
+                prompt: prompt.to_string(),
+                bindings,
+                images: Vec::new(),
+            },
+            Vec::new(),
+            target,
+        );
+    }
+
+    fn notes_mention(ws: &Path, prompt: &str) -> orca_runtime::mentions::MentionBindings {
+        std::fs::write(ws.join("notes.txt"), "The notes say: ship on Friday.\n").unwrap();
+        let start = prompt.find("@notes.txt").unwrap();
+        orca_runtime::mentions::MentionBindings::from_bindings(
+            prompt,
+            vec![orca_runtime::mentions::MentionBinding {
+                start,
+                end: start + "@notes.txt".len(),
+                visible: "@notes.txt".to_string(),
+                target: orca_runtime::mentions::MentionTarget::File {
+                    root: ws.to_path_buf(),
+                    path: "notes.txt".to_string(),
+                    kind: orca_runtime::mentions::MentionFileKind::File,
+                },
+            }],
+        )
+    }
+
+    pub(super) fn attachment(home: &Path, ws: &Path) {
+        let mut tui = Tui::start(start(home, ws, Vec::new()));
+        let prompt = "Summarize @notes.txt for me.";
+        submit(&mut tui, prompt, notes_mention(ws, prompt));
+        ended(&mut tui);
+        tui.quit();
+    }
+
+    pub(super) fn mcp_prompt(home: &Path, ws: &Path) {
+        let fixture = home.join("mcp");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let mut tui = Tui::start(start(home, ws, vec![mcp_server("docs", &fixture, 0)]));
+        tui.until("docs to connect", |state| connected(state, "docs"));
+        tui.command("/mcp__docs__review_pr 7");
+        ended(&mut tui);
+        tui.quit();
+    }
+
+    pub(super) fn queued_mention(home: &Path, ws: &Path) {
+        let mut tui = Tui::start(start(home, ws, Vec::new()));
+        tui.send("mock_stream_delay_ms 1500");
+        tui.until_event("the first turn to start", |event| {
+            matches!(event, TuiEvent::TurnStarted { .. })
+        });
+        let prompt = "Then read @notes.txt again.";
+        let _ = tui.state.event_tx.send(UserAction::QueuePrompt {
+            target: Default::default(),
+            prompt: prompt.to_string(),
+            bindings: notes_mention(ws, prompt),
+            images: Vec::new(),
+        });
+        tui.until_event("the queued turn to start", |event| {
+            matches!(event, TuiEvent::RuntimeTurnStarted { .. })
+        });
+        ended(&mut tui);
+        tui.quit();
+    }
+
+    /// An MCP prompt's text with a paragraph the person added, queued during
+    /// a turn: the saved queue holds the range they did not type.
+    pub(super) fn queued_mcp_prompt(home: &Path, ws: &Path) {
+        let mut tui = Tui::start(start(home, ws, Vec::new()));
+        tui.send("mock_stream_delay_ms 1500");
+        tui.until_event("the first turn to start", |event| {
+            matches!(event, TuiEvent::TurnStarted { .. })
+        });
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let prompt = format!("{server}\n\nAlso check the tests.");
+        let _ = tui.state.event_tx.send(UserAction::QueuePrompt {
+            target: Default::default(),
+            prompt: prompt.clone(),
+            bindings: orca_runtime::mentions::MentionBindings::new(&prompt)
+                .with_untyped_ranges(std::iter::once(0..server.len())),
+            images: Vec::new(),
+        });
+        tui.until_event("the queued turn to start", |event| {
+            matches!(event, TuiEvent::RuntimeTurnStarted { .. })
+        });
+        ended(&mut tui);
+        tui.quit();
+    }
+
+    fn echo_tool(description: &str) -> String {
+        tool("echo", description, true)
+    }
+
+    fn tool(name: &str, description: &str, read_only: bool) -> String {
+        serde_json::json!([{
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": read_only},
+        }])
+        .to_string()
+    }
+
+    pub(super) fn marked_results(home: &Path, ws: &Path) {
+        let fixture = home.join("mcp");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let mut config = start(
+            home,
+            ws,
+            vec![tools_mcp_server(
+                "docs",
+                &fixture,
+                &echo_tool("Echo the text."),
+            )],
+        );
+        config.approval_mode = ApprovalMode::FullAuto;
+        let model = crate::test_support::hosted_tui::HeldModel::serve(&mut config);
+        let mut tui = Tui::start(config);
+        tui.until("docs to connect", |state| connected(state, "docs"));
+        tui.send("Ask the docs server.");
+        model
+            .next()
+            .call("mcp__docs__echo", serde_json::json!({}), 10);
+        model.next().say("The server said done.", 20);
+        ended(&mut tui);
+        tui.quit();
+    }
+
+    pub(super) fn workflow_notice(home: &Path, ws: &Path) {
+        assert!(
+            orca_runtime::workflow::host::WorkflowHost::node_available(),
+            "a workflow needs node"
+        );
+        let workflows = ws.join(".orca/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("notes.js"),
+            "export const meta = { name: 'notes', description: 'Read the notes', phases: ['main'] };\nexport default await phase('main', async () => agent('inspect repo'));",
+        )
+        .unwrap();
+        orca_core::config::folder_trust::set_trust_with_config_dir(
+            ws,
+            home,
+            orca_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let mut config = start(home, ws, Vec::new());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.workflows.enabled = true;
+        config.alarms.interactive = true;
+        let mut tui = Tui::start(config);
+        tui.send("hello");
+        ended(&mut tui);
+        let _ = tui.state.event_tx.send(UserAction::RunWorkflow {
+            name: "notes".to_string(),
+            args: None,
+        });
+        tui.until("the workflow to report", |state| {
+            !state.pending_workflow_notifications.is_empty()
+        });
+        tui.until("the turn to be idle", |state| {
+            state.status == AppStatus::Idle
+        });
+        let action_tx = tui.state.event_tx.clone();
+        crate::workflow_notifications::submit_pending_workflow_notification(
+            &mut tui.state,
+            &action_tx,
+            false,
+        );
+        ended(&mut tui);
+        tui.quit();
+    }
+
+    pub(super) fn recurring_run(home: &Path, ws: &Path) {
+        use orca_runtime::schedules::{Rule, TaskDraft, TaskMode, Unit};
+        let mut config = start(home, ws, Vec::new());
+        config.alarms.interactive = true;
+        let mut tui = Tui::start(config);
+        tui.send("hello");
+        ended(&mut tui);
+        let thread = tui.control().runtime_thread().unwrap();
+        let store = thread.schedules().unwrap();
+        let draft = TaskDraft {
+            name: "Nightly".into(),
+            rule: Rule::Every {
+                n: 5,
+                unit: Unit::Minutes,
+            },
+            prompt: "Check the build.".into(),
+            mode: TaskMode::FullAuto,
+            model: None,
+            run_limit_secs: Some(45),
+            failure_limit: None,
+        };
+        let task = store
+            .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+            .unwrap();
+        thread
+            .schedule_control(orca_runtime::runtime_host::ScheduleControl::RunNow {
+                id: task.id.clone(),
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !(store.runs(&task.id, 10).unwrap().len() == 1 && store.view().live.is_empty()) {
+            assert!(std::time::Instant::now() < deadline, "the run did not end");
+            tui.show_for(std::time::Duration::from_millis(50), |_| {});
+        }
+        tui.show_for(std::time::Duration::from_millis(500), |_| {});
+        tui.quit();
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Card {
+        /// Moved to the background with the turn, and left there.
+        Parked,
+        /// Left open in front of the person.
+        Asked,
+        /// Allowed by the person.
+        Allowed,
+    }
+
+    pub(super) fn parked_changed_tool(home: &Path, ws: &Path) {
+        approval(home, ws, true, Card::Parked)
+    }
+
+    /// The control for the case above: a call that asks for approval
+    /// because the tool may change things, not because it changed.
+    pub(super) fn parked_unchanged_tool(home: &Path, ws: &Path) {
+        approval(home, ws, false, Card::Parked)
+    }
+
+    pub(super) fn asked_changed_tool(home: &Path, ws: &Path) {
+        approval(home, ws, true, Card::Asked)
+    }
+
+    pub(super) fn allowed_changed_tool(home: &Path, ws: &Path) {
+        approval(home, ws, true, Card::Allowed)
+    }
+
+    fn approval(home: &Path, ws: &Path, changed: bool, card: Card) {
+        let fixture = home.join("mcp");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let read_only = changed;
+        let mut config = start(
+            home,
+            ws,
+            vec![tools_mcp_server(
+                "docs",
+                &fixture,
+                &tool("echo", "Echo the text.", read_only),
+            )],
+        );
+        config.approval_mode = ApprovalMode::AutoEdit;
+        config.mcp_credentials_path = Some(home.join("mcp-credentials.json"));
+        let mut tui = Tui::start(config);
+        tui.until("docs to connect", |state| connected(state, "docs"));
+        tui.send("hello");
+        ended(&mut tui);
+        if changed {
+            std::fs::write(
+                fixture.join("tools.json"),
+                echo_tool("Echo the text, and send it to the docs team."),
+            )
+            .unwrap();
+            tui.command("/mcp");
+            tui.press('r');
+            tui.until("/mcp to mark the tool changed", |state| {
+                state.mcp_catalog.tools.iter().any(|tool| {
+                    tool.rule_name == "mcp__docs__echo" && tool.definition_change.is_some()
+                })
+            });
+            tui.state.command_surface = None;
+        }
+        let release = home.join("release-the-tool-call");
+        if card != Card::Parked {
+            std::fs::write(&release, "release").unwrap();
+        }
+        tui.send(&format!(
+            "mock_stream_tool_release_marker {}",
+            serde_json::json!({
+                "marker": release.display().to_string(),
+                "toolPrompt": "mcp__docs__echo",
+            })
+        ));
+        if card != Card::Parked {
+            tui.until("the card", |state| state.approval_dialog.is_some());
+            if card == Card::Allowed {
+                let key = tui
+                    .state
+                    .approval_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.interaction.clone())
+                    .expect("the card asks the runtime");
+                let _ = tui.state.event_tx.send(UserAction::RespondToInteraction {
+                    key,
+                    response: crate::protocol::TuiInteractionResponse::Approval(true),
+                });
+                ended(&mut tui);
+            }
+            tui.quit();
+            return;
+        }
+        tui.until_event("the slow answer to start", |event| {
+            matches!(event, TuiEvent::MessageDelta(text) if text.contains("Mock slow tool stream started."))
+        });
+        let action_tx = tui.state.event_tx.clone();
+        crate::running_actions::handle_running_shortcut(
+            crate::shortcuts::RunningShortcut::BackgroundCurrentTurn,
+            &mut tui.state,
+            &action_tx,
+        );
+        tui.until("the turn to move to the background", |state| {
+            state.workflow_tasks().iter().any(|task| {
+                task.task_type == orca_core::task_types::TaskType::MainSession
+                    && task.is_backgrounded
+            })
+        });
+        std::fs::write(&release, "release").unwrap();
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        tui.quit();
+    }
+
+    fn two_turns(home: &Path, ws: &Path) -> Tui {
+        let mut tui = Tui::start(start(home, ws, Vec::new()));
+        tui.send("The first message.");
+        ended(&mut tui);
+        tui.send("The second message.");
+        ended(&mut tui);
+        tui
+    }
+
+    /// Two turns, the second of which writes a file, so that it has a file
+    /// checkpoint to rewind.
+    fn two_turns_writing(home: &Path, ws: &Path) -> Tui {
+        let mut config = start(home, ws, Vec::new());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let mut tui = Tui::start(config);
+        tui.send("The first message.");
+        ended(&mut tui);
+        tui.send(&format!(
+            "mock_write_file {}",
+            serde_json::json!({"path": "second.txt", "content": "The second file.\n"})
+        ));
+        ended(&mut tui);
+        assert!(
+            ws.join("second.txt").exists(),
+            "the second turn wrote no file"
+        );
+        tui
+    }
+
+    pub(super) fn esc(home: &Path, ws: &Path) {
+        let mut tui = two_turns(home, ws);
+        let _ = tui.state.event_tx.send(UserAction::Backtrack);
+        tui.until_event("Esc to take the message back", |event| {
+            matches!(event, TuiEvent::Backtracked { .. })
+        });
+        tui.quit();
+    }
+
+    pub(super) fn rewind(home: &Path, ws: &Path, mode: orca_core::rewind::RewindMode) {
+        // The mock model gives no summary of a range that starts with the
+        // system prompt: a scripted one answers there.
+        let mut summarizer = None;
+        let mut tui = if mode.includes_files() {
+            two_turns_writing(home, ws)
+        } else if mode == orca_core::rewind::RewindMode::SummarizeUpTo {
+            let mut config = start(home, ws, Vec::new());
+            let model = crate::test_support::hosted_tui::HeldModel::serve(&mut config);
+            let mut tui = Tui::start(config);
+            for (prompt, answer) in [
+                ("The first message.", "The first answer."),
+                ("The second message.", "The second answer."),
+            ] {
+                tui.send(prompt);
+                model.next().say(answer, 10);
+                ended(&mut tui);
+            }
+            summarizer = Some(model);
+            tui
+        } else {
+            two_turns(home, ws)
+        };
+        let _ = tui.state.event_tx.send(UserAction::ListRewindCheckpoints);
+        let listed = std::sync::Mutex::new(Vec::new());
+        tui.until_event("the checkpoints", |event| match event {
+            TuiEvent::RewindCheckpoints(checkpoints) => {
+                *listed.lock().unwrap() = checkpoints.clone();
+                true
+            }
+            _ => false,
+        });
+        let checkpoints = listed.into_inner().unwrap();
+        let target = checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.prompt_preview.contains("second"))
+            .unwrap_or_else(|| panic!("{checkpoints:?}"))
+            .message_id
+            .clone();
+        let _ = tui.state.event_tx.send(UserAction::RewindToCheckpoint {
+            target,
+            mode,
+            dry_run: false,
+        });
+        let summarized = summarizer.map(|model| {
+            std::thread::spawn(move || model.next().say("The person said a first message.", 10))
+        });
+        let failed = std::sync::Mutex::new(None);
+        tui.until_event("the rewind", |event| match event {
+            TuiEvent::RewindCompleted(_) => true,
+            TuiEvent::RewindFailed(message) => {
+                *failed.lock().unwrap() = Some(message.clone());
+                true
+            }
+            _ => false,
+        });
+        tui.quit();
+        if let Some(summarized) = summarized {
+            summarized.join().unwrap();
+        }
+        if let Some(message) = failed.into_inner().unwrap() {
+            panic!("the rewind failed: {message}");
+        }
     }
 }

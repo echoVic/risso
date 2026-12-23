@@ -645,10 +645,7 @@ impl JsonlSurfaceAdapter {
                 });
         let settings_preparation = settings_preparation(config, permissions, baseline)?;
         let turn_id = TurnId::new();
-        let input = SurfaceInputRequest {
-            blocks: NonEmptyVec::try_new(SurfaceInputRequest::prompt_blocks(prompt, typed))
-                .map_err(|error| io::Error::other(error.to_string()))?,
-        };
+        let input = SurfaceInputRequest::prompt(prompt, typed, []);
         let rpc_id_digest = Sha256Digest::new(Sha256::digest(rpc_id.to_string().as_bytes()).into());
         let intent = OperationRequestIntent {
             correlation: OperationIngressCorrelation::JsonlThreadTurn {
@@ -756,10 +753,7 @@ impl JsonlSurfaceAdapter {
                         .map(|root| root.as_path().to_path_buf())
                         .collect()
                 });
-        let input = SurfaceInputRequest {
-            blocks: NonEmptyVec::try_new(SurfaceInputRequest::prompt_blocks(prompt, typed))
-                .map_err(|error| io::Error::other(error.to_string()))?,
-        };
+        let input = SurfaceInputRequest::prompt(prompt, typed, []);
         let rpc_id_digest = Sha256Digest::new(Sha256::digest(rpc_id.to_string().as_bytes()).into());
         let intent = OperationRequestIntent {
             correlation: OperationIngressCorrelation::JsonlStatelessSubmit { rpc_id_digest },

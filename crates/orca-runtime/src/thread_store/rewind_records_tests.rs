@@ -848,3 +848,197 @@ fn summarize_up_to_fold_drains_leading_messages_before_the_target() {
         );
     });
 }
+
+/// The turn the fixture's last saved message belongs to.
+fn last_turn(fixture: &Fixture) -> TurnId {
+    let text = std::fs::read_to_string(&fixture.path).expect("read transcript bytes");
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| line.contains("\"conversation.message\""))
+        .expect("a saved message");
+    let value: serde_json::Value = serde_json::from_str(line).expect("message record");
+    TurnId::parse(value["turn_id"].as_str().expect("message turn id")).expect("a turn id")
+}
+
+fn rewound(fixture: &Fixture) -> super::RewoundTurns {
+    super::read_rewound_turns(&fixture.path).expect("read rewound turns")
+}
+
+#[test]
+fn a_truncate_removes_the_turns_it_cut_and_keeps_the_earlier_ones() {
+    crate::history::with_redirected_orca_home("rewound-truncate", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        assert!(rewound(&fixture).is_empty(), "no rewind removes nothing");
+
+        fixture.append_rewind(&second_id, 2);
+
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [second, third].into_iter().collect());
+        assert!(!turns.removed.contains(&first));
+        assert!(turns.cut_inside.is_empty());
+    });
+}
+
+#[test]
+fn a_rewind_to_a_message_given_while_a_turn_ran_cuts_inside_that_turn() {
+    crate::history::with_redirected_orca_home("rewound-steer", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_user("prompt");
+        let turn = last_turn(&fixture);
+        fixture.append_assistant("started");
+        // A message given while the turn runs is saved in that turn.
+        fixture
+            .writer
+            .append_message(&Message::user("steer".to_string()))
+            .expect("append steer");
+        let steer = fixture.last_message_id();
+        assert_eq!(last_turn(&fixture), turn);
+        fixture.append_assistant("answer to the steer");
+
+        fixture.append_rewind(&steer, 2);
+
+        let turns = rewound(&fixture);
+        assert!(turns.removed.is_empty(), "the turn keeps its first part");
+        assert_eq!(
+            turns.cut_inside.get(&turn),
+            Some(&super::TurnCut {
+                kept_prompts: 1,
+                surface_seq: None,
+            })
+        );
+    });
+}
+
+#[test]
+fn a_summarize_removes_nothing_and_a_later_truncate_removes_what_it_stands_for() {
+    crate::history::with_redirected_orca_home("rewound-summarize-from", |_home| {
+        let mut fixture = Fixture::new();
+        let (first_id, _) = fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                "item_unused",
+                "summarize_from",
+                2,
+                0,
+                "summary of the second and third turns",
+            ))
+            .expect("append summarize_from record");
+        assert!(rewound(&fixture).is_empty(), "a summarize removes nothing");
+
+        let (fourth_id, _) = fixture.append_turn("fourth", "fourth reply");
+        let fourth = last_turn(&fixture);
+        // A truncate that keeps the summary keeps the turns it stands for.
+        fixture.append_rewind(&fourth_id, 3);
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [fourth.clone()].into_iter().collect());
+
+        // A truncate that cuts the summary removes them.
+        fixture.append_rewind(&first_id, 0);
+        let turns = rewound(&fixture);
+        assert_eq!(
+            turns.removed,
+            [first, second, third, fourth].into_iter().collect()
+        );
+    });
+}
+
+#[test]
+fn a_truncate_after_a_summary_of_the_front_keeps_the_summarized_turns() {
+    crate::history::with_redirected_orca_home("rewound-summarize-up-to", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        let (third_id, _) = fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                "item_unused",
+                "summarize_up_to",
+                0,
+                2,
+                "summary of the first turn",
+            ))
+            .expect("append summarize_up_to record");
+        assert!(rewound(&fixture).is_empty(), "a summarize removes nothing");
+
+        // The summary and the second turn stay; the third goes.
+        fixture.append_rewind(&third_id, 3);
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [third].into_iter().collect());
+        assert!(!turns.removed.contains(&first) && !turns.removed.contains(&second));
+    });
+}
+
+#[test]
+fn a_second_rewind_after_a_new_turn_removes_both_cuts() {
+    crate::history::with_redirected_orca_home("rewound-twice", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_rewind(&second_id, 2);
+        let (after_id, _) = fixture.append_turn("after the rewind", "its reply");
+        let after = last_turn(&fixture);
+        fixture.append_turn("one more", "its reply");
+        let more = last_turn(&fixture);
+
+        fixture.append_rewind(&after_id, 2);
+
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [second, after, more].into_iter().collect());
+        assert!(!turns.removed.contains(&first));
+    });
+}
+
+#[test]
+fn messages_saved_without_turn_ids_remove_nothing() {
+    crate::history::with_redirected_orca_home("rewound-no-turn-ids", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_user("first");
+        fixture.append_user("second");
+        // Messages saved before they carried ids.
+        let text = std::fs::read_to_string(&fixture.path).expect("read transcript bytes");
+        let old = text
+            .lines()
+            .map(|line| {
+                let mut value: serde_json::Value = serde_json::from_str(line).expect("record");
+                if value["type"] == "conversation.message" {
+                    let record = value.as_object_mut().expect("record object");
+                    record.remove("id");
+                    record.remove("turn_id");
+                }
+                value.to_string() + "\n"
+            })
+            .collect::<String>();
+        std::fs::write(&fixture.path, old).expect("write old transcript");
+        assert!(
+            !std::fs::read_to_string(&fixture.path)
+                .expect("read transcript bytes")
+                .contains("\"turn_id\""),
+            "saved without turn ids"
+        );
+        fixture.append_rewind("item_unused", 1);
+
+        assert_eq!(fixture.transcript().messages.len(), 1, "the rewind applies");
+        assert!(rewound(&fixture).is_empty(), "when in doubt, show");
+    });
+}

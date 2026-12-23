@@ -525,6 +525,7 @@ fn surface_request_text_numbers_only_images_and_skips_empty_text() {
             },
         ])
         .unwrap(),
+        typed: None,
     };
 
     assert_eq!(
@@ -533,12 +534,51 @@ fn surface_request_text_numbers_only_images_and_skips_empty_text() {
     );
 }
 
-/// A prompt a client built from what was typed and what it attached goes
-/// through the surface as `Text` and `Attached` blocks: they join back to
-/// the prompt, with no line break beside an attached block, and the
-/// resolved input says what of it was typed.
+/// A prompt with attached text is saved as v0.6.5 saves a prompt, so that
+/// version still opens the conversation: one `Text` block with the whole
+/// prompt, and beside the blocks what of it was typed, which v0.6.5 does
+/// not read. A request v0.6.5 saved, without it, was typed whole.
 #[test]
-fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
+fn a_prompt_with_attached_text_is_saved_as_v065_saves_a_prompt() {
+    use orca_core::conversation::TypedParts;
+    const V065_BLOCKS: [&str; 5] = ["Text", "Binding", "ResourceLink", "EmbeddedText", "Image"];
+    let typed = "check @memo";
+    let prompt = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
+    for record in [TypedParts::one(0..typed.len()), TypedParts::none()] {
+        let request = surface::SurfaceInputRequest::prompt(&prompt, Some(&record), []);
+        let saved = serde_json::to_value(&request).unwrap();
+        let blocks = saved["blocks"].as_array().unwrap();
+        for block in blocks {
+            let kind = block.as_object().unwrap().keys().next().unwrap();
+            assert!(
+                V065_BLOCKS.contains(&kind.as_str()),
+                "v0.6.5 does not know a {kind} block: {saved}"
+            );
+        }
+        assert_eq!(
+            saved["blocks"],
+            serde_json::json!([{"Text": {"text": prompt}}]),
+            "{record:?}"
+        );
+        let resolved =
+            resolve_surface_input(&serde_json::from_value(saved.clone()).unwrap()).unwrap();
+        assert_eq!(resolved.canonical_text.as_str(), prompt);
+        assert_eq!(surface_input_typed_parts(&resolved), Some(record));
+    }
+    let v065: surface::SurfaceInputRequest =
+        serde_json::from_value(serde_json::json!({"blocks": [{"Text": {"text": prompt}}]}))
+            .unwrap();
+    let resolved = resolve_surface_input(&v065).unwrap();
+    assert_eq!(resolved.canonical_text.as_str(), prompt);
+    assert_eq!(surface_input_typed_parts(&resolved), None);
+}
+
+/// A prompt a client built from what was typed and what it attached goes
+/// through the surface as one `Text` block and the record of what was
+/// typed: the resolved input says what of the prompt was typed, and an
+/// image's label after it was typed too.
+#[test]
+fn a_prompts_record_says_what_of_it_was_typed() {
     use orca_core::conversation::TypedParts;
     let typed = "check @memo";
     let prompt = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
@@ -548,14 +588,16 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
         },
         detail: surface::SurfaceImageDetail::Low,
     };
-    for (record, with_image, text, typed_parts) in [
+    for (prompt, record, with_image, text, typed_parts) in [
         (
+            prompt.as_str(),
             Some(TypedParts::one(0..typed.len())),
             false,
             prompt.clone(),
             Some(TypedParts::one(0..typed.len())),
         ),
         (
+            prompt.as_str(),
             Some(TypedParts::one(0..typed.len())),
             true,
             format!("{prompt}\n[Image #1]"),
@@ -566,21 +608,43 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
         ),
         // Nothing typed: an MCP prompt's text.
         (
+            prompt.as_str(),
             Some(TypedParts::none()),
             false,
             prompt.clone(),
             Some(TypedParts::none()),
         ),
-        // All typed: one text block, as before.
-        (None, false, prompt.clone(), None),
+        // A record that does not fit the text says nothing was typed.
+        (
+            prompt.as_str(),
+            Some(TypedParts::one(0..prompt.len() + 1)),
+            false,
+            prompt.clone(),
+            Some(TypedParts::none()),
+        ),
+        // A frame around typed text, as a recurring run's prompt has.
+        (
+            "<task>\nRun $deploy\n</task>",
+            Some(TypedParts::one(7..18)),
+            false,
+            "<task>\nRun $deploy\n</task>".to_string(),
+            Some(TypedParts::one(7..18)),
+        ),
+        // All typed: as before.
+        (prompt.as_str(), None, false, prompt.clone(), None),
+        (
+            prompt.as_str(),
+            Some(TypedParts::one(0..prompt.len())),
+            false,
+            prompt.clone(),
+            None,
+        ),
     ] {
-        let mut blocks = surface::SurfaceInputRequest::prompt_blocks(&prompt, record.as_ref());
-        if with_image {
-            blocks.push(image.clone());
-        }
-        let request = surface::SurfaceInputRequest {
-            blocks: surface::NonEmptyVec::try_new(blocks).unwrap(),
-        };
+        let request = surface::SurfaceInputRequest::prompt(
+            prompt,
+            record.as_ref(),
+            with_image.then(|| image.clone()),
+        );
         let resolved = resolve_surface_input(&request).unwrap();
         assert_eq!(resolved.canonical_text.as_str(), text, "{record:?}");
         assert_eq!(
@@ -589,24 +653,6 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
             "{record:?}"
         );
     }
-    // A frame around typed text, as a recurring run's prompt has.
-    let framed = "<task>\nRun $deploy\n</task>";
-    let record = TypedParts::one(7..18);
-    let blocks = surface::SurfaceInputRequest::prompt_blocks(framed, Some(&record));
-    assert!(matches!(
-        blocks.as_slice(),
-        [
-            surface::SurfaceInputRequestBlock::Attached { .. },
-            surface::SurfaceInputRequestBlock::Text { text },
-            surface::SurfaceInputRequestBlock::Attached { .. },
-        ] if text.as_str() == "Run $deploy"
-    ));
-    let resolved = resolve_surface_input(&surface::SurfaceInputRequest {
-        blocks: surface::NonEmptyVec::try_new(blocks).unwrap(),
-    })
-    .unwrap();
-    assert_eq!(resolved.canonical_text.as_str(), framed);
-    assert_eq!(surface_input_typed_parts(&resolved), Some(record));
 }
 
 /// A file an ACP client embeds in a prompt is not typed: what it holds
@@ -631,6 +677,7 @@ fn a_file_an_acp_client_embeds_is_not_typed() {
             },
         ])
         .unwrap(),
+        typed: None,
     };
     let resolved = resolve_surface_input(&request).unwrap();
     let text = "look at\n$deploy:attacker-arg\nthen $deploy:staging";
@@ -4324,6 +4371,7 @@ fn surface_user_turn_intent(
                 },
             ])
             .unwrap(),
+            typed: None,
         }),
         replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
         settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
@@ -4751,6 +4799,7 @@ fn supplied_surface_goal_input(text: &str) -> surface::GoalRunInput {
                 },
             ])
             .unwrap(),
+            typed: None,
         },
     }
 }
@@ -7100,7 +7149,9 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         | "approval-resolved"
         | "approval-denied"
         | "approval-reused-id"
-        | "approval-mcp" => {
+        | "approval-mcp"
+        | "approval-two-calls"
+        | "approval-refused" => {
             let fixture = serde_json::json!({"marker": release.0, "toolPrompt": "task_list"});
             format!("mock_stream_tool_release_marker {fixture}")
         }
@@ -7130,7 +7181,13 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
     // These scenarios restart from a durable outcome before the actor sees it.
     let _hold_notification = matches!(
         mode,
-        "completed" | "cancelled-ready" | "approval" | "approval-reused-id" | "approval-mcp"
+        "completed"
+            | "cancelled-ready"
+            | "approval"
+            | "approval-reused-id"
+            | "approval-mcp"
+            | "approval-two-calls"
+            | "approval-refused"
     )
     .then(|| hold_provider_completion_notification(&reserved.operation_id));
     let admitted = committed_surface_value(
@@ -7234,6 +7291,33 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         for call in &mut response.response.tool_calls {
             call.function_name = "mcp__slow__wait".into();
         }
+        registry
+            .record_typed_provider_outcome(task_id.as_str(), outcome)
+            .unwrap();
+    }
+    if mode == "approval-two-calls" {
+        // A reply with two calls, as one saved by a version that could not
+        // park it: the outcome is durable, and no suspension was committed.
+        let registry = thread.task_registry();
+        let mut outcome = registry.typed_provider_outcome(task_id.as_str()).unwrap();
+        let response = outcome.response.as_mut().unwrap();
+        let second_step = response
+            .response
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                orca_core::provider_types::ProviderStep::ToolCall(request) => {
+                    let mut request = request.clone();
+                    request.id = "mock-tool-2".into();
+                    Some(orca_core::provider_types::ProviderStep::ToolCall(request))
+                }
+                _ => None,
+            })
+            .expect("the reply holds a call");
+        response.response.steps.push(second_step);
+        let mut second_call = response.response.tool_calls[0].clone();
+        second_call.id = "mock-tool-2".into();
+        response.response.tool_calls.push(second_call);
         registry
             .record_typed_provider_outcome(task_id.as_str(), outcome)
             .unwrap();
@@ -7391,6 +7475,9 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
     assert_eq!(fixture_mode, mode);
     let cwd = tempfile::tempdir().unwrap();
     let host = RuntimeHost::start().expect("start durable provider outcome recovery host");
+    if mode == "approval-refused" {
+        crate::background_turn::refuse_parking_for_test(&thread_id);
+    }
     let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id));
     let thread = if mode == "approval-mcp" {
         #[cfg(unix)]
@@ -7483,7 +7570,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                 )
             }));
         }
-        "approval" | "approval-finalizing" | "approval-mcp" => {
+        "approval" | "approval-finalizing" | "approval-mcp" | "approval-two-calls" => {
             assert!(
                 snapshot
                     .background_operations
@@ -7518,6 +7605,19 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
             assert_eq!(pending_tool.request.action, action);
             assert_eq!(pending_tool.request.raw_arguments.as_str(), "{}");
             assert!(pending_tool.result.is_none());
+            if mode == "approval-two-calls" {
+                assert!(
+                    snapshot.tools.iter().any(|tool| {
+                        tool.request.tool_call_id.as_str() == "mock-tool-2"
+                            && tool.result.is_none()
+                            && operation
+                                .agent_loop_turns
+                                .iter()
+                                .any(|turn| turn.turn_id == tool.request.turn_id)
+                    }),
+                    "the recovered reply keeps its second call"
+                );
+            }
             let interaction = snapshot
                 .interactions
                 .iter()
@@ -7535,6 +7635,25 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                 interaction.route,
                 surface::SurfaceInteractionRoute::Unassigned { .. }
             ));
+        }
+        "approval-refused" => {
+            // A saved reply whose call the runtime refuses to park, as a
+            // rule that never changes its mind would: the turn ends as
+            // failed and says why, and the conversation opens.
+            assert!(snapshot.background_operations.is_empty());
+            assert!(matches!(
+                operation.terminal.as_ref().map(|record| &record.terminal),
+                Some(surface::OperationTerminal::Failed { message, .. })
+                    if message.as_str() == TURN_THAT_CANNOT_PARK
+            ));
+            assert_eq!(task.status, surface::SurfaceTaskStatus::Failed);
+            assert!(snapshot.interactions.iter().all(|interaction| {
+                interaction.fence.operation_id != operation_id
+                    || !matches!(
+                        interaction.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Requested
+                    )
+            }));
         }
         "approval-resolved" => {
             let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
@@ -7766,6 +7885,8 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
         "approval-reused-id",
         #[cfg(unix)]
         "approval-mcp",
+        "approval-two-calls",
+        "approval-refused",
     ] {
         for phase in ["seed", "recover"] {
             let phase = format!("{phase}-{mode}");
@@ -13414,6 +13535,35 @@ fn a_kept_agent_outlives_its_parents_failed_turn() {
     test.assert_child_succeeded(1);
     test.assert_late_end("stage3 reply hold", (11, 12, 1));
     test.assert_parent_model_received_once("stage3 reply hold");
+    test.host.shutdown().unwrap();
+}
+
+#[test]
+fn a_childs_prompt_the_model_wrote_counts_nothing_as_typed() {
+    // The model writes a subagent's prompt: a `$skill:arg` in it must not
+    // be invoked in the child.
+    let test = KeptQueueTest::after_parent_failure();
+    test.first.release();
+    test.assert_child_succeeded(1);
+    let saved = crate::thread_store::load_session(test.child.session_id().unwrap()).unwrap();
+    // The child's thread opens with its role's instructions; the prompt
+    // follows.
+    let records: Vec<_> = saved
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, typed, .. } if content.starts_with("mock_stage3 ") => {
+                Some((content.clone(), typed.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].1,
+        Some(orca_core::conversation::TypedParts::none()),
+        "the child's first prompt records that nothing of it was typed"
+    );
     test.host.shutdown().unwrap();
 }
 
@@ -22869,8 +23019,92 @@ fn turn_disposition_keeps_advanced_interrupted_and_blocked_distinct() {
 }
 
 #[test]
-fn goal_continuation_envelope_carries_plan_and_resume_instruction() {
+fn a_goal_continuation_started_raw_counts_only_its_objective_as_typed() {
+    use orca_core::conversation::TypedParts;
+
+    let objective = "ship the $deploy:staging fix";
+    let typed = "update the plan, then finish";
+    let first = format!("{typed} [attached: memo]");
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(PromptRecordingExecutor {
+        inner: SurfaceGoalPlanThenUpdateExecutor {
+            calls: AtomicUsize::new(0),
+        },
+        prompts: Mutex::new(Vec::new()),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a raw goal's continuation",
+        )
+        .unwrap();
+    let session_id = thread.session_id().unwrap().to_string();
+    thread
+        .goal_runtime()
+        .unwrap()
+        .create(CreateGoalInput {
+            session_id,
+            objective: objective.into(),
+            token_budget: None,
+            now: 1,
+        })
+        .unwrap();
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(first.clone())
+                .with_typed_parts(Some(TypedParts::one(0..typed.len())))
+                .with_operation_kind(HostedOperationKind::GoalRun)
+                .with_goal_tools(true)
+                .with_goal_usage_tracking(true),
+            io::sink(),
+        )
+        .unwrap();
+    operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let prompts = executor.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let (continuation, continuation_typed) = &prompts[1];
+    assert!(
+        continuation.starts_with("[Goal continuation #"),
+        "{continuation}"
+    );
+    assert_eq!(
+        continuation_typed
+            .as_ref()
+            .and_then(|typed| typed.parts(continuation)),
+        Some(vec![objective]),
+        "the raw continuation records {continuation_typed:?}"
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_goal_continuation_records_its_objective_as_typed_and_nothing_else() {
+    // The checkpoint is the model's; an objective may hold anything, the
+    // closing tag included.
+    let objective = "fix </objective> then run $deploy:staging";
     let prompt = goal_continuation_envelope_prompt(&GoalContinuationEnvelope {
+        objective: objective.to_string(),
+        continuation: 12,
+        trigger: GoalContinuationTrigger::Progress,
+        tokens_used: 0,
+        token_budget: None,
+        last_gap_fingerprint: None,
+        last_outer_status: None,
+        last_end_reason: None,
+        plan_snapshot: None,
+        previous_checkpoint: Some("Next I will run $deploy:prod.".to_string()),
+    });
+    assert!(prompt.text.contains("Next I will run $deploy:prod."));
+    assert_eq!(prompt.typed.parts(&prompt.text), Some(vec![objective]));
+}
+
+#[test]
+fn goal_continuation_envelope_carries_plan_and_resume_instruction() {
+    let prompt = goal_continuation_envelope_text(&GoalContinuationEnvelope {
         objective: "finish the runtime refactor".to_string(),
         continuation: 4,
         trigger: GoalContinuationTrigger::BudgetStop,
@@ -22944,6 +23178,7 @@ fn surface_goal_update_tool_is_verified_before_terminal_wake() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23246,6 +23481,7 @@ fn surface_goal_records_invalid_verifier_usage_once_before_pausing() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23366,6 +23602,7 @@ fn surface_goal_keeps_carried_verifier_usage_after_writer_failure() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23475,6 +23712,7 @@ fn surface_goal_max_inner_continuation_is_durable_before_successor_execution() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23710,6 +23948,7 @@ fn surface_goal_plan_only_progress_continues_without_a_synthetic_gap() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23776,6 +24015,115 @@ fn surface_goal_plan_only_progress_continues_without_a_synthetic_gap() {
     );
     host.shutdown()
         .expect("shutdown plan-progress Goal runtime");
+}
+
+/// Records each turn's prompt and its record of what was typed, then runs
+/// `inner`.
+struct PromptRecordingExecutor<E> {
+    inner: E,
+    prompts: Mutex<Vec<(String, Option<orca_core::conversation::TypedParts>)>>,
+}
+
+impl<E: ThreadOperationExecutor> ThreadOperationExecutor for PromptRecordingExecutor<E> {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.prompts
+            .lock()
+            .unwrap()
+            .push((request.prompt().to_string(), request.typed_parts().cloned()));
+        self.inner
+            .run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
+#[test]
+fn a_goal_continuation_counts_only_its_objective_as_typed() {
+    use orca_core::conversation::TypedParts;
+
+    let objective = "ship the $deploy:staging fix";
+    let typed = "update the plan, then finish";
+    // The first prompt has text the person did not type after theirs; the
+    // second has no record, as a prompt without an attachment.
+    let first = format!("{typed} [attached: memo]");
+    for record in [Some(TypedParts::one(0..typed.len())), None] {
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let executor = Arc::new(PromptRecordingExecutor {
+            inner: SurfaceGoalPlanThenUpdateExecutor {
+                calls: AtomicUsize::new(0),
+            },
+            prompts: Mutex::new(Vec::new()),
+        });
+        let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+        let thread = host
+            .start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                "a goal's continuation",
+            )
+            .unwrap();
+        let attachment = fresh_surface_attachment_with_capabilities(
+            &thread.surface(),
+            BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageGoal,
+            ]),
+        );
+        let output = committed_surface_value(
+            attachment
+                .client
+                .goal_mutation(
+                    surface_request_id(),
+                    surface::GoalMutationAction::SetAndRun {
+                        expected_goal: surface::ExpectedGoal::None,
+                        objective: surface::NonEmptyText::try_new(objective).unwrap(),
+                        token_budget: None,
+                        input: surface::GoalRunInput::Supplied {
+                            request: surface::SurfaceInputRequest::prompt(
+                                &first,
+                                record.as_ref(),
+                                [],
+                            ),
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), output.operation_id.unwrap())
+            .unwrap();
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { .. }
+        ));
+        let prompts = executor.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert_eq!(prompts[0], (first.clone(), record.clone()));
+        let (continuation, continuation_typed) = &prompts[1];
+        assert!(
+            continuation.starts_with("[Goal continuation #"),
+            "{continuation}"
+        );
+        assert_eq!(
+            continuation_typed
+                .as_ref()
+                .and_then(|typed| typed.parts(continuation)),
+            Some(vec![objective]),
+            "a continuation of a first prompt recorded as {record:?} records {continuation_typed:?}"
+        );
+        host.shutdown().unwrap();
+    }
 }
 
 #[test]
@@ -23890,6 +24238,7 @@ fn surface_goal_cost_budget_exhaustion_is_usage_limited_not_failed() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -24681,6 +25030,7 @@ fn prepared_surface_goal_continuation_recovers_without_reexecuting_successor() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -24859,6 +25209,7 @@ fn unappended_surface_goal_continuation_terminalizes_live_and_restarts_exactly()
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -24994,6 +25345,7 @@ fn surface_goal_store_finish_failure_terminalizes_live_and_restarts_exactly() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -25134,6 +25486,7 @@ fn surface_goal_recovery_admission_repair_failure_shutdown_is_bounded_and_restar
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -25260,6 +25613,7 @@ fn surface_goal_writer_finish_failure_after_admission_terminalizes_live() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -25365,6 +25719,7 @@ fn surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -26517,6 +26872,193 @@ fn runtime_prompt_queue_drains_fifo_after_active_turn_bits_spec_ut() {
         users,
         vec!["mock_stream_delay_ms 250", "queued first", "queued second"]
     );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+/// A queued message whose `@` mention names `path` under `root`.
+fn queued_file_mention(
+    root: &std::path::Path,
+    text: &str,
+    path: &str,
+) -> crate::prompt_queue::PromptQueueInput {
+    use crate::mentions::{MentionBinding, MentionBindings, MentionFileKind, MentionTarget};
+
+    let visible = format!("@{path}");
+    let start = text.find(&visible).expect("the text holds the mention");
+    crate::prompt_queue::PromptQueueInput {
+        text: text.into(),
+        mention_bindings: MentionBindings::from_bindings(
+            text,
+            vec![MentionBinding {
+                start,
+                end: start + visible.len(),
+                visible,
+                target: MentionTarget::File {
+                    root: root.to_path_buf(),
+                    path: path.into(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        ),
+        images: Vec::new(),
+    }
+}
+
+/// The queue once it has nothing left to start, or has stopped.
+fn settled_prompt_queue(thread: &RuntimeThreadHandle) -> crate::prompt_queue::PromptQueueSnapshot {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let queue = thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .expect("read prompt queue");
+        if queue.paused
+            || (queue.items.is_empty()
+                && queue.dispatch.is_none()
+                && matches!(thread.state(), Ok(RuntimeThreadState::Idle)))
+        {
+            return queue;
+        }
+        assert!(Instant::now() < deadline, "prompt queue did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels";
+
+#[test]
+fn a_queued_message_that_mentions_an_image_sends_the_image() {
+    use base64::Engine as _;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(root.join("shot.png"), PNG_BYTES).unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued image",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let mut pasted = queued_file_mention(&root, "look at @shot.png", "shot.png");
+    pasted.images.push(orca_core::conversation::ImageInput {
+        source: orca_core::conversation::ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "cGFzdGVk".into(),
+        },
+        detail: orca_core::conversation::ImageDetail::High,
+    });
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add { input: pasted })
+        .expect("queue the message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(
+        !queue.paused && queue.returned.is_empty(),
+        "the queued message did not start: {queue:?}"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let Some(Message::User {
+        content, images, ..
+    }) = snapshot
+        .messages()
+        .iter()
+        .rfind(|message| matches!(message, Message::User { .. }))
+    else {
+        panic!("no queued message ran");
+    };
+    // A test build reads a surface prompt with its whitespace collapsed (see
+    // the operation actor); the labels stand for the two images.
+    assert_eq!(
+        content,
+        "look at @shot.png [Attached image: @shot.png] [Image #1] [Image #2]"
+    );
+    // The mentioned image first, then the one pasted beside the text, as a
+    // typed turn sends them.
+    let sources = images
+        .iter()
+        .map(|image| match &image.source {
+            orca_core::conversation::ImageSource::Base64 { media_type, data } => {
+                (media_type.as_str(), data.as_str())
+            }
+            other => panic!("unexpected image source {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    let mentioned = base64::engine::general_purpose::STANDARD.encode(PNG_BYTES);
+    assert_eq!(
+        sources,
+        vec![("image/png", mentioned.as_str()), ("image/png", "cGFzdGVk")]
+    );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+#[test]
+fn a_queued_message_that_cannot_be_read_comes_back_and_the_queue_goes_on() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(root.join("gone.txt"), "soon deleted").unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued failure",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let failing = queued_file_mention(&root, "read @gone.txt", "gone.txt");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: failing.clone(),
+        })
+        .expect("queue the failing message");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: "queued after it".into(),
+        })
+        .expect("queue the next message");
+    std::fs::remove_file(root.join("gone.txt")).unwrap();
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(!queue.paused, "the queue stopped at the message: {queue:?}");
+    let [returned] = queue.returned.as_slice() else {
+        panic!("the message did not come back: {queue:?}");
+    };
+    assert_eq!(returned.submission.input, failing);
+    let not_found = root.join("gone.txt").canonicalize().unwrap_err();
+    assert_eq!(
+        returned.reason,
+        format!("failed to resolve bound @gone.txt: {not_found}")
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let users = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec!["mock_stream_delay_ms 250", "queued after it"]);
+    // What came back is not saved with the queue: a later run starts
+    // without it.
+    let path = crate::thread_store::find_session_path(thread.session_id().unwrap(), false)
+        .unwrap()
+        .expect("a recorded session");
+    let saved =
+        crate::thread_store::read_prompt_queue_snapshot(&path).expect("read the saved queue");
+    assert!(saved.returned.is_empty(), "{saved:?}");
     host.shutdown().expect("shutdown prompt queue host");
 }
 

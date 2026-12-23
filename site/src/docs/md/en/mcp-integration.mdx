@@ -157,7 +157,8 @@ sends what it returns as your message: its text parts joined by blank lines,
 the text of any embedded resource, and its images as attachments. The text
 is not marked as data, since you chose to run it, but a `$id` in it invokes
 no skill, nor does one in the arguments you gave, which come back inside the
-server's text. When the server reports an error, the conversation says so
+server's text. Back in the input, the text stays that way; what you type
+around or inside it is yours. When the server reports an error, the conversation says so
 and nothing is sent.
 `Esc` cancels a prompt the server has not answered yet: what it returns is
 dropped, though its request runs to its end on the server. A prompt can run
@@ -409,7 +410,16 @@ tool stays marked with the newer change. If it changed back to the definition
 you already trust, Risso says that, and the tool is no longer marked. A
 background session's call waiting on the definition you accepted is then like
 any other waiting call: it goes on by itself when the mode and rules would run
-the tool without asking, and its card no longer says what changed.
+the tool without asking, and its card no longer says what changed. Only the
+definition you accepted last counts: a call that waits on an earlier one still
+waits for you. If the tool now makes another kind of call than when the call
+started waiting, for example it was read-only and now writes, Risso asks again
+before the call runs.
+
+Accepting in `/mcp` releases the calls waiting in that Risso session only. A
+definition accepted in another terminal, or before you restarted Risso, leaves
+a waiting call waiting: its card still says what changed, and you answer it as
+usual.
 
 Where nobody can confirm, the call is denied and the run goes on. That covers
 `risso exec`, a scheduled task, a subagent, and any other run with nobody

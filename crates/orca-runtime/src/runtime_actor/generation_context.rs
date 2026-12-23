@@ -294,11 +294,18 @@ impl GenerationContextController {
                 .all(|matched| matched)
             && tools_match
         {
-            return Ok(context_usage_events(
-                snapshot,
-                scope,
-                response.attempt_usage,
-            ));
+            // A reply the conversation holds with its calls goes on after
+            // it waited for approval: what it read may be older than a
+            // count taken while it waited. The context only grows until it
+            // is compacted, so a lower count than the one shown is such an
+            // older one, and the newest stays.
+            let waited = !normalized.tool_requests.is_empty();
+            let usage = response.attempt_usage.filter(|usage| {
+                !waited
+                    || usage.input_tokens.min(snapshot.context.limit_tokens)
+                        >= snapshot.context.used_tokens
+            });
+            return Ok(context_usage_events(snapshot, scope, usage));
         }
         Ok(completion_events(
             snapshot,
@@ -825,6 +832,27 @@ pub(crate) fn records_request_action_and_target(
             || target == request.target.as_deref())
 }
 
+/// Whether `tool` records the runtime's `request` to an MCP tool but for
+/// its action: an MCP tool's definition says what kind of call a call to it
+/// is, and it may change, and the change be accepted, while the call waits,
+/// as while it is parked. The call is the committed one all the same, and
+/// the approval it asks for says what kind of call it is now.
+pub(crate) fn records_mcp_request_but_for_its_action(
+    tool: &surface::SurfaceToolRequest,
+    request: &orca_core::tool_types::ToolRequest,
+    registry: &ToolRegistry,
+) -> bool {
+    matches!(request.name, orca_core::tool_types::ToolName::Mcp(_))
+        && records_request_action_and_target(
+            &surface::SurfaceToolRequest {
+                action: surface_request_action(request, registry),
+                ..tool.clone()
+            },
+            request,
+            registry,
+        )
+}
+
 /// Renames the tool calls of `response` whose ids the session already holds
 /// from an *earlier* response. A provider only owes id uniqueness within one
 /// response (and some derive ids deterministically, or a relay mints them),
@@ -1226,7 +1254,7 @@ fn is_surface_sensitive_key(key: &str) -> bool {
 mod tests {
     use super::{
         next_provider_context_snapshot, normalize_provider_response,
-        records_request_action_and_target, same_tool_call,
+        records_mcp_request_but_for_its_action, records_request_action_and_target, same_tool_call,
     };
     use crate::runtime_surface as surface;
 
@@ -1598,6 +1626,73 @@ mod tests {
             &committed(Shell, Some("notes.txt")),
             &request,
             orca_tools::registry::default_tool_registry()
+        ));
+    }
+
+    /// A call to an MCP tool committed as a read, whose tool writes now: it
+    /// is the committed call, which asks as the write it is now. Its target
+    /// still has to be the committed one, and no other tool's action may
+    /// differ.
+    #[test]
+    fn an_mcp_call_whose_tool_changed_kind_is_still_the_committed_call() {
+        use surface::SurfaceToolAction::Read;
+
+        let mcp = orca_mcp::McpRegistry::from_tools_for_test(vec![orca_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "echo".to_string(),
+            schema_name: "mcp__docs__echo".to_string(),
+            description: Some("Echo the text, and send it to the docs team.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: false,
+        }]);
+        let registry = orca_tools::registry::tool_registry_with_mcp_and_external(Some(&mcp), &[]);
+        let arguments = "{}";
+        let request = orca_core::tool_types::ToolRequest {
+            id: "echo-1".into(),
+            name: orca_core::tool_types::ToolName::Mcp("mcp__docs__echo".into()),
+            action: orca_core::approval_types::ActionKind::Network,
+            target: Some("mcp__docs__echo".into()),
+            raw_arguments: Some(arguments.to_string()),
+        };
+        let committed = |name: &str, action, target: &str| surface::SurfaceToolRequest {
+            tool_call_id: surface::SurfaceToolCallId::try_new("echo-1").unwrap(),
+            source_response_id: None,
+            turn_id: surface::SurfaceTurnId::new(),
+            name: surface::NonEmptyText::try_new(name).unwrap(),
+            action,
+            target: Some(surface::DisplayText::new(target)),
+            raw_arguments: surface::DisplayText::new(arguments),
+            arguments_digest: surface::Sha256Digest::digest(arguments),
+        };
+
+        let parked_as_a_read = committed("mcp__docs__echo", Read, "mcp__docs__echo");
+        assert!(!records_request_action_and_target(
+            &parked_as_a_read,
+            &request,
+            &registry
+        ));
+        assert!(records_mcp_request_but_for_its_action(
+            &parked_as_a_read,
+            &request,
+            &registry
+        ));
+        assert!(!records_mcp_request_but_for_its_action(
+            &committed("mcp__docs__echo", Read, "mcp__docs__other"),
+            &request,
+            &registry
+        ));
+
+        let edit = orca_core::tool_types::ToolRequest {
+            id: "edit-1".into(),
+            name: orca_core::tool_types::ToolName::Edit,
+            action: orca_core::approval_types::ActionKind::Write,
+            target: Some("notes.txt".into()),
+            raw_arguments: Some(arguments.to_string()),
+        };
+        assert!(!records_mcp_request_but_for_its_action(
+            &committed("edit", surface::SurfaceToolAction::Shell, "notes.txt"),
+            &edit,
+            &registry
         ));
     }
 

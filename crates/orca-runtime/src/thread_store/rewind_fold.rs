@@ -32,11 +32,12 @@ use super::types::SessionRewindRecord;
 use crate::history::{CompactionRecord, ContextSummaryRecord};
 
 /// A message as the fold sees it.
-pub(super) trait FoldedMessage {
+pub(super) trait FoldedMessage: Sized {
     fn is_user(&self) -> bool;
     fn is_system(&self) -> bool;
-    /// The message a rewind's summary is folded in as.
-    fn rewind_summary(summary: &str, pinned: bool) -> Self;
+    /// The message a rewind's summary is folded in as. `replaced` are the
+    /// messages it stands for.
+    fn rewind_summary(summary: &str, pinned: bool, replaced: Vec<Self>) -> Self;
 }
 
 impl FoldedMessage for Message {
@@ -48,7 +49,7 @@ impl FoldedMessage for Message {
         matches!(self, Message::System { .. })
     }
 
-    fn rewind_summary(summary: &str, pinned: bool) -> Self {
+    fn rewind_summary(summary: &str, pinned: bool, _replaced: Vec<Self>) -> Self {
         if pinned {
             Message::pinned_system(summary.to_owned())
         } else {
@@ -296,29 +297,28 @@ impl<T: FoldedMessage> ConversationFold<T> {
     }
 
     /// Brings back the list as it stood before `place`'s compaction, if it
-    /// is in one, and returns the position in the list as it stands now.
-    /// The lists after it go, into `removed` when `keep` is set.
-    fn bring_back(&mut self, place: CutPlace, keep: bool) -> usize {
+    /// is in one, and returns the position in the list as it stands now,
+    /// with the messages of the lists after it, which go.
+    fn bring_back(&mut self, place: CutPlace) -> (usize, Vec<T>) {
         let (snapshot, position) = match place {
-            CutPlace::Here(position) => return position,
+            CutPlace::Here(position) => return (position, Vec::new()),
             CutPlace::BeforeCompaction { snapshot, position } => (snapshot, position),
         };
+        let mut gone = Vec::new();
         let mut lists = self.before_compactions.split_off(snapshot).into_iter();
         if let Some(list) = lists.next() {
             let after = std::mem::replace(&mut self.current, list);
-            if keep {
-                for list in lists.chain(std::iter::once(after)) {
-                    self.removed.extend(list.messages);
-                }
+            for list in lists.chain(std::iter::once(after)) {
+                gone.extend(list.messages);
             }
         }
-        position
+        (position, gone)
     }
 
     /// Cuts the conversation before `place`, as a truncate record does,
     /// and returns the counts the record keeps.
     pub(super) fn cut(&mut self, place: CutPlace) -> RewindCounts {
-        let position = self.bring_back(place, false);
+        let (position, _) = self.bring_back(place);
         let counts = self.current.counts_before(position);
         self.current.truncate(counts);
         counts
@@ -328,7 +328,7 @@ impl<T: FoldedMessage> ConversationFold<T> {
     /// keeps the compactions and summaries recorded before it, and returns
     /// them with the counts kept.
     pub(super) fn split_off(&mut self, place: CutPlace) -> (Vec<T>, RewindCounts) {
-        let position = self.bring_back(place, false);
+        let (position, _) = self.bring_back(place);
         let counts = self.current.counts_before(position);
         let after = self.current.truncate(counts);
         (after, counts)
@@ -357,11 +357,13 @@ impl<T: FoldedMessage> ConversationFold<T> {
             "summarize_up_to" => RewindKind::SummarizeUpTo,
             other => return Err(format!("its kind '{other}' is not known")),
         };
-        let keep = self.keep_removed && kind == RewindKind::Truncate;
+        // The messages the rewind takes out of the conversation.
+        let mut gone = Vec::new();
         let counts = match self.locate(&record.at_message_id) {
             // The message the record names places the cut.
             Some(place) => {
-                let position = self.bring_back(place, keep);
+                let (position, after) = self.bring_back(place);
+                gone = after;
                 self.current.counts_before(position)
             }
             // A record that names no user message cuts by its counts.
@@ -399,22 +401,28 @@ impl<T: FoldedMessage> ConversationFold<T> {
         let list = &mut self.current;
         match kind {
             RewindKind::Truncate | RewindKind::SummarizeFrom => {
-                let removed = list.truncate(counts);
-                if keep {
-                    self.removed.extend(removed);
-                }
+                gone.extend(list.truncate(counts));
                 // The summary is in the record, so replaying it rewrites no
                 // earlier record. A truncate keeps an early record's summary
-                // as an unpinned message; a summary from a message is
-                // pinned, so it stays the conversation's head.
+                // as an unpinned message, which stands for nothing; a
+                // summary from a message is pinned, so it stays the
+                // conversation's head, and stands for what it replaced.
                 if let Some(summary) = &conversation.summary {
                     let pinned = kind == RewindKind::SummarizeFrom;
+                    let replaced = if pinned {
+                        std::mem::take(&mut gone)
+                    } else {
+                        Vec::new()
+                    };
                     self.current
-                        .push_message(T::rewind_summary(summary, pinned), None);
+                        .push_message(T::rewind_summary(summary, pinned, replaced), None);
+                }
+                if kind == RewindKind::Truncate && self.keep_removed {
+                    self.removed.extend(gone);
                 }
             }
             RewindKind::SummarizeUpTo => {
-                list.messages.drain(..counts.messages);
+                gone.extend(list.messages.drain(..counts.messages));
                 list.anchors.drain(..counts.messages);
                 // Everything before the message folds into the summary,
                 // which replaces the compactions and summaries, and the
@@ -431,7 +439,8 @@ impl<T: FoldedMessage> ConversationFold<T> {
                         .iter()
                         .take_while(|message| message.is_system())
                         .count();
-                    list.messages.insert(at, T::rewind_summary(summary, true));
+                    list.messages
+                        .insert(at, T::rewind_summary(summary, true, gone));
                     list.anchors.insert(at, None);
                 }
                 self.before_compactions.clear();

@@ -82,6 +82,7 @@ pub mod provider_stream;
 pub mod provider_turn;
 pub mod recap;
 pub(crate) mod rewind;
+mod rewind_view;
 pub use rewind::is_rewind_enabled;
 #[cfg(test)]
 mod rewind_model_tests;

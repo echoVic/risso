@@ -4961,6 +4961,7 @@ fn user_turn_intent(snapshot: &SurfaceSnapshot, text: &str) -> OperationRequestI
                 text: DisplayText::new(text),
             }])
             .unwrap(),
+            typed: None,
         }),
         replayability: ReplayabilityRequest::CaptureReplayableCapsule,
         settings_preparation: OperationSettingsPreparation::UseCurrent {

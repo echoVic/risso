@@ -1,6 +1,6 @@
 use super::types::TranscriptDelivery;
 use crate::schedules::delivery::{DeliveryKind, PresentedDelivery, report_body};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use orca_core::conversation::{
-    Message, SummaryState, TypedParts, UserOrigin, is_rewindable_user_prompt, prompt_to_restore,
+    Message, RestoredPrompt, SummaryState, TypedParts, UserOrigin, is_rewindable_user_prompt,
+    restored_prompt,
 };
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventEnvelope, EventPublicationStore, EventType};
@@ -33,7 +34,9 @@ use crate::schedules::SchedulesRecord;
 use super::assets::{self, HydrateImages};
 use super::reader::{INDEX_BUDGET, InspectionBudget, SessionRecords, iter_records};
 use super::redact_sensitive_text;
-use super::rewind_fold::{ConversationFold, CutPlace, FoldedConversation, RewindCounts};
+use super::rewind_fold::{
+    ConversationFold, CutPlace, FoldedConversation, FoldedMessage, RewindCounts,
+};
 #[cfg(not(test))]
 use super::session_index;
 use super::types::{
@@ -919,6 +922,8 @@ pub struct RewindTranscriptCut {
     pub kept_summaries: u32,
     /// Body of the boundary message (the prompt to put back in the composer).
     pub prompt: String,
+    /// The person typed none of `prompt`.
+    pub prompt_untyped: bool,
     /// 0-based index of the boundary among rewindable user messages.
     pub ordinal: u32,
     /// The boundary message as saved.
@@ -947,10 +952,13 @@ fn is_rewindable_user_message(message: &Message) -> bool {
 }
 
 /// What goes back in the composer for a saved message a `/rewind` targets.
-fn prompt_of(message: &Message) -> String {
+fn prompt_of(message: &Message) -> RestoredPrompt {
     match message {
-        Message::User { content, typed, .. } => prompt_to_restore(content, typed.as_ref()),
-        _ => message.content_str().unwrap_or_default().to_owned(),
+        Message::User { content, typed, .. } => restored_prompt(content, typed.as_ref()),
+        _ => RestoredPrompt {
+            text: message.content_str().unwrap_or_default().to_owned(),
+            untyped: false,
+        },
     }
 }
 
@@ -1012,7 +1020,10 @@ fn read_transcript_cut(
     let mut fold = fold_saved_conversation(path)?;
     let place = place(&fold.conversation)?;
     let boundary = fold.conversation.message_at(place).cloned();
-    let prompt = boundary.as_ref().map(prompt_of).unwrap_or_default();
+    let RestoredPrompt {
+        text: prompt,
+        untyped: prompt_untyped,
+    } = boundary.as_ref().map(prompt_of).unwrap_or_default();
     let ordinal = rewindable_before(&fold.conversation, place);
     let counts: RewindCounts = fold.conversation.cut(place);
     let transcript = fold.finish(path)?;
@@ -1022,6 +1033,7 @@ fn read_transcript_cut(
         kept_compactions: count_u32(counts.compactions),
         kept_summaries: count_u32(counts.summaries),
         prompt,
+        prompt_untyped,
         ordinal,
         boundary,
     })
@@ -1134,6 +1146,8 @@ pub(crate) struct RewindTranscriptSplit {
     pub kept_after_messages: u32,
     /// Body of the target message.
     pub prompt: String,
+    /// The person typed none of `prompt`.
+    pub prompt_untyped: bool,
     /// 0-based index of the target among rewindable user messages.
     pub ordinal: u32,
 }
@@ -1153,7 +1167,10 @@ pub(crate) fn read_transcript_split_at_message(
         .conversation
         .locate_any(boundary_message_id)
         .ok_or_else(|| no_saved_message(boundary_message_id))?;
-    let prompt = fold
+    let RestoredPrompt {
+        text: prompt,
+        untyped: prompt_untyped,
+    } = fold
         .conversation
         .message_at(place)
         .map(prompt_of)
@@ -1168,6 +1185,7 @@ pub(crate) fn read_transcript_split_at_message(
         after_messages,
         dropped_messages: count_u32(counts.messages),
         prompt,
+        prompt_untyped,
         ordinal,
     })
 }
@@ -1206,6 +1224,211 @@ pub(crate) fn read_last_message_sent_by_person(
                     position,
                 })
         }))
+}
+
+/// What the truncating rewinds of a transcript took away, by turn. The
+/// surface side of the rule is `crate::rewind_view`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RewoundTurns {
+    /// Turns no kept message stands for any more.
+    pub(crate) removed: BTreeSet<TurnId>,
+    /// Turns a rewind cut inside, at a message given while the turn ran.
+    pub(crate) cut_inside: BTreeMap<TurnId, TurnCut>,
+}
+
+/// Where a rewind cut inside a turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TurnCut {
+    /// The turn's messages a rewind can go back to that the transcript keeps.
+    pub(crate) kept_prompts: usize,
+    /// The surface's next sequence number when the first message the rewind
+    /// removed from the turn was saved; `None` when no surface batch was
+    /// committed before it.
+    pub(crate) surface_seq: Option<u64>,
+}
+
+impl RewoundTurns {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.removed.is_empty() && self.cut_inside.is_empty()
+    }
+}
+
+/// Reads [`RewoundTurns`] from a saved transcript. Its rewinds are placed
+/// as the loader places them, in the same fold: see [`super::rewind_fold`].
+pub(crate) fn read_rewound_turns(path: &Path) -> io::Result<RewoundTurns> {
+    let mut fold = ConversationFold::<TurnSlot>::default();
+    fold.keep_removed = true;
+    // The surface's next sequence number as each record was written.
+    let mut surface_seq = Vec::new();
+    let mut next_seq = None;
+    let mut removed = Vec::new();
+    for (index, record) in iter_records(path, HydrateImages::None)?.enumerate() {
+        let record = record?;
+        surface_seq.push(next_seq);
+        match record {
+            SessionRecord::Message {
+                id,
+                turn_id,
+                message,
+            } => fold.current.push_message(
+                TurnSlot::said(&message.into(), turn_id, index),
+                id.map(|id| id.as_str().to_owned()),
+            ),
+            SessionRecord::SemanticEvent { event } => {
+                if let Some(record) = conversation_record_from_semantic_event(&event)? {
+                    fold.current.push_message(
+                        TurnSlot::said(&record.message.into(), record.turn_id, index),
+                        record.item_id.map(|id| id.as_str().to_owned()),
+                    );
+                }
+            }
+            SessionRecord::ContextCollapsed(record) => fold.current.push_compaction(record),
+            SessionRecord::ContextSummary(record) => fold.current.push_summary(record),
+            SessionRecord::ManualCompactionSnapshot(snapshot) => {
+                let after_messages = snapshot.messages.len();
+                let mut next = FoldedConversation::default();
+                for message in snapshot.messages {
+                    next.push_message(TurnSlot::said(&message.into(), None, index), None);
+                }
+                if snapshot.rolling_summary.is_some() || !snapshot.summary_state.is_empty() {
+                    next.push_summary_before_messages(ContextSummaryRecord {
+                        summarized_at: snapshot.compacted_at,
+                        before_messages: snapshot.before_messages,
+                        after_messages,
+                        summary: snapshot.rolling_summary.unwrap_or_default(),
+                        summary_state: Some(snapshot.summary_state),
+                    });
+                }
+                fold.compact(next);
+            }
+            SessionRecord::SessionRewind(record) => {
+                fold.apply_rewind(&record);
+                removed.append(&mut fold.removed);
+            }
+            SessionRecord::SurfaceCommitCommitted { cursor_after, .. } => {
+                next_seq = Some(cursor_after);
+            }
+            _ => {}
+        }
+    }
+    Ok(turns_cut(&fold.current.messages, &removed, &surface_seq))
+}
+
+/// A message as [`read_rewound_turns`] folds it.
+#[derive(Clone, Debug, Default)]
+struct TurnSlot {
+    /// The turn it was said in, when its record names one.
+    turn: Option<TurnId>,
+    /// The record that saved it.
+    record: usize,
+    user: bool,
+    system: bool,
+    /// A message a `/rewind` can go back to.
+    prompt: bool,
+    /// For a summary, the messages it replaced, which it stands for.
+    stands_for: Vec<TurnSlot>,
+}
+
+impl TurnSlot {
+    fn said(message: &Message, turn: Option<TurnId>, record: usize) -> Self {
+        Self {
+            turn,
+            record,
+            user: matches!(message, Message::User { .. }),
+            system: matches!(message, Message::System { .. }),
+            prompt: is_rewindable_user_message(message),
+            stands_for: Vec::new(),
+        }
+    }
+
+    /// This message and each it stands for, into `out`.
+    fn said_in<'a>(&'a self, out: &mut Vec<&'a TurnSlot>) {
+        out.push(self);
+        for slot in &self.stands_for {
+            slot.said_in(out);
+        }
+    }
+}
+
+impl FoldedMessage for TurnSlot {
+    fn is_user(&self) -> bool {
+        self.user
+    }
+
+    fn is_system(&self) -> bool {
+        self.system
+    }
+
+    fn rewind_summary(_summary: &str, _pinned: bool, replaced: Vec<Self>) -> Self {
+        Self {
+            system: true,
+            stands_for: replaced,
+            ..Self::default()
+        }
+    }
+}
+
+/// What the truncates took out of each turn, given the messages the
+/// conversation holds at the end (`kept`) and those the truncates removed.
+/// A message counts as held when the conversation holds it, or a summary
+/// that stands for it. A turn loses its items from the first message
+/// removed and not held; when it holds a message after that one, it keeps
+/// them all: when in doubt, keep.
+fn turns_cut(kept: &[TurnSlot], removed: &[TurnSlot], surface_seq: &[Option<u64>]) -> RewoundTurns {
+    fn said(slots: &[TurnSlot]) -> Vec<&TurnSlot> {
+        let mut out = Vec::new();
+        for slot in slots {
+            slot.said_in(&mut out);
+        }
+        out
+    }
+    // The records of each turn the conversation holds, and whether each is
+    // a message a `/rewind` can go back to.
+    let mut held = BTreeMap::<&TurnId, BTreeMap<usize, bool>>::new();
+    for slot in said(kept) {
+        if let Some(turn) = &slot.turn {
+            held.entry(turn)
+                .or_default()
+                .insert(slot.record, slot.prompt);
+        }
+    }
+    // The first record of each turn the truncates removed that the
+    // conversation does not hold.
+    let mut first_removed = BTreeMap::<&TurnId, usize>::new();
+    for slot in said(removed) {
+        let Some(turn) = &slot.turn else {
+            continue;
+        };
+        if held
+            .get(turn)
+            .is_some_and(|records| records.contains_key(&slot.record))
+        {
+            continue;
+        }
+        first_removed
+            .entry(turn)
+            .and_modify(|first| *first = (*first).min(slot.record))
+            .or_insert(slot.record);
+    }
+    let mut rewound = RewoundTurns::default();
+    for (turn, first) in first_removed {
+        match held.get(turn) {
+            None => {
+                rewound.removed.insert(turn.clone());
+            }
+            Some(records) if records.keys().all(|record| *record < first) => {
+                rewound.cut_inside.insert(
+                    turn.clone(),
+                    TurnCut {
+                        kept_prompts: records.values().filter(|prompt| **prompt).count(),
+                        surface_seq: surface_seq.get(first).copied().flatten(),
+                    },
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    rewound
 }
 
 /// The user messages a `/rewind` can target, in order: those of the
@@ -1557,6 +1780,9 @@ impl TranscriptFold {
 pub(crate) struct RecordedSurfaceBootstrapState {
     pub(crate) latest_context_tokens: Option<u64>,
     pub(crate) created_at_ms: Option<i64>,
+    /// Whether the file holds a rewind record, so opening it may have
+    /// rewound items to take out of view (`crate::rewind_view`).
+    pub(crate) holds_rewind: bool,
 }
 
 pub(crate) fn read_recorded_surface_bootstrap_state(
@@ -1565,11 +1791,13 @@ pub(crate) fn read_recorded_surface_bootstrap_state(
     let mut previous_input_tokens = 0;
     let mut latest_context_tokens = None;
     let mut created_at_ms = None;
+    let mut holds_rewind = false;
     for record in iter_records(path, HydrateImages::NotToolMessages)? {
         match record? {
             SessionRecord::Meta(meta) => {
                 created_at_ms.get_or_insert_with(|| meta.created_at.timestamp_millis());
             }
+            SessionRecord::SessionRewind(_) => holds_rewind = true,
             SessionRecord::Usage(usage) => {
                 latest_context_tokens = Some(
                     usage
@@ -1586,6 +1814,7 @@ pub(crate) fn read_recorded_surface_bootstrap_state(
     Ok(RecordedSurfaceBootstrapState {
         latest_context_tokens,
         created_at_ms,
+        holds_rewind,
     })
 }
 
@@ -3061,6 +3290,7 @@ mod tests {
             }],
             dispatch: None,
             closed: None,
+            returned: Vec::new(),
         };
 
         write_prompt_queue_snapshot(path.path(), &snapshot).expect("persist prompt queue snapshot");
