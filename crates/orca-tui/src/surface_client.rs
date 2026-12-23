@@ -2408,7 +2408,14 @@ pub(crate) fn launch_workflow(
                             batch_contains_workflow_terminal(&batch, &monitor_workflow_run_id);
                         match projection.project_typed_batch(&batch) {
                             Ok(events) => {
-                                for event in events {
+                                // The projection follows the whole
+                                // conversation. The text, tool rows and notes
+                                // of its turns come from their own
+                                // subscriptions; from here they would show
+                                // twice.
+                                for event in events.into_iter().filter(|event| {
+                                    matches!(event, TuiEvent::SurfaceProjectionSynced(_))
+                                }) {
                                     let _ = monitor_events.send(event);
                                 }
                                 if workflow_terminal && !notification_sent {
