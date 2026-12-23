@@ -14,6 +14,9 @@ pub struct ApprovedBackgroundTurnContinuation {
 pub struct RuntimeTurnContinuation {
     pub response: RuntimeModelResponse,
     pub preapproved_tool_call_id: Option<String>,
+    /// The kind of call the preapproved call was committed as, when it is
+    /// known: the Allow stands only while the call is still that kind.
+    pub preapproved_kind: Option<crate::surface::SurfaceToolAction>,
 }
 
 impl ApprovedBackgroundTurnContinuation {
@@ -21,6 +24,7 @@ impl ApprovedBackgroundTurnContinuation {
         RuntimeTurnContinuation {
             response: self.response,
             preapproved_tool_call_id: self.preapproved_tool_call_id,
+            preapproved_kind: None,
         }
     }
 }
@@ -30,6 +34,7 @@ impl RuntimeTurnContinuation {
         Self {
             response: RuntimeModelResponse::new(response, turn_id),
             preapproved_tool_call_id: None,
+            preapproved_kind: None,
         }
     }
 
@@ -69,37 +74,91 @@ fn provider_response_first_tool_call_id(response: &ProviderResponse) -> Option<S
 }
 
 /// Sessions whose turns in the background cannot park their calls, as if
-/// the runtime refused, every time, to record a call waiting for approval:
-/// for tests of what a turn does then. Keyed by session, so tests that run
-/// side by side do not meet each other's refusals.
+/// the runtime refused to record a call waiting for approval: for tests of
+/// what a turn does then. Keyed by session, so tests that run side by side
+/// do not meet each other's refusals; with how, and how many more times if
+/// not for good.
 #[cfg(any(test, feature = "test-utils"))]
-static PARKING_REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static PARKING_REFUSED: std::sync::Mutex<
+    std::collections::BTreeMap<String, (ParkingRefusalForTest, Option<usize>)>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How a test makes the runtime refuse to park a call.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParkingRefusalForTest {
+    /// No permit allows the batch, as a rule that never changes its mind.
+    Unauthorized,
+    /// The batch is larger than any batch may be.
+    Oversized,
+    /// The surface takes the batch for an invalid one.
+    Invalid,
+    /// The thread's owner is lost for a moment.
+    OwnerLost,
+}
 
 /// From now on, the runtime refuses to park any call of the session
 /// `session_id`, as a rule that never changes its mind would.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn refuse_parking_for_test(session_id: &str) {
+    refuse_parking_as_for_test(session_id, ParkingRefusalForTest::Unauthorized, None);
+}
+
+/// The runtime refuses to park the calls of the session `session_id` as
+/// `refusal` says, `times` more times, or for good.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn refuse_parking_as_for_test(
+    session_id: &str,
+    refusal: ParkingRefusalForTest,
+    times: Option<usize>,
+) {
     PARKING_REFUSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(session_id.to_string());
+        .insert(session_id.to_string(), (refusal, times));
 }
 
-/// Whether a test made the runtime refuse to park the calls of the session
+/// The refusal a test asked for, if any, to park a call of the session
 /// `session_id` ([`refuse_parking_for_test`]).
-pub(crate) fn parking_refused_for_test(session_id: &str) -> bool {
+pub(crate) fn parking_refused_for_test(
+    session_id: &str,
+) -> Option<crate::runtime_surface::SurfaceCommitError> {
     #[cfg(any(test, feature = "test-utils"))]
     {
-        PARKING_REFUSED
+        use crate::runtime_surface::SurfaceCommitError;
+
+        let mut refused = PARKING_REFUSED
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(session_id)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (refusal, times) = refused.get_mut(session_id)?;
+        let refusal = *refusal;
+        match times {
+            Some(0) => return None,
+            Some(times) => *times -= 1,
+            None => {}
+        }
+        Some(match refusal {
+            ParkingRefusalForTest::Unauthorized => SurfaceCommitError::StalePublisherPermit,
+            ParkingRefusalForTest::Oversized => SurfaceCommitError::OversizedBatch,
+            ParkingRefusalForTest::Invalid => {
+                SurfaceCommitError::InvalidBatch(crate::runtime_surface::SurfaceReducerError {
+                    code: crate::runtime_surface::SurfaceReducerErrorCode::IllegalTransition,
+                    location: crate::runtime_surface::SurfaceReducerErrorLocation::Batch {
+                        commit_id: crate::runtime_surface::SurfaceCommitId::try_from_bytes(
+                            *uuid::Uuid::now_v7().as_bytes(),
+                        )
+                        .expect("generated UUID is v7"),
+                    },
+                    message: crate::runtime_surface::DisplayText::new("refused by a test"),
+                })
+            }
+            ParkingRefusalForTest::OwnerLost => SurfaceCommitError::StaleOwnerEpoch,
+        })
     }
     #[cfg(not(any(test, feature = "test-utils")))]
     {
         let _ = session_id;
-        false
+        None
     }
 }
 

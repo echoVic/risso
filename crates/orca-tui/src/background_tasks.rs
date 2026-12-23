@@ -196,25 +196,34 @@ fn submit_background_approval_response_for_tui(
     ) {
         Ok((crate::surface_client::BackgroundApprovalAnswer::NotUsed(why), projection)) => {
             let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
-            let _ = event_tx.send(TuiEvent::Notice(answer_not_used_notice(why, kept_rule)));
+            let _ = event_tx.send(TuiEvent::Notice(answer_not_used_notice(
+                why,
+                kept_rule,
+                by_the_mode,
+            )));
             false
         }
         Ok((crate::surface_client::BackgroundApprovalAnswer::Answered(task_id), projection)) => {
             let label = task_notice_label(&projection.workflow_tasks, &task_id);
             let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
-            // The line that the mode lets the call go on said it all.
-            if !by_the_mode {
-                let notice = if approved {
-                    format!("Approved; {label} continues in the background.")
-                } else {
-                    format!("Denied; {label} stops.")
-                };
-                let _ = event_tx.send(TuiEvent::Notice(notice));
+            // Only a person's deny is said. An allowed call's turn has come
+            // back to the conversation and run there by now, and its rows
+            // show what happens; the line that the mode lets a call go on
+            // said it all.
+            if !approved && !by_the_mode {
+                let _ = event_tx.send(TuiEvent::Notice(format!("Denied; {label} stops.")));
             }
             true
         }
         Err(error) => {
             let _ = event_tx.send(TuiEvent::Error(error));
+            // The conversation says the call goes on: it waits for the
+            // person instead.
+            if by_the_mode {
+                let _ = event_tx.send(TuiEvent::BackgroundReleaseFailed {
+                    call_id: approval_id.to_string(),
+                });
+            }
             false
         }
     }
@@ -222,10 +231,12 @@ fn submit_background_approval_response_for_tui(
 
 /// What the person is told when their answer to a parked call was not
 /// used, for `why`, and of the "always allow" rule they chose with it,
-/// `kept_rule`, which stands all the same.
+/// `kept_rule`, which stands all the same. A call the mode let go on had no
+/// answer of theirs: only what became of it is said.
 fn answer_not_used_notice(
     why: crate::surface_client::CallNoLongerWaits,
     kept_rule: Option<crate::protocol::KeptApprovalRule>,
+    by_the_mode: bool,
 ) -> String {
     use crate::protocol::KeptApprovalRule;
     use crate::surface_client::CallNoLongerWaits;
@@ -240,6 +251,9 @@ fn answer_not_used_notice(
         CallNoLongerWaits::Cancelled => "This call's request was cancelled",
         CallNoLongerWaits::Expired => "This call's request expired",
     };
+    if by_the_mode {
+        return format!("{what}.");
+    }
     let rule = match kept_rule {
         Some(KeptApprovalRule::ForTheSession) => {
             " The \"always allow\" rule you chose still stands for this session."
@@ -358,13 +372,14 @@ mod tests {
         use crate::protocol::KeptApprovalRule;
         use crate::surface_client::CallNoLongerWaits;
         assert_eq!(
-            answer_not_used_notice(CallNoLongerWaits::Cancelled, None),
+            answer_not_used_notice(CallNoLongerWaits::Cancelled, None, false),
             "This call's request was cancelled; your answer was not used."
         );
         assert_eq!(
             answer_not_used_notice(
                 CallNoLongerWaits::Expired,
-                Some(KeptApprovalRule::InTheConfig)
+                Some(KeptApprovalRule::InTheConfig),
+                false
             ),
             "This call's request expired; your answer was not used. \
              The \"always allow\" rule you chose was still saved to your config."
@@ -374,14 +389,30 @@ mod tests {
                 CallNoLongerWaits::AnsweredBefore {
                     allowed: Some(true)
                 },
-                Some(KeptApprovalRule::ForTheSession)
+                Some(KeptApprovalRule::ForTheSession),
+                false
             ),
             "This call was already allowed; your answer was not used. \
              The \"always allow\" rule you chose still stands for this session."
         );
         assert_eq!(
-            answer_not_used_notice(CallNoLongerWaits::AnsweredBefore { allowed: None }, None),
+            answer_not_used_notice(
+                CallNoLongerWaits::AnsweredBefore { allowed: None },
+                None,
+                false
+            ),
             "This call was already answered; your answer was not used."
+        );
+        // The mode let the call go on: the person gave no answer.
+        assert_eq!(
+            answer_not_used_notice(
+                CallNoLongerWaits::AnsweredBefore {
+                    allowed: Some(false)
+                },
+                None,
+                true
+            ),
+            "This call was already denied."
         );
     }
 

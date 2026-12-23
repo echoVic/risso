@@ -1243,6 +1243,9 @@ impl RuntimeTurnProviderCycleStep {
             .as_ref()
             .and_then(|continuation| continuation.response.background_patch)
             .and_then(|patch| patch.fingerprint);
+        let preapproved_kind = continuation
+            .as_ref()
+            .and_then(|continuation| continuation.preapproved_kind);
         let response = if let Some(continuation) = continuation {
             continuation.response
         } else {
@@ -1353,7 +1356,11 @@ impl RuntimeTurnProviderCycleStep {
         let (conversation, history_writer, checkpoint_observer) =
             input.conversation.parts_mut_with_checkpoint_observer();
         let mut kernel = RuntimeTurnKernel::from_extension_stores(input.extensions.stores());
-        kernel.set_preapproved_tool_call_id(preapproved_tool_call_id, preapproved_patch);
+        kernel.set_preapproved_tool_call_id(
+            preapproved_tool_call_id,
+            preapproved_patch,
+            preapproved_kind,
+        );
         let step_context =
             RuntimeStepContext::from_snapshot(RuntimeStepSnapshot::new_with_capabilities(
                 input.config,

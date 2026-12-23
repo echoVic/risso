@@ -658,7 +658,13 @@ pub struct AppState {
     /// session. Checked when a new approval arrives so the dialog is skipped.
     pub approval_allowlist: std::collections::HashSet<String>,
     /// Parked background tool calls already resumed on the session's policy.
+    /// Kept for the conversation in view only: some providers name the calls
+    /// of every conversation the same.
     pub(crate) continued_background_approvals: std::collections::HashSet<String>,
+    /// Parked calls the mode let go on but could not: they wait for the
+    /// person, and the mode does not try again. Kept for the conversation in
+    /// view only, as `continued_background_approvals` is.
+    pub(crate) calls_the_mode_could_not_let_go: std::collections::HashSet<String>,
     /// Whether the settings of the conversation in view have reached the
     /// view since it came into view: until they have, the approval mode
     /// here is the config's or another conversation's, and no parked call
@@ -666,16 +672,21 @@ pub struct AppState {
     pub(crate) conversation_settings_in_view: bool,
     /// Parked calls whose card was opened by itself or answered: a call of
     /// a turn in the foreground that parks opens its card once, and waits
-    /// in the dock if the person closes it.
+    /// in the dock if the person closes it. Kept for the conversation in
+    /// view only, as `continued_background_approvals` is.
     pub(crate) asked_parked_calls: std::collections::HashSet<String>,
+    /// The main conversation the sets above were kept for.
+    pub(crate) parked_calls_conversation: Option<String>,
     /// The definition of each changed MCP tool the person accepted last in
     /// `/mcp` this session, by tool: a call parked on it no longer waits for
     /// the person on its account. One accepted before it no longer counts.
     pub(crate) accepted_mcp_definitions: std::collections::HashMap<String, String>,
     /// Parked calls to an MCP tool the person accepted another definition
     /// of while the call waited: the definition the call parked with is not
-    /// the one trusted now, so it waits for the person.
-    pub(crate) parked_on_a_replaced_definition: std::collections::HashSet<String>,
+    /// the one trusted now, so it waits for the person. By turn and call:
+    /// another conversation's call may have the same id, and the call still
+    /// waits when its conversation is in view again.
+    pub(crate) parked_on_a_replaced_definition: std::collections::HashSet<(String, String)>,
     /// The user just denied an approval, so the turn's "approval required"
     /// stop is their answer, not a failure to ask.
     pub(crate) denied_approval_stops_turn: bool,
@@ -1280,8 +1291,10 @@ impl AppState {
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
             continued_background_approvals: std::collections::HashSet::new(),
+            calls_the_mode_could_not_let_go: std::collections::HashSet::new(),
             conversation_settings_in_view: false,
             asked_parked_calls: std::collections::HashSet::new(),
+            parked_calls_conversation: None,
             accepted_mcp_definitions: std::collections::HashMap::new(),
             parked_on_a_replaced_definition: std::collections::HashSet::new(),
             denied_approval_stops_turn: false,

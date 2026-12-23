@@ -238,13 +238,13 @@ impl AppState {
         if self.suppress_background_main_session_output {
             return;
         }
-        // A surface completion can repeat the request when attaching mid-call.
-        if memory_heading.is_some()
-            && self.transcript.messages.iter().rev().any(|message| {
-                matches!(message, ChatMessage::ToolCall { id: row_id, name: row_name, status, .. }
-                if row_id == &id && row_name == &name && status == "running")
-            })
-        {
+        // A surface that attaches while a call runs, or waits to run, says
+        // again what it requested, as a completion of a memory call does:
+        // the call keeps its one row.
+        if self.transcript.messages.iter().rev().any(|message| {
+            matches!(message, ChatMessage::ToolCall { id: row_id, name: row_name, status, .. }
+            if row_id == &id && row_name == &name && status == "running")
+        }) {
             return;
         }
         // A tool call ends the model call that made it; what streams
@@ -1547,11 +1547,11 @@ impl AppState {
                     .workflow_tasks()
                     .iter()
                     .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
-                    .filter_map(|task| task.pending_tool_call.as_ref())
-                    .filter(|call| {
+                    .filter_map(|task| Some((task, task.pending_tool_call.as_ref()?)))
+                    .filter(|(_, call)| {
                         call.name == tool && call.mcp_definition_digest.as_ref() != Some(&digest)
                     })
-                    .map(|call| call.id.clone())
+                    .map(|(task, call)| (task.id.clone(), call.id.clone()))
                     .collect::<Vec<_>>();
                 self.parked_on_a_replaced_definition.extend(replaced);
                 self.accepted_mcp_definitions.insert(tool, digest);
@@ -1606,6 +1606,22 @@ impl AppState {
                     text,
                     expanded: false,
                 });
+            }
+            TuiEvent::BackgroundReleaseFailed { call_id } => {
+                // Said to go on, and still waiting: now for the person.
+                if self.continued_background_approvals.remove(&call_id) {
+                    self.calls_the_mode_could_not_let_go.insert(call_id.clone());
+                    let tool = self
+                        .workflow_tasks()
+                        .iter()
+                        .filter_map(|task| task.pending_tool_call.as_ref())
+                        .find(|call| call.id == call_id)
+                        .map(|call| call.name.clone());
+                    self.update(TuiEvent::BackgroundApprovalNeeded {
+                        call_id: Some(call_id),
+                        tool,
+                    });
+                }
             }
             TuiEvent::RecapPending {
                 request_id,
@@ -2095,12 +2111,23 @@ impl AppState {
         {
             return;
         }
+        let conversation =
+            uuid::Uuid::from_bytes(*projection.cursor.thread_id.as_bytes()).to_string();
         if self.conversation_target().task_id().is_some()
-            || self.surface_session.thread_id().is_some_and(|id| {
-                id != uuid::Uuid::from_bytes(*projection.cursor.thread_id.as_bytes()).to_string()
-            })
+            || self
+                .surface_session
+                .thread_id()
+                .is_some_and(|id| id != conversation)
         {
             self.returned_queue_notices.clear();
+        }
+        // Another conversation's calls may have the same ids: what was
+        // remembered of the calls parked in this one does not hold for them.
+        if self.parked_calls_conversation.as_ref() != Some(&conversation) {
+            self.continued_background_approvals.clear();
+            self.calls_the_mode_could_not_let_go.clear();
+            self.asked_parked_calls.clear();
+            self.parked_calls_conversation = Some(conversation);
         }
         if replace_session {
             self.reset_session_projection();

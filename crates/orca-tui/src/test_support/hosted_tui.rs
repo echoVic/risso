@@ -324,6 +324,26 @@ impl HeldRequest {
         );
     }
 
+    /// Answers with a call of tool `name` with `arguments`, of the id `id`,
+    /// having read `prompt_tokens` tokens.
+    pub(crate) fn call_with_id(
+        self,
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        prompt_tokens: u64,
+    ) {
+        let call = serde_json::json!({
+            "index": 0, "id": id, "type": "function",
+            "function": {"name": name, "arguments": arguments.to_string()}
+        });
+        self.answer(
+            serde_json::json!({"tool_calls": [call]}),
+            "tool_calls",
+            prompt_tokens,
+        );
+    }
+
     fn answer(mut self, delta: serde_json::Value, finish: &str, prompt_tokens: u64) {
         use std::io::Write;
 

@@ -47,6 +47,9 @@ pub(crate) fn resolve_approval_option(
         .as_ref()
         .and_then(|dialog| dialog.target.clone());
 
+    // Where the "always allow" rule is kept: in the config only once it is
+    // saved there.
+    let mut kept = kept_rule(option);
     match option {
         ApprovalOption::AlwaysTool => {
             if let Some(tool) = &dialog_tool {
@@ -67,7 +70,9 @@ pub(crate) fn resolve_approval_option(
                 state
                     .approval_allowlist
                     .insert(AppState::approval_key_target(tool, target));
-                save_allow_rule(state, tool, Some(target), tool, Some(target));
+                if !save_allow_rule(state, tool, Some(target), tool, Some(target)) {
+                    kept = Some(crate::protocol::KeptApprovalRule::ForTheSession);
+                }
             }
         }
         ApprovalOption::AlwaysToolSaved => {
@@ -78,7 +83,9 @@ pub(crate) fn resolve_approval_option(
                 // Every app, as a pattern: a patterned computer allow never
                 // preapproves password entry, which keeps its own approval.
                 let pattern = (tool == "computer").then_some("*");
-                save_allow_rule(state, tool, pattern, tool, dialog_target.as_deref());
+                if !save_allow_rule(state, tool, pattern, tool, dialog_target.as_deref()) {
+                    kept = Some(crate::protocol::KeptApprovalRule::ForTheSession);
+                }
             }
         }
         ApprovalOption::AlwaysServerSaved => {
@@ -88,12 +95,14 @@ pub(crate) fn resolve_approval_option(
                 .map(AppState::approval_key_mcp_server);
             if let (Some(rule_tool), Some(tool)) = (rule_tool, &dialog_tool) {
                 state.approval_allowlist.insert(rule_tool.clone());
-                save_allow_rule(state, &rule_tool, None, tool, dialog_target.as_deref());
+                if !save_allow_rule(state, &rule_tool, None, tool, dialog_target.as_deref()) {
+                    kept = Some(crate::protocol::KeptApprovalRule::ForTheSession);
+                }
             }
         }
         ApprovalOption::Once | ApprovalOption::Deny => {}
     }
-    resolve_approval(state, action_tx, option);
+    resolve_approval(state, action_tx, option, kept);
 }
 
 /// Persist a saved-allow rule for `rule_tool` (a bare tool name for
@@ -103,33 +112,35 @@ pub(crate) fn resolve_approval_option(
 /// user config, for the call of `tool` on `target` being approved. The
 /// session grant above already stands either way, so a write failure is
 /// reported to the transcript instead of undoing it. So is a rule of the
-/// user config that still decides that call ahead of the saved one.
+/// user config that still decides that call ahead of the saved one. Whether
+/// the rule was saved.
 fn save_allow_rule(
     state: &mut AppState,
     rule_tool: &str,
     pattern: Option<&str>,
     tool: &str,
     target: Option<&str>,
-) {
+) -> bool {
     let saved = match pattern {
         Some(pattern) => {
             orca_core::config::user_edit::add_user_allow_rule_for_target(rule_tool, pattern)
         }
         None => orca_core::config::user_edit::add_user_allow_rule(rule_tool),
     };
-    let text = match saved {
+    let text = match &saved {
         Err(error) => format!(
             "Allowed for this session, but saving the rule to the user config failed: {error}"
         ),
         Ok(_) if stricter_user_rule_applies(tool, target) => {
             format!("saved, but a stricter rule in your config still applies to {tool}")
         }
-        Ok(_) => return,
+        Ok(_) => return true,
     };
     state.push_message(ChatMessage::System {
         text,
         expanded: false,
     });
+    saved.is_ok()
 }
 
 /// Whether a `deny` or `prompt` rule of the user config matches a call of
@@ -150,6 +161,7 @@ fn resolve_approval(
     state: &mut AppState,
     action_tx: &mpsc::Sender<UserAction>,
     option: ApprovalOption,
+    kept_rule: Option<crate::protocol::KeptApprovalRule>,
 ) {
     let approved = option.is_approve();
     if state
@@ -175,7 +187,7 @@ fn resolve_approval(
             id,
             approved,
             confirmed_mcp_definition_digest: shown_mcp_definition_digest.filter(|_| approved),
-            kept_rule: kept_rule(option),
+            kept_rule,
             by_the_mode: false,
         });
         state.set_status(AppStatus::Idle);
@@ -213,8 +225,8 @@ fn resolve_approval(
     state.approval_dialog = None;
 }
 
-/// Where the "always allow" rule of `option`, if it has one, was kept as it
-/// was chosen ([`resolve_approval_option`]).
+/// Where the "always allow" rule of `option`, if it has one, is kept once
+/// any save it asks for went well ([`resolve_approval_option`]).
 fn kept_rule(option: ApprovalOption) -> Option<crate::protocol::KeptApprovalRule> {
     use crate::protocol::KeptApprovalRule;
     match option {
@@ -733,6 +745,33 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(said, Vec::from_iter(notice), "{config}");
+        }
+    }
+
+    /// The answer to a parked call says where its "always allow" rule was
+    /// kept as the save went: in the config only if it was saved there.
+    #[test]
+    fn a_parked_calls_answer_keeps_its_rule_where_the_save_put_it() {
+        use crate::protocol::KeptApprovalRule;
+        for (config, kept) in [
+            (None, KeptApprovalRule::InTheConfig),
+            (Some("model = [\n"), KeptApprovalRule::ForTheSession),
+        ] {
+            let home = crate::test_support::isolate_orca_home();
+            if let Some(config) = config {
+                std::fs::write(home.path().join("config.toml"), config).unwrap();
+            }
+            let mut state = state_awaiting_an_mcp_tool_approval("mcp__github__create_issue");
+            state.approval_dialog.as_mut().unwrap().background_task_id = Some("turn".into());
+            let (action_tx, action_rx) = mpsc::unbounded();
+
+            resolve_approval_option(&mut state, &action_tx, ApprovalOption::AlwaysToolSaved);
+
+            let sent = action_rx.try_iter().find_map(|action| match action {
+                UserAction::ResolveBackgroundApproval { kept_rule, .. } => Some(kept_rule),
+                _ => None,
+            });
+            assert_eq!(sent, Some(Some(kept)), "{config:?}");
         }
     }
 

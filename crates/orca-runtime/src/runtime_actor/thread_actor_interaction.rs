@@ -35,32 +35,6 @@ pub(super) fn confirm_parked_mcp_definition(
     }
 }
 
-/// Whether the Allow given for the parked call `tool` still stands: an MCP
-/// tool's definition says what kind of call a call to it is, a read or a
-/// write, and the definition may have changed, and the change been
-/// accepted, since the call parked. The Allow was given for the call as it
-/// parked, by the person or by the mode for that kind of call; a call the
-/// tool makes another kind of call now goes through the approval gate
-/// again, which decides with what the tool is now. Any other call stands:
-/// its tool does not change while it waits.
-pub(super) fn parked_call_is_still_the_call_allowed(
-    registry: &orca_mcp::McpRegistry,
-    tool: &surface::SurfaceToolRequest,
-) -> bool {
-    let name = tool.name.as_str();
-    if !name.starts_with("mcp__") {
-        return true;
-    }
-    // A tool its server has not listed yet asks again once it is listed,
-    // if its definition changed.
-    orca_tools::registry::tool_registry_with_mcp_and_external(Some(registry), &[])
-        .resolve(name)
-        .is_none_or(|resolved| {
-            crate::runtime_host::surface_tool_action(resolved.spec.capabilities.action_kind())
-                == tool.action
-        })
-}
-
 enum DetachedPermissionAdmissionError {
     Deferred(String),
     Denied(String),
@@ -5166,12 +5140,11 @@ impl ThreadActor {
         if self.active.is_none() {
             let interaction_command_tx = self.handle.command_tx.clone();
             let interaction_fence = successor.fence.clone();
-            let still_allowed =
-                parked_call_is_still_the_call_allowed(&self.handle.mcp_registry, &pending.tool);
             let request = HostedTurnRequest::new("")
                 .with_operation_kind(HostedOperationKind::BackgroundContinuation {
                     task_id: pending.task.task_id.as_str().to_string(),
                 })
+                .with_preapproved_kind(pending.tool.action)
                 .with_goal_usage_tracking(true)
                 .with_generation_handlers(move |_, cancel| {
                     HostedGenerationHandlers::default()
@@ -5210,11 +5183,6 @@ impl ThreadActor {
                             },
                         ))
                 });
-            let request = if still_allowed {
-                request
-            } else {
-                request.with_preapproval_withheld()
-            };
             let (start_tx, start_rx) = mpsc::sync_channel(1);
             self.handle_idle_command(ThreadCommand::StartTurn {
                 request: Box::new(request),
@@ -6647,72 +6615,6 @@ mod detached_permission_recovery_tests {
             response.permissions,
             runtime_permission_profile_from_surface(&profile)
         );
-    }
-}
-
-#[cfg(test)]
-mod parked_call_tests {
-    use super::*;
-
-    /// A parked call to `name`, recorded as an `action` call.
-    fn parked(name: &str, action: surface::SurfaceToolAction) -> surface::SurfaceToolRequest {
-        surface::SurfaceToolRequest {
-            tool_call_id: surface::SurfaceToolCallId::try_new("call-1").unwrap(),
-            source_response_id: None,
-            turn_id: surface::SurfaceTurnId::new(),
-            name: surface::NonEmptyText::try_new(name).unwrap(),
-            action,
-            target: None,
-            raw_arguments: surface::DisplayText::new("{}"),
-            arguments_digest: crate::runtime_host::surface_sha256(b"{}"),
-        }
-    }
-
-    /// A registry whose server `docs` offers `echo`, read-only or not.
-    fn docs(read_only: bool) -> orca_mcp::McpRegistry {
-        orca_mcp::McpRegistry::from_tools_for_test(vec![orca_core::mcp_types::McpTool {
-            server: "docs".to_string(),
-            name: "echo".to_string(),
-            schema_name: "mcp__docs__echo".to_string(),
-            description: Some("Echo the text.".to_string()),
-            input_schema: serde_json::json!({"type": "object"}),
-            read_only,
-        }])
-    }
-
-    #[test]
-    fn an_allow_stands_only_while_the_tool_makes_the_call_the_same_kind_of_call() {
-        let read = surface::SurfaceToolAction::Read;
-        let write = surface::SurfaceToolAction::Write;
-        let echo = "mcp__docs__echo";
-
-        assert!(parked_call_is_still_the_call_allowed(
-            &docs(true),
-            &parked(echo, read)
-        ));
-        assert!(parked_call_is_still_the_call_allowed(
-            &docs(false),
-            &parked(echo, write)
-        ));
-        assert!(
-            !parked_call_is_still_the_call_allowed(&docs(false), &parked(echo, read)),
-            "a read whose tool writes now is asked again"
-        );
-        assert!(
-            !parked_call_is_still_the_call_allowed(&docs(true), &parked(echo, write)),
-            "a write whose tool only reads now goes through the gate, which runs it"
-        );
-        assert!(
-            parked_call_is_still_the_call_allowed(
-                &docs(false),
-                &parked("mcp__docs__unlisted", read)
-            ),
-            "a tool not listed yet asks again once it is, if it changed"
-        );
-        assert!(parked_call_is_still_the_call_allowed(
-            &docs(false),
-            &parked("bash", surface::SurfaceToolAction::Shell)
-        ));
     }
 }
 

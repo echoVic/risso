@@ -455,7 +455,7 @@ impl ThreadActor {
                 message: "typed provider task registry record disappeared".to_string(),
             });
         }
-        let outcome = {
+        let (outcome, renamed) = {
             let mut outcome = typed
                 .outcome
                 .lock()
@@ -469,14 +469,15 @@ impl ThreadActor {
             // Name the tool calls the way the completion commits them, in the
             // shared outcome, so the response kept for the approval and the
             // continuation after it use the same names.
-            if let Some(response) = outcome.response.as_mut() {
-                rename_tool_calls_held_by_earlier_responses(&snapshot, response).map_err(
-                    |error| RuntimeHostError::ThreadStartFailed {
-                        message: format!("typed provider response tool calls are invalid: {error}"),
-                    },
-                )?;
-            }
-            outcome.clone()
+            let renamed = outcome
+                .response
+                .as_mut()
+                .map(|response| rename_tool_calls_held_by_earlier_responses(&snapshot, response))
+                .transpose()
+                .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                    message: format!("typed provider response tool calls are invalid: {error}"),
+                });
+            (outcome.clone(), renamed)
         };
         if typed
             .task_registry
@@ -541,6 +542,9 @@ impl ThreadActor {
         let approval_required = shutdown_reason.is_none()
             && !committed_user_cancel
             && outcome.status == RunStatus::ApprovalRequired;
+        if let Err(error) = renamed {
+            return self.reply_that_cannot_park(typed, shutdown_reason, approval_required, error);
+        }
         let budget_terminal = outcome
             .operation_terminal
             .as_ref()
@@ -639,7 +643,7 @@ impl ThreadActor {
             surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
                 .expect("generated UUID is v7");
         let operation_id = typed.fence.operation_fence.operation_id.clone();
-        let mut completion_events = response
+        let reply_events = response
             .as_ref()
             .map(|response| {
                 self.generation_context_controller
@@ -658,8 +662,18 @@ impl ThreadActor {
             .transpose()
             .map_err(|error| RuntimeHostError::ThreadStartFailed {
                 message: format!("failed to prepare typed background provider response: {error}"),
-            })?
-            .unwrap_or_default();
+            });
+        let mut completion_events = match reply_events {
+            Ok(events) => events.unwrap_or_default(),
+            Err(error) => {
+                return self.reply_that_cannot_park(
+                    typed,
+                    shutdown_reason,
+                    approval_required,
+                    error,
+                );
+            }
+        };
         completion_events.extend([
             (
                 surface::SurfaceScope::Thread,
@@ -696,25 +710,39 @@ impl ThreadActor {
             ),
         ]);
         let background_approval = if approval_required {
-            let tool = completion_events
-                .iter()
-                .find_map(|(_, event)| match event {
-                    surface::SurfaceEvent::Tool(surface::ToolPatch::Requested { request }) => {
-                        Some(request.clone())
-                    }
-                    _ => None,
-                })
-                .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
-                    message: "background approval lacks its committed tool request".to_string(),
-                })?;
-            let authority = Self::surface_authority_for_tool(
+            let tool = completion_events.iter().find_map(|(_, event)| match event {
+                surface::SurfaceEvent::Tool(surface::ToolPatch::Requested { request }) => {
+                    Some(request.clone())
+                }
+                _ => None,
+            });
+            let Some(tool) = tool else {
+                return self.reply_that_cannot_park(
+                    typed,
+                    shutdown_reason,
+                    approval_required,
+                    RuntimeHostError::ThreadStartFailed {
+                        message: "background approval lacks its committed tool request".to_string(),
+                    },
+                );
+            };
+            let authority = match Self::surface_authority_for_tool(
                 self.resident_surface.coordinator.state().snapshot(),
                 &typed.fence.operation_fence,
                 &tool,
-            )
-            .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                message: format!("background approval authority is invalid: {error}"),
-            })?;
+            ) {
+                Ok(authority) => authority,
+                Err(error) => {
+                    return self.reply_that_cannot_park(
+                        typed,
+                        shutdown_reason,
+                        approval_required,
+                        RuntimeHostError::ThreadStartFailed {
+                            message: format!("background approval authority is invalid: {error}"),
+                        },
+                    );
+                }
+            };
             let interaction_id =
                 surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
                     .expect("generated UUID is v7");
@@ -885,10 +913,10 @@ impl ThreadActor {
                 )?;
             }
             let completion = if pending.background_approval.is_some() {
-                if crate::background_turn::parking_refused_for_test(
+                if let Some(refused) = crate::background_turn::parking_refused_for_test(
                     pending.typed.task_registry.session_id(),
                 ) {
-                    Err(surface::SurfaceCommitError::StalePublisherPermit)
+                    Err(refused)
                 } else {
                     self.resident_surface
                         .coordinator
@@ -910,13 +938,18 @@ impl ThreadActor {
             if pending.background_approval.is_some()
                 && matches!(
                     completion,
-                    Err(surface::SurfaceCommitError::StalePublisherPermit)
+                    Err(surface::SurfaceCommitError::StalePublisherPermit
+                        | surface::SurfaceCommitError::OversizedBatch
+                        | surface::SurfaceCommitError::InvalidBatch(_))
                 )
             {
                 // Prepared just now, at the cursor the surface is at, and
                 // under the permit the actor holds for as long as it lives:
-                // a rule refused to park the call, and will each time. The
-                // turn would run for good; it ends as failed instead.
+                // a rule refused to park the call, or the batch is too large
+                // or invalid, and will be each time. The turn would run for
+                // good; it ends as failed instead. A batch refused because
+                // the thread's owner is lost for a moment, or another batch
+                // is on its way, is tried again.
                 return self.end_typed_provider_turn_that_cannot_park(pending);
             }
             completion.map_err(|error| RuntimeHostError::ThreadStartFailed {
@@ -1190,9 +1223,38 @@ impl ThreadActor {
         &mut self,
         pending: &mut PendingTypedProviderCompletion,
     ) -> Result<(), RuntimeHostError> {
+        Self::fail_typed_provider_turn_that_cannot_park(&pending.typed)?;
+        *pending =
+            self.prepare_typed_provider_completion(pending.typed.clone(), pending.shutdown_reason)?;
+        self.settle_typed_provider_completion(pending)
+    }
+
+    /// The completion of a reply that cannot be prepared, as `error` says:
+    /// a reply that parks never can be (its calls are what it is made of),
+    /// so its turn ends as failed instead of being tried again for good.
+    /// Any other completion is tried again.
+    fn reply_that_cannot_park(
+        &mut self,
+        typed: TypedProviderBackground,
+        shutdown_reason: Option<surface::SurfaceShutdownReason>,
+        parks: bool,
+        error: RuntimeHostError,
+    ) -> Result<PendingTypedProviderCompletion, RuntimeHostError> {
+        if !parks {
+            return Err(error);
+        }
+        Self::fail_typed_provider_turn_that_cannot_park(&typed)?;
+        self.prepare_typed_provider_completion(typed, shutdown_reason)
+    }
+
+    /// Ends the turn of `typed` as failed, because its call cannot park, and
+    /// leaves its reply out: what could not be recorded with the call
+    /// waiting could not be recorded with the turn ended either.
+    fn fail_typed_provider_turn_that_cannot_park(
+        typed: &TypedProviderBackground,
+    ) -> Result<(), RuntimeHostError> {
         let failed = {
-            let mut outcome = pending
-                .typed
+            let mut outcome = typed
                 .outcome
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1204,21 +1266,18 @@ impl ThreadActor {
                 })?;
             outcome.status = RunStatus::Failed;
             outcome.error = Some(TURN_THAT_CANNOT_PARK.to_string());
+            outcome.response = None;
             outcome.clone()
         };
-        pending
-            .typed
+        typed
             .task_registry
             .record_typed_provider_outcome(
-                pending.typed.task_id.as_str(),
+                typed.task_id.as_str(),
                 durable_typed_provider_outcome(&failed),
             )
             .map_err(|error| RuntimeHostError::ThreadStartFailed {
                 message: format!("failed to persist the failed typed provider outcome: {error}"),
-            })?;
-        *pending =
-            self.prepare_typed_provider_completion(pending.typed.clone(), pending.shutdown_reason)?;
-        self.settle_typed_provider_completion(pending)
+            })
     }
 
     pub(super) fn retry_typed_provider_completion(

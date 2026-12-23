@@ -164,15 +164,6 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
             }
             return gate(RuntimeApprovalDecision::Ask(approval));
         }
-        // A person already approved this call in the background.
-        if preapproved && targets.is_empty() {
-            return gate(RuntimeApprovalDecision::Allowed(ApprovalResolution {
-                id: approval.id,
-                decision: ApprovalDecision::Allow,
-                reason: "approved background continuation".to_string(),
-            }));
-        }
-
         // Rules match what the invocation resolved: the approval carries the
         // normalized tool and the target derived from its arguments, which a
         // streaming provider's raw request lacks.
@@ -183,6 +174,16 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
         let target = approval.target.clone().or_else(|| request.target.clone());
         let decision =
             resolve_for_request(self.policy, &approval, targets, &tool, target.as_deref());
+        // A person, or the mode, already approved this call in the
+        // background; a deny, of a rule or of plan, still wins, as it does
+        // in the foreground.
+        if preapproved && targets.is_empty() && decision.decision != ApprovalDecision::Deny {
+            return gate(RuntimeApprovalDecision::Allowed(ApprovalResolution {
+                id: approval.id,
+                decision: ApprovalDecision::Allow,
+                reason: "approved background continuation".to_string(),
+            }));
+        }
         if preapproved && decision.decision != ApprovalDecision::Deny {
             let approved = self.permission_overlay.preapproved_patch_fingerprint.take();
             if approved.is_some()
@@ -419,6 +420,38 @@ mod tests {
             matches!(decision, RuntimeApprovalDecision::Denied { .. }),
             "the deny rule must apply, got {decision:?}"
         );
+    }
+
+    /// An Allow given in the background, by a person on the card or by the
+    /// mode, does not overrule a deny: a deny rule, or plan, denies the
+    /// call as it does in the foreground, and the model hears why.
+    #[test]
+    fn a_deny_wins_over_an_allow_given_in_the_background() {
+        let deny_push = ApprovalPolicy::new(ApprovalMode::Suggest).with_permission_rules(
+            orca_core::approval_rules::PermissionRules {
+                rules: vec![orca_core::approval_rules::PermissionRule::new(
+                    "bash",
+                    "git push*",
+                    orca_core::approval_types::Decision::Deny,
+                )],
+            },
+        );
+        let plan = ApprovalPolicy::new(ApprovalMode::Plan);
+        for (policy, command) in [(&deny_push, "git push origin main"), (&plan, "echo hi")] {
+            let mut overlay = TurnPermissionOverlay::default();
+            overlay.set_preapproved_tool_call_id(Some("shell-1".to_string()));
+            let (mut approval, mut request) = shell_approval_and_request();
+            approval.target = Some(command.to_string());
+            request.target = Some(command.to_string());
+
+            let decision =
+                RuntimeToolApprovalPolicy::new(policy, &mut overlay).resolve(approval, &request);
+
+            assert!(
+                matches!(decision, RuntimeApprovalDecision::Denied { .. }),
+                "{command}: {decision:?}"
+            );
+        }
     }
 
     #[test]
