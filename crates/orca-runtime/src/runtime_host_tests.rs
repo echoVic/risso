@@ -26977,6 +26977,60 @@ fn settled_prompt_queue(thread: &RuntimeThreadHandle) -> crate::prompt_queue::Pr
     }
 }
 
+#[test]
+fn a_queued_mention_of_a_text_file_over_the_image_limit_starts_with_the_file_cut_short() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("big.log"),
+        "log line\n".repeat(6 * 1024 * 1024 / 9),
+    )
+    .unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued large log",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: queued_file_mention(&root, "look at @big.log", "big.log"),
+        })
+        .expect("queue the message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(
+        !queue.paused && queue.returned.is_empty(),
+        "the queued message did not start: {queue:?}"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let Some(Message::User {
+        content, images, ..
+    }) = snapshot
+        .messages()
+        .iter()
+        .rfind(|message| matches!(message, Message::User { .. }))
+    else {
+        panic!("no queued message ran");
+    };
+    assert!(images.is_empty());
+    assert!(
+        content.starts_with("look at @big.log <file path=\"big.log\"")
+            && content.ends_with("[... truncated ...]</file>"),
+        "{}",
+        &content[..content.len().min(200)]
+    );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
 const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels";
 
 #[test]

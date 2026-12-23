@@ -13,6 +13,8 @@ const MAX_MENTION_BYTES: usize = 32 * 1024;
 const MAX_MENTION_SOURCE_BYTES: usize = orca_tools::file_admission::MAX_EDIT_FILE_BYTES;
 const MAX_PLUGIN_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_INLINE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// The longest signature `sniff_image_media_type` reads (WebP).
+const IMAGE_SIGNATURE_BYTES: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1138,6 +1140,20 @@ fn image_input_for_target(
     if !resolved.starts_with(&root) || !resolved.is_file() {
         return Err(format!("bound @{path} is not a file inside its workspace"));
     }
+    // The kind of file comes before the image limit: a large text or log
+    // file is no image, and the text path attaches it cut short.
+    let mut head = Vec::with_capacity(IMAGE_SIGNATURE_BYTES);
+    fs::File::open(&resolved)
+        .and_then(|file| {
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, IMAGE_SIGNATURE_BYTES as u64),
+                &mut head,
+            )
+        })
+        .map_err(|error| format!("failed to read bound @{path}: {error}"))?;
+    if sniff_image_media_type(&head).is_none() {
+        return Ok(None);
+    }
     let metadata = fs::metadata(&resolved)
         .map_err(|error| format!("failed to inspect bound @{path}: {error}"))?;
     if metadata.len() > MAX_INLINE_IMAGE_BYTES as u64 {
@@ -2150,6 +2166,58 @@ mod tests {
                 detail: ImageDetail::High,
             }] if media_type == "image/png"
         ));
+    }
+
+    #[test]
+    fn a_large_text_file_is_attached_cut_short_and_only_an_image_meets_the_image_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let over_image_limit = MAX_INLINE_IMAGE_BYTES + 1024 * 1024;
+        fs::write(
+            dir.path().join("big.log"),
+            "log line\n".repeat(over_image_limit / 9),
+        )
+        .unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(over_image_limit, 0);
+        fs::write(dir.path().join("big.png"), png).unwrap();
+        let expand = |name: &str| {
+            let input = format!("look at @{name}");
+            let bindings = MentionBindings::from_bindings(
+                &input,
+                vec![MentionBinding {
+                    start: 8,
+                    end: input.len(),
+                    visible: format!("@{name}"),
+                    target: MentionTarget::File {
+                        root: dir.path().to_path_buf(),
+                        path: name.to_string(),
+                        kind: MentionFileKind::File,
+                    },
+                }],
+            );
+            expand_mentions_for_model(
+                &input,
+                &bindings,
+                dir.path(),
+                &[dir.path().to_path_buf()],
+                &orca_mcp::McpRegistry::default(),
+            )
+        };
+
+        let text = expand("big.log").unwrap();
+        assert!(text.images.is_empty());
+        assert!(
+            text.text.contains(r#"<file path="big.log""#),
+            "{}",
+            &text.text[..200]
+        );
+        assert!(text.text.ends_with("[... truncated ...]</file>"));
+
+        let error = expand("big.png").unwrap_err();
+        assert_eq!(
+            error,
+            "bound image @big.png exceeds Risso's 5 MiB inline limit"
+        );
     }
 
     #[test]
