@@ -35,7 +35,7 @@ use super::assets::{self, HydrateImages};
 use super::reader::{INDEX_BUDGET, InspectionBudget, SessionRecords, iter_records};
 use super::redact_sensitive_text;
 use super::rewind_fold::{
-    ConversationFold, CutPlace, FoldedConversation, FoldedMessage, RewindCounts,
+    ConversationFold, CutPlace, FoldedConversation, FoldedMessage, RewindCounts, message_key,
 };
 #[cfg(not(test))]
 use super::session_index;
@@ -977,12 +977,21 @@ fn fold_saved_conversation(path: &Path) -> io::Result<TranscriptFold> {
     fold_transcript(path, iter_records(path, HydrateImages::NotToolMessages)?)
 }
 
-/// How many messages a `/rewind` can target come before `place`.
-fn rewindable_before(fold: &ConversationFold, place: CutPlace) -> u32 {
-    let count = fold
-        .messages_before(place)
-        .filter(|(anchor, message)| anchor.is_some() && is_rewindable_user_message(message))
-        .count();
+/// How many messages a `/rewind` can target come before `place`, the
+/// place of the message `/rewind` lists as `listed`, if it does: as many as
+/// it lists before that one. A message a compaction kept is listed as its
+/// copy, after the place of the message it copies.
+fn rewindable_before(fold: &ConversationFold, place: CutPlace, listed: Option<&str>) -> u32 {
+    let ordinal = listed.and_then(|listed| {
+        fold.user_messages_with_ids()
+            .filter(|(_, message)| is_rewindable_user_message(message))
+            .position(|(id, _)| id == listed)
+    });
+    let count = ordinal.unwrap_or_else(|| {
+        fold.messages_before(place)
+            .filter(|(id, message)| id.is_some() && is_rewindable_user_message(message))
+            .count()
+    });
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
@@ -1015,6 +1024,7 @@ pub(crate) fn read_transcript_until_effective(
 /// with the counts a truncate record of that cut saves.
 fn read_transcript_cut(
     path: &Path,
+    listed: Option<&str>,
     place: impl FnOnce(&ConversationFold) -> io::Result<CutPlace>,
 ) -> io::Result<RewindTranscriptCut> {
     let mut fold = fold_saved_conversation(path)?;
@@ -1024,7 +1034,7 @@ fn read_transcript_cut(
         text: prompt,
         untyped: prompt_untyped,
     } = boundary.as_ref().map(prompt_of).unwrap_or_default();
-    let ordinal = rewindable_before(&fold.conversation, place);
+    let ordinal = rewindable_before(&fold.conversation, place, listed);
     let counts: RewindCounts = fold.conversation.cut(place);
     let transcript = fold.finish(path)?;
     Ok(RewindTranscriptCut {
@@ -1106,7 +1116,7 @@ pub(crate) fn read_transcript_before_message(
     path: &Path,
     boundary_message_id: &str,
 ) -> io::Result<RewindTranscriptCut> {
-    read_transcript_cut(path, |fold| {
+    read_transcript_cut(path, Some(boundary_message_id), |fold| {
         fold.locate_any(boundary_message_id)
             .ok_or_else(|| no_saved_message(boundary_message_id))
     })
@@ -1119,7 +1129,7 @@ pub(crate) fn read_transcript_before_position(
     path: &Path,
     position: usize,
 ) -> io::Result<RewindTranscriptCut> {
-    read_transcript_cut(path, |fold| {
+    read_transcript_cut(path, None, |fold| {
         if position < fold.current.messages.len() {
             Ok(CutPlace::Here(position))
         } else {
@@ -1175,7 +1185,7 @@ pub(crate) fn read_transcript_split_at_message(
         .message_at(place)
         .map(prompt_of)
         .unwrap_or_default();
-    let ordinal = rewindable_before(&fold.conversation, place);
+    let ordinal = rewindable_before(&fold.conversation, place, Some(boundary_message_id));
     let (mut after_messages, counts) = fold.conversation.split_off(place);
     drop_tool_images(&mut after_messages, RESUMED_TOOL_IMAGE_NOTE);
     let before = fold.finish(path)?;
@@ -1286,31 +1296,22 @@ pub(crate) fn read_rewound_turns(path: &Path) -> io::Result<RewoundTurns> {
             SessionRecord::ContextSummary(record) => fold.current.push_summary(record),
             SessionRecord::ManualCompactionSnapshot(snapshot) => {
                 let after_messages = snapshot.messages.len();
-                let compacted = snapshot
-                    .messages
-                    .into_iter()
-                    .map(|message| TurnSlot::said(&message.into(), None, index))
-                    .collect();
-                let (kept, rest) = match_compacted(&fold.current, compacted);
                 let mut next = FoldedConversation::default();
-                for slot in kept {
-                    next.push_message(slot, None);
+                for message in snapshot.messages {
+                    next.push_message(TurnSlot::said(&message.into(), None, index), None);
                 }
-                if snapshot.rolling_summary.is_some() || !snapshot.summary_state.is_empty() {
-                    // The summary stands for what the compaction did not
-                    // keep.
-                    next.push_summary_before_messages(
-                        ContextSummaryRecord {
-                            summarized_at: snapshot.compacted_at,
-                            before_messages: snapshot.before_messages,
-                            after_messages,
-                            summary: snapshot.rolling_summary.unwrap_or_default(),
-                            summary_state: Some(snapshot.summary_state),
-                        },
-                        rest,
-                    );
-                }
-                fold.compact(next);
+                // A message the compaction kept is the one its turn saved,
+                // and the summary stands for those it did not keep.
+                let summary = (snapshot.rolling_summary.is_some()
+                    || !snapshot.summary_state.is_empty())
+                .then(|| ContextSummaryRecord {
+                    summarized_at: snapshot.compacted_at,
+                    before_messages: snapshot.before_messages,
+                    after_messages,
+                    summary: snapshot.rolling_summary.unwrap_or_default(),
+                    summary_state: Some(snapshot.summary_state),
+                });
+                fold.compact(next, summary);
             }
             SessionRecord::SessionRewind(record) => {
                 fold.apply_rewind(&record);
@@ -1330,44 +1331,10 @@ pub(crate) fn read_rewound_turns(path: &Path) -> io::Result<RewoundTurns> {
     Ok(turns_cut(held, &removed, &surface_seq))
 }
 
-/// The messages a compaction kept, `compacted`, matched to those of the
-/// conversation it compacted, `before`: a message it kept is the one the
-/// turn saved, though the copy has no id and names no turn. They are
-/// matched from the end, as a compaction keeps the last messages. Returns
-/// them, and the messages it did not keep, with what the summaries before
-/// it stood for: its summary stands for those.
-fn match_compacted(
-    before: &FoldedConversation<TurnSlot>,
-    mut compacted: Vec<TurnSlot>,
-) -> (Vec<TurnSlot>, Vec<TurnSlot>) {
-    let mut kept = vec![false; before.messages.len()];
-    let mut end = before.messages.len();
-    for slot in compacted.iter_mut().rev() {
-        if let Some(at) = before.messages[..end]
-            .iter()
-            .rposition(|said| said.key == slot.key)
-        {
-            *slot = before.messages[at].clone();
-            kept[at] = true;
-            end = at;
-        }
-    }
-    let rest = before
-        .messages
-        .iter()
-        .zip(&kept)
-        .filter(|(_, kept)| !**kept)
-        .map(|(slot, _)| slot)
-        .chain(before.summaries_stand_for())
-        .cloned()
-        .collect();
-    (compacted, rest)
-}
-
 /// A message as [`read_rewound_turns`] folds it.
 #[derive(Clone, Debug, Default)]
 struct TurnSlot {
-    /// What tells the message from others: see [`message_key`].
+    /// What tells the message from others: see [`super::rewind_fold::message_key`].
     key: u64,
     /// The turn it was said in, when its record names one.
     turn: Option<TurnId>,
@@ -1420,32 +1387,19 @@ impl FoldedMessage for TurnSlot {
             ..Self::default()
         }
     }
-}
 
-/// What tells a message a compaction kept from the others: its role and
-/// text, a reply's calls, and a tool's result by its call, as a compaction
-/// may shorten a result and leave out images and reasoning.
-fn message_key(message: &Message) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    match message {
-        Message::System {
-            content, pinned, ..
-        } => ("system", content, pinned).hash(&mut hasher),
-        Message::User { content, .. } => ("user", content).hash(&mut hasher),
-        Message::Assistant {
-            content,
-            tool_calls,
-            ..
-        } => {
-            ("assistant", content).hash(&mut hasher);
-            for call in tool_calls {
-                (&call.id, &call.function_name).hash(&mut hasher);
-            }
-        }
-        Message::Tool { tool_call_id, .. } => ("tool", tool_call_id).hash(&mut hasher),
+    fn copied_as(&self, copy: &Self) -> bool {
+        self.key == copy.key
     }
-    hasher.finish()
+
+    /// The copy is the message its turn saved, though it names no turn.
+    fn keep_copy(&self, copy: &mut Self) {
+        *copy = self.clone();
+    }
+
+    fn summarized(&self) -> Option<Self> {
+        Some(self.clone())
+    }
 }
 
 /// What the truncates took out of each turn, given the messages the
@@ -1672,21 +1626,18 @@ fn fold_transcript(
                     };
                     next.push_message(message, anchor);
                 }
-                if record.rolling_summary.is_some() || !record.summary_state.is_empty() {
-                    // The summary stands for what came before the snapshot's
-                    // messages, so a cut among them keeps it.
-                    next.push_summary_before_messages(
-                        ContextSummaryRecord {
-                            summarized_at: record.compacted_at,
-                            before_messages: record.before_messages,
-                            after_messages,
-                            summary: record.rolling_summary.unwrap_or_default(),
-                            summary_state: Some(record.summary_state),
-                        },
-                        Vec::new(),
-                    );
-                }
-                fold.compact(next);
+                // The summary stands for what came before the snapshot's
+                // messages, so a cut among them keeps it.
+                let summary = (record.rolling_summary.is_some()
+                    || !record.summary_state.is_empty())
+                .then(|| ContextSummaryRecord {
+                    summarized_at: record.compacted_at,
+                    before_messages: record.before_messages,
+                    after_messages,
+                    summary: record.rolling_summary.unwrap_or_default(),
+                    summary_state: Some(record.summary_state),
+                });
+                fold.compact(next, summary);
             }
             SessionRecord::Usage(record) => foreground_usage = Some(record),
             SessionRecord::UsageBaseline(record) => {

@@ -14,7 +14,7 @@ use orca_core::conversation::is_rewindable_user_prompt;
 
 use super::assets::{self, HydrateImages};
 use super::local::{collect_session_files, sessions_dir};
-use super::rewind_fold::{ConversationFold, FoldedConversation, FoldedMessage};
+use super::rewind_fold::{ConversationFold, FoldedConversation, FoldedMessage, stored_message_key};
 use super::types::{SessionMeta, SessionRecord, StoredMessage};
 use super::writer::{
     conversation_record_from_semantic_event, open_history_reader, parse_session_record,
@@ -167,11 +167,7 @@ impl<'b> SavedConversationReader<'b> {
                 Line::Parse => match self.parse() {
                     Some(SessionRecord::Message { id, message, .. }) => {
                         let result = offer(&message, &mut visit);
-                        let slot = Slot {
-                            user: matches!(message, StoredMessage::User { .. }),
-                            system: matches!(message, StoredMessage::System { .. }),
-                            result: keep(&mut kept, result),
-                        };
+                        let slot = Slot::of(&message, keep(&mut kept, result));
                         fold.current
                             .push_message(slot, id.map(|id| id.as_str().to_owned()));
                     }
@@ -179,6 +175,7 @@ impl<'b> SavedConversationReader<'b> {
                         if let Ok(Some(record)) = conversation_record_from_semantic_event(&event) {
                             let result = offer(&record.message, &mut visit);
                             let slot = Slot {
+                                key: Some(stored_message_key(&record.message)),
                                 result: keep(&mut kept, result),
                                 ..Slot::default()
                             };
@@ -198,27 +195,20 @@ impl<'b> SavedConversationReader<'b> {
                         let mut next = FoldedConversation::default();
                         let after_messages = snapshot.messages.len();
                         for message in &snapshot.messages {
-                            let slot = Slot {
-                                user: matches!(message, StoredMessage::User { .. }),
-                                system: matches!(message, StoredMessage::System { .. }),
-                                result: None,
-                            };
-                            next.push_message(slot, None);
+                            // A message the compaction kept is matched to
+                            // the one it copies, and gets its result.
+                            next.push_message(Slot::of(message, None), None);
                         }
-                        if snapshot.rolling_summary.is_some() || !snapshot.summary_state.is_empty()
-                        {
-                            next.push_summary_before_messages(
-                                ContextSummaryRecord {
-                                    summarized_at: snapshot.compacted_at,
-                                    before_messages: snapshot.before_messages,
-                                    after_messages,
-                                    summary: snapshot.rolling_summary.unwrap_or_default(),
-                                    summary_state: Some(snapshot.summary_state),
-                                },
-                                Vec::new(),
-                            );
-                        }
-                        fold.compact(next);
+                        let summary = (snapshot.rolling_summary.is_some()
+                            || !snapshot.summary_state.is_empty())
+                        .then(|| ContextSummaryRecord {
+                            summarized_at: snapshot.compacted_at,
+                            before_messages: snapshot.before_messages,
+                            after_messages,
+                            summary: snapshot.rolling_summary.unwrap_or_default(),
+                            summary_state: Some(snapshot.summary_state),
+                        });
+                        fold.compact(next, summary);
                     }
                     Some(SessionRecord::SessionRewind(rewind)) => {
                         // Only a truncate removes what was said; the
@@ -355,12 +345,25 @@ fn keep<T>(kept: &mut Vec<Option<T>>, result: Option<T>) -> Option<usize> {
 }
 
 /// One message of the folded conversation: whether it is a user or a
-/// system message, and the kept result it produced.
+/// system message, what tells it from others (see
+/// [`super::rewind_fold::message_key`]) and the kept result it produced.
 #[derive(Default)]
 struct Slot {
     user: bool,
     system: bool,
+    key: Option<u64>,
     result: Option<usize>,
+}
+
+impl Slot {
+    fn of(message: &StoredMessage, result: Option<usize>) -> Self {
+        Self {
+            user: matches!(message, StoredMessage::User { .. }),
+            system: matches!(message, StoredMessage::System { .. }),
+            key: Some(stored_message_key(message)),
+            result,
+        }
+    }
 }
 
 impl FoldedMessage for Slot {
@@ -377,6 +380,20 @@ impl FoldedMessage for Slot {
             system: true,
             ..Self::default()
         }
+    }
+
+    fn copied_as(&self, copy: &Self) -> bool {
+        self.key.is_some() && self.key == copy.key
+    }
+
+    /// The copy stands for what the message said: a cut that removes the
+    /// copy removes that from the results.
+    fn keep_copy(&self, copy: &mut Self) {
+        copy.result = self.result;
+    }
+
+    fn summarized(&self) -> Option<Self> {
+        None
     }
 }
 

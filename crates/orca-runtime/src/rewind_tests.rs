@@ -1733,44 +1733,55 @@ fn esc_after_compact_takes_back_the_message_in_the_compacted_conversation() {
     assert_eq!(loaded_texts(&fixture), Vec::<String>::new());
 }
 
-/// After `/compact` and Esc, `/rewind` still lists the message Esc took
-/// back, and history search still finds it, as it was before the
-/// compaction, since the compaction kept it without its id. Rewinding to it
-/// brings back the conversation from before the compaction, cut there.
+/// `/compact` keeps the last message without its id; `/rewind` lists it
+/// once, by the id it was saved with, as the message its numbers count.
+/// After Esc takes it back, `/rewind` no longer lists it and history search
+/// no longer finds it, as without the compaction. Before, both still had it
+/// as it was before the compaction.
 #[test]
-fn rewind_still_lists_a_message_esc_took_back_after_compact() {
+fn rewind_no_longer_lists_a_message_esc_took_back_after_compact() {
     use crate::thread_store::message_scan::{ReadBudget, SavedConversationReader, SavedRole};
 
     let (fixture, mut session, config) = compactable_session();
+    let short = |prompts: Vec<String>| {
+        prompts
+            .iter()
+            .map(|prompt| prompt.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let searched = || {
+        let mut budget = ReadBudget::new(u64::MAX);
+        let said = SavedConversationReader::open(&fixture.transcript, &mut budget)
+            .expect("the file")
+            .messages(|message| (message.role == SavedRole::User).then(|| message.text.to_string()))
+            .expect("the messages");
+        short(said)
+    };
+    let prompts = |count: usize| {
+        (1..=count)
+            .map(|turn| format!("prompt {turn}"))
+            .collect::<Vec<_>>()
+    };
     compact(&mut session, &config);
-    session.backtrack_last_user(&config).expect("Esc");
-    let listed = rewind_list(&fixture)
-        .iter()
-        .map(|prompt| prompt.split(' ').take(2).collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>();
-    assert_eq!(listed.len(), 8, "{listed:?}");
-    assert_eq!(listed.last().map(String::as_str), Some("prompt 8"));
-    let mut budget = ReadBudget::new(u64::MAX);
-    let searched = SavedConversationReader::open(&fixture.transcript, &mut budget)
-        .expect("the file")
-        .messages(|message| {
-            (message.role == SavedRole::User).then(|| {
-                message
-                    .text
-                    .split(' ')
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-        })
-        .expect("the messages");
-    assert_eq!(searched, listed);
+    assert_eq!(short(rewind_list(&fixture)), prompts(8));
+    let listed =
+        crate::thread_store::read_effective_user_messages(&fixture.transcript).expect("the list");
+    for message in &listed {
+        let outcome = session
+            .rewind_to_checkpoint(&config, &message.message_id, RewindMode::Conversation, true)
+            .expect("dry run");
+        assert_eq!(outcome.user_ordinal, message.ordinal, "{message:?}");
+    }
 
-    let eighth = fixture.users()[7].0.clone();
+    session.backtrack_last_user(&config).expect("Esc");
+
+    assert_eq!(short(rewind_list(&fixture)), prompts(7));
+    assert_eq!(searched(), prompts(7));
+    let seventh = fixture.users()[6].0.clone();
     session
-        .rewind_to_checkpoint(&config, &eighth, RewindMode::Conversation, false)
+        .rewind_to_checkpoint(&config, &seventh, RewindMode::Conversation, false)
         .expect("rewind");
-    let seven_turns = (1..=7)
+    let six_turns = (1..=6)
         .flat_map(|turn| {
             [
                 format!("user: prompt {turn}"),
@@ -1778,8 +1789,8 @@ fn rewind_still_lists_a_message_esc_took_back_after_compact() {
             ]
         })
         .collect::<Vec<_>>();
-    assert_eq!(short_texts(session.conversation()), seven_turns);
-    assert_eq!(loaded_texts(&fixture), seven_turns);
+    assert_eq!(short_texts(session.conversation()), six_turns);
+    assert_eq!(loaded_texts(&fixture), six_turns);
 }
 
 /// `/rewind` to a message from before `/compact` brings back the

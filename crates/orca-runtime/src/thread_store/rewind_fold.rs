@@ -18,6 +18,11 @@
 //! - One that names no user message, as `Esc` taking back a message a
 //!   compaction kept (a snapshot's messages have no ids), cuts by its
 //!   counts alone.
+//! - A snapshot's messages are copies of the last messages of the list it
+//!   replaces, and are matched back to them: `/rewind` lists a copy by the
+//!   id its message was saved with, and no longer lists that message as
+//!   it stood before the compaction, so a cut that removes the copy removes
+//!   the message from the list, from history search and from the view.
 //! - One that cannot be applied, with counts past the end of the list or a
 //!   kind this version does not know, is skipped with a warning: the
 //!   conversation loads as it was before that record, with what came after
@@ -28,7 +33,7 @@ use std::path::PathBuf;
 
 use orca_core::conversation::{Message, NestedInstructionVersion, RepeatToolStreak};
 
-use super::types::SessionRewindRecord;
+use super::types::{SessionRewindRecord, StoredMessage};
 use crate::history::{CompactionRecord, ContextSummaryRecord};
 
 /// A message as the fold sees it.
@@ -38,6 +43,15 @@ pub(super) trait FoldedMessage: Sized {
     /// The message a rewind's summary is folded in as. `replaced` are the
     /// messages it stands for.
     fn rewind_summary(summary: &str, pinned: bool, replaced: Vec<Self>) -> Self;
+    /// Whether `copy`, a message of a compaction snapshot, is this message
+    /// as the compaction kept it.
+    fn copied_as(&self, copy: &Self) -> bool;
+    /// Gives `copy`, the compaction's copy of this message, what the fold
+    /// knows of this message.
+    fn keep_copy(&self, copy: &mut Self);
+    /// What a compaction's summary keeps of this message when it replaces
+    /// it, if the fold tracks what summaries stand for.
+    fn summarized(&self) -> Option<Self>;
 }
 
 impl FoldedMessage for Message {
@@ -56,6 +70,72 @@ impl FoldedMessage for Message {
             Message::system(summary.to_owned())
         }
     }
+
+    fn copied_as(&self, copy: &Self) -> bool {
+        message_key(self) == message_key(copy)
+    }
+
+    /// The copy is what the conversation holds.
+    fn keep_copy(&self, _copy: &mut Self) {}
+
+    fn summarized(&self) -> Option<Self> {
+        None
+    }
+}
+
+/// What tells a message a compaction kept from the others: its role and
+/// text, a reply's calls, and a tool's result by its call, as a compaction
+/// may shorten a result and leave out images and reasoning.
+pub(super) fn message_key(message: &Message) -> u64 {
+    match message {
+        Message::System {
+            content, pinned, ..
+        } => key_of(("system", content, pinned)),
+        Message::User { content, .. } => key_of(("user", content)),
+        Message::Assistant {
+            content,
+            tool_calls,
+            ..
+        } => key_of((
+            "assistant",
+            content,
+            tool_calls
+                .iter()
+                .map(|call| (&call.id, &call.function_name))
+                .collect::<Vec<_>>(),
+        )),
+        Message::Tool { tool_call_id, .. } => key_of(("tool", tool_call_id)),
+    }
+}
+
+/// [`message_key`] of a message as saved.
+pub(super) fn stored_message_key(message: &StoredMessage) -> u64 {
+    match message {
+        StoredMessage::System {
+            content, pinned, ..
+        } => key_of(("system", content, pinned)),
+        StoredMessage::User { content, .. } => key_of(("user", content)),
+        StoredMessage::Assistant {
+            content,
+            tool_calls,
+            ..
+        } => key_of((
+            "assistant",
+            content,
+            tool_calls
+                .iter()
+                .map(|call| (&call.id, &call.function_name))
+                .collect::<Vec<_>>(),
+        )),
+        StoredMessage::Tool { tool_call_id, .. } => key_of(("tool", tool_call_id)),
+    }
+}
+
+fn key_of(parts: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    parts.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The folded conversation at one point of the fold.
@@ -64,6 +144,12 @@ pub(super) struct FoldedConversation<T = Message> {
     pub(super) messages: Vec<T>,
     /// The saved id of each message, where it has one.
     pub(super) anchors: Vec<Option<String>>,
+    /// For a compaction's copy of a message, the id that message was saved
+    /// with, which `/rewind` lists the copy by.
+    copy_of: Vec<Option<String>>,
+    /// Whether a later compaction kept a copy of each message: `/rewind`
+    /// lists the copy instead.
+    copied: Vec<bool>,
     pub(super) compactions: Vec<CompactionRecord>,
     /// How many messages the list held when each compaction was recorded.
     compactions_at: Vec<usize>,
@@ -82,6 +168,8 @@ impl<T> Default for FoldedConversation<T> {
         Self {
             messages: Vec::new(),
             anchors: Vec::new(),
+            copy_of: Vec::new(),
+            copied: Vec::new(),
             compactions: Vec::new(),
             compactions_at: Vec::new(),
             summaries: Vec::new(),
@@ -98,6 +186,18 @@ impl<T: FoldedMessage> FoldedConversation<T> {
     pub(super) fn push_message(&mut self, message: T, anchor: Option<String>) {
         self.messages.push(message);
         self.anchors.push(anchor);
+        self.copy_of.push(None);
+        self.copied.push(false);
+    }
+
+    /// The id `/rewind` lists the message at `position` by, if it lists it.
+    fn listed_id(&self, position: usize) -> Option<&str> {
+        if self.copied[position] {
+            return None;
+        }
+        self.anchors[position]
+            .as_deref()
+            .or(self.copy_of[position].as_deref())
     }
 
     pub(super) fn push_compaction(&mut self, record: CompactionRecord) {
@@ -160,6 +260,8 @@ impl<T: FoldedMessage> FoldedConversation<T> {
     fn truncate(&mut self, counts: RewindCounts) -> (Vec<T>, Vec<T>) {
         let removed = self.messages.split_off(counts.messages);
         self.anchors.truncate(counts.messages);
+        self.copy_of.truncate(counts.messages);
+        self.copied.truncate(counts.messages);
         self.compactions.truncate(counts.compactions);
         self.compactions_at.truncate(counts.compactions);
         self.summaries.truncate(counts.summaries);
@@ -240,8 +342,44 @@ impl<T> Default for ConversationFold<T> {
 
 impl<T: FoldedMessage> ConversationFold<T> {
     /// A compaction snapshot replaces the list with `next`; the list as it
-    /// stood is kept for a rewind to one of its messages.
-    pub(super) fn compact(&mut self, next: FoldedConversation<T>) {
+    /// stood is kept for a rewind to one of its messages. The snapshot's
+    /// messages are copies, without ids, of messages of the list: each is
+    /// matched to the one it copies, from the end, as a compaction keeps the
+    /// last messages. `summary`, the snapshot's, stands for the messages it
+    /// did not keep and for what the list's summaries stood for.
+    pub(super) fn compact(
+        &mut self,
+        mut next: FoldedConversation<T>,
+        summary: Option<ContextSummaryRecord>,
+    ) {
+        let before = &mut self.current;
+        let mut end = before.messages.len();
+        for index in (0..next.messages.len()).rev() {
+            let Some(at) = before.messages[..end]
+                .iter()
+                .rposition(|said| said.copied_as(&next.messages[index]))
+            else {
+                continue;
+            };
+            end = at;
+            before.messages[at].keep_copy(&mut next.messages[index]);
+            next.copy_of[index] = before.anchors[at]
+                .clone()
+                .or_else(|| before.copy_of[at].clone());
+            before.copied[at] = true;
+        }
+        if let Some(record) = summary {
+            let stands_for = before
+                .messages
+                .iter()
+                .zip(&before.copied)
+                .filter(|(_, copied)| !**copied)
+                .map(|(message, _)| message)
+                .chain(before.summaries_stand_for())
+                .filter_map(T::summarized)
+                .collect();
+            next.push_summary_before_messages(record, stands_for);
+        }
         let before = std::mem::replace(&mut self.current, next);
         self.before_compactions.push(before);
     }
@@ -290,8 +428,8 @@ impl<T: FoldedMessage> ConversationFold<T> {
         }
     }
 
-    /// Each message that comes before `place`, with its saved id, in the
-    /// order of [`Self::user_messages_with_ids`].
+    /// Each message that comes before `place`, with the id `/rewind` lists
+    /// it by, in the order of [`Self::user_messages_with_ids`].
     pub(super) fn messages_before(
         &self,
         place: CutPlace,
@@ -306,22 +444,26 @@ impl<T: FoldedMessage> ConversationFold<T> {
         };
         lists
             .iter()
-            .flat_map(|list| list.messages.iter().zip(&list.anchors))
-            .chain(last.messages.iter().zip(&last.anchors).take(position))
-            .map(|(message, anchor)| (anchor.as_deref(), message))
+            .flat_map(|list| (0..list.messages.len()).map(move |at| (list, at)))
+            .chain((0..position.min(last.messages.len())).map(move |at| (last, at)))
+            .map(|(list, at)| (list.listed_id(at), &list.messages[at]))
     }
 
-    /// Each user message with a saved id, with its id, in order: those of
-    /// the list as it stood before each compaction still in effect, then
-    /// those of the list as it stands.
+    /// Each user message `/rewind` lists, with the id it lists it by, in
+    /// order: those of the list as it stood before each compaction still in
+    /// effect, then those of the list as it stands. A message a compaction
+    /// kept is listed once, as the copy, by the id it was saved with.
     pub(super) fn user_messages_with_ids(&self) -> impl Iterator<Item = (&str, &T)> {
         self.before_compactions
             .iter()
             .chain(std::iter::once(&self.current))
-            .flat_map(|list| list.messages.iter().zip(&list.anchors))
-            .filter_map(|(message, anchor)| match anchor {
-                Some(id) if message.is_user() => Some((id.as_str(), message)),
-                _ => None,
+            .flat_map(|list| (0..list.messages.len()).map(move |at| (list, at)))
+            .filter_map(|(list, at)| {
+                let message = &list.messages[at];
+                match list.listed_id(at) {
+                    Some(id) if message.is_user() => Some((id, message)),
+                    _ => None,
+                }
             })
     }
 
@@ -335,7 +477,9 @@ impl<T: FoldedMessage> ConversationFold<T> {
         };
         let mut gone = Vec::new();
         let mut lists = self.before_compactions.split_off(snapshot).into_iter();
-        if let Some(list) = lists.next() {
+        if let Some(mut list) = lists.next() {
+            // The copies of its messages go with the lists after it.
+            list.copied.fill(false);
             let after = std::mem::replace(&mut self.current, list);
             for list in lists.chain(std::iter::once(after)) {
                 gone.extend(list.into_messages());
@@ -455,6 +599,8 @@ impl<T: FoldedMessage> ConversationFold<T> {
             RewindKind::SummarizeUpTo => {
                 gone.extend(list.messages.drain(..counts.messages));
                 list.anchors.drain(..counts.messages);
+                list.copy_of.drain(..counts.messages);
+                list.copied.drain(..counts.messages);
                 // Everything before the message folds into the summary,
                 // which replaces the compactions and summaries, and the
                 // lists from before a compaction.
@@ -474,6 +620,8 @@ impl<T: FoldedMessage> ConversationFold<T> {
                     list.messages
                         .insert(at, T::rewind_summary(summary, true, gone));
                     list.anchors.insert(at, None);
+                    list.copy_of.insert(at, None);
+                    list.copied.insert(at, false);
                 }
                 self.before_compactions.clear();
             }
