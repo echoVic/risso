@@ -136,8 +136,12 @@ you can edit it. Turns Risso started after it, for an alarm, finished agents or
 a goal's next step, go with it. A saved conversation keeps this rewind, as it
 keeps one made with `/rewind`: after a resume, or a switch to another
 conversation and back, the message and what came after it are not shown, the
-model does not read them, and `/rewind` no longer lists the message. If the
-rewind cannot be saved, nothing is taken back and Risso says why. Files and
+model does not read them, and `/rewind` no longer lists the message. What came
+before it stays on screen, also the turns a fork took over. Messages you queued
+stay queued. If the rewind cannot be saved, nothing is taken back and Risso
+says why. While a turn it would take back runs or waits in the background
+(`Ctrl+B`), nothing is taken back either, and Risso says `a turn it would take
+back still runs in the background. Wait for it to end, or stop it.` Files and
 resources its `@` mentions attached do not come back with it; choose them again
 from the `@` list to attach them. Text you typed that looks like an attachment comes back whole.
 A message an MCP prompt sent leaves the input empty, since you did not type its
@@ -492,7 +496,7 @@ context and leaves the conversation's visible history in place. See
 
 ## Rewind
 
-`/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll the confirmation body. During a turn, `/rewind` shows “Rewind is available when the turn finishes.” Leave it open to load the checkpoints as soon as the turn ends.
+`/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll the confirmation body. During a turn, `/rewind` shows “Rewind is available when the turn finishes.” Leave it open to load the checkpoints as soon as the turn ends. A conversation rewind or summary that would change a turn still running or waiting in the background changes nothing, and says so, as `Esc` does.
 
 An empty list says “No checkpoints yet. They appear after Risso edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`, and files a shell command deletes inside the workspace. The command-line equivalent is `risso rewind`.
 
