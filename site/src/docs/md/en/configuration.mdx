@@ -162,12 +162,13 @@ the workspace the checkpoint was recorded in.
 
 `[[permissions.rules]]` belongs in the user configuration. A rule names a
 `tool`, an optional target `pattern`, and a `decision` of `allow`, `prompt`, or
-`deny`. The strictest matching rule wins. Targets include:
+`deny`. The strictest matching rule wins, and a deny rule holds for reads too.
+Targets include:
 
 | Tool | Target |
 | --- | --- |
 | `bash` | Command line. |
-| File tools | File path. |
+| File tools | File path, relative to the workspace: `./notes.txt` and an absolute path into the workspace match as `notes.txt`. |
 | `computer` | App bundle id, `bundle#window:<id>` for your existing window, or a target ending in `#secure` for password entry. |
 | MCP tools | Canonical tool name, such as `mcp__github__create_issue`; normally omit `pattern`. |
 | `read_mcp_resource` | `server:uri`. |
@@ -347,7 +348,7 @@ max_tool_calls = 100   # how many tool calls one script may make
 memory_limit_mb = 64   # how much memory one script may hold; never less than 8
 ```
 
-A script can call `read_file`, `glob`, `grep` and `git_status`, and nothing else. It cannot write, run commands or reach the network, so it needs no approval and works in plan mode, the same as calling those four tools directly. `PreToolUse` hooks run for each call a script makes.
+A script can call `read_file`, `glob`, `grep` and `git_status`, and nothing else. It cannot write, run commands or reach the network, so it needs no approval and works in plan mode, the same as calling those four tools directly. `PreToolUse` hooks run for each call a script makes, and a deny rule holds for it as for the model's own call: a read a deny rule names is refused, and the script is told why.
 
 - The script runs inside Risso, in a JavaScript engine that has no file, network or process access of its own; every read goes through Risso's own tools. Nothing needs to be installed.
 - Calls a script starts together, as with `Promise.all`, run at the same time, up to `max_read_parallel` at once.

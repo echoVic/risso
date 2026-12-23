@@ -41,6 +41,8 @@ pub use compaction::{
 mod acp_stall_trace;
 pub mod controller;
 pub mod cost;
+mod deny_rules;
+pub use deny_rules::parked_call_gate_denial;
 pub mod pricing;
 
 pub mod diagnostics;

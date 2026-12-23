@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::Path;
 
 use orca_approval::ApprovalPolicy;
 use orca_core::approval_types::ApprovalDecision;
@@ -23,6 +24,9 @@ pub(crate) enum RuntimeToolDispatch<'a> {
 
 pub(crate) struct NetworkReadScheduling<'a> {
     pub(crate) policy: &'a ApprovalPolicy,
+    /// Where the calls run, so a read is matched against the deny rules by
+    /// the path it resolves.
+    pub(crate) cwd: &'a Path,
     pub(crate) mcp_registry: &'a McpRegistry,
     pub(crate) sequential_until: &'a mut usize,
     pub(crate) tool_allowed: &'a dyn Fn(&ToolRequest) -> bool,
@@ -87,6 +91,17 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
         network: Option<NetworkReadScheduling<'_>>,
     ) -> Option<RuntimeToolDispatch<'requests>> {
         let current = sampling_state.current_tool_request(tool_requests)?;
+        // A call a deny rule covers runs alone, so that the approval gate
+        // denies it as it denies a bash call a rule denies, and the turn
+        // ends there: a batch ends before it.
+        let rules = network
+            .as_ref()
+            .map(|network| (network.policy, network.cwd, network.mcp_registry));
+        let denied_by_rule = |request: &ToolRequest| {
+            rules.is_some_and(|(policy, cwd, mcp_registry)| {
+                self.denied_by_rule(policy, cwd, mcp_registry, request)
+            })
+        };
 
         if should_run_subagent_batch(self.config, current, self.subagent_depth) {
             let window = sampling_state.tool_dispatch_window(tool_requests, |requests, start| {
@@ -121,6 +136,7 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
                     if !((should_run_readonly_batch(max_parallel, request)
                         || is_network_read(request))
                         && (network.tool_allowed)(request))
+                        || denied_by_rule(request)
                     {
                         break;
                     }
@@ -170,12 +186,15 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
             }
         }
 
-        if should_run_readonly_batch(max_parallel, current) {
+        if should_run_readonly_batch(max_parallel, current) && !denied_by_rule(current) {
             let window = sampling_state.tool_dispatch_window(tool_requests, |requests, start| {
-                self.limit_window_end(
-                    start,
-                    collect_readonly_batch(self.config.tools.max_read_parallel, requests, start),
-                )
+                let end =
+                    collect_readonly_batch(self.config.tools.max_read_parallel, requests, start);
+                let end = requests[start..end]
+                    .iter()
+                    .position(|request| denied_by_rule(request))
+                    .map_or(end, |denied| start + denied);
+                self.limit_window_end(start, end)
             });
             return Some(RuntimeToolDispatch::ReadonlyBatch(window));
         }
@@ -186,6 +205,33 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
     fn limit_window_end(&self, start: usize, end: usize) -> usize {
         self.parallel_limit
             .map_or(end, |limit| end.min(start.saturating_add(limit.max(1))))
+    }
+
+    /// Whether a deny rule of `policy` covers `request`, run in `cwd`.
+    fn denied_by_rule(
+        &self,
+        policy: &ApprovalPolicy,
+        cwd: &Path,
+        mcp_registry: &McpRegistry,
+        request: &ToolRequest,
+    ) -> bool {
+        let invocation = prepare_tool_invocation_with_external(
+            request,
+            self.subagent_depth,
+            self.config.subagents.max_depth,
+            mcp_registry,
+            &self.config.external_tools,
+        );
+        approval_request_for_invocation(&invocation).is_some_and(|approval| {
+            crate::deny_rules::deny_rule_refusal(
+                policy,
+                self.config,
+                cwd,
+                &approval,
+                &invocation.effective,
+            )
+            .is_some()
+        })
     }
 
     fn allows_without_asking(
@@ -392,6 +438,7 @@ mod tests {
             &requests,
             Some(NetworkReadScheduling {
                 policy: &policy,
+                cwd: Path::new("."),
                 mcp_registry: &McpRegistry::default(),
                 sequential_until: &mut 0,
                 tool_allowed: &|_| true,
@@ -436,6 +483,7 @@ mod tests {
                         &requests,
                         Some(NetworkReadScheduling {
                             policy: &policy,
+                            cwd: Path::new("."),
                             mcp_registry: &registry,
                             sequential_until: &mut sequential_until,
                             tool_allowed: &|_| true,
@@ -493,6 +541,7 @@ mod tests {
                 &requests,
                 Some(NetworkReadScheduling {
                     policy: &policy,
+                    cwd: Path::new("."),
                     mcp_registry: &McpRegistry::default(),
                     sequential_until: &mut 0,
                     tool_allowed: &|_| true,
@@ -541,6 +590,7 @@ mod tests {
                 requests,
                 Some(NetworkReadScheduling {
                     policy: &policy,
+                    cwd: Path::new("."),
                     mcp_registry: &McpRegistry::default(),
                     sequential_until: &mut 0,
                     tool_allowed: &|_| true,
@@ -692,6 +742,7 @@ mod tests {
                     requests,
                     Some(NetworkReadScheduling {
                         policy: &policy,
+                        cwd: Path::new("."),
                         mcp_registry: registry,
                         sequential_until: &mut 0,
                         tool_allowed: &|_| true,
@@ -792,6 +843,7 @@ mod tests {
                 &requests,
                 Some(NetworkReadScheduling {
                     policy: &policy,
+                    cwd: Path::new("."),
                     mcp_registry: &McpRegistry::default(),
                     sequential_until: &mut 0,
                     tool_allowed: &|_| true,
@@ -836,6 +888,7 @@ mod tests {
                 &requests,
                 Some(NetworkReadScheduling {
                     policy: &policy,
+                    cwd: Path::new("."),
                     mcp_registry: &McpRegistry::default(),
                     sequential_until: &mut 0,
                     tool_allowed: &|_| true,
@@ -898,6 +951,7 @@ mod tests {
                 &requests,
                 Some(NetworkReadScheduling {
                     policy: &policy,
+                    cwd: Path::new("."),
                     mcp_registry: &McpRegistry::default(),
                     sequential_until: &mut 0,
                     tool_allowed: &|_| true,

@@ -6,8 +6,10 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use orca_approval::ApprovalPolicy;
 use orca_core::approval_types::ActionKind;
 use orca_core::cancel::CancelToken;
+use orca_core::config::RunConfig;
 use orca_core::hook_types::HookEvent;
 use orca_core::tool_types::{ToolName, ToolRequest, ToolResult, ToolStatus};
 use orca_mcp::McpRegistry;
@@ -15,7 +17,8 @@ use orca_mcp::McpRegistry;
 use super::engine::ScriptToolCall;
 use crate::hooks::{HookContext, HookRunError, HookRunner};
 use crate::tool_invocation::{
-    apply_pre_tool_outcome_with_external, prepare_tool_invocation_with_external,
+    apply_pre_tool_outcome_with_external, approval_request_for_invocation,
+    prepare_tool_invocation_with_external,
 };
 
 /// The tools a script may call. Each reads and none changes anything.
@@ -54,6 +57,10 @@ pub(crate) struct ScriptToolCalls<'a> {
     /// The id of the `run_script` call the script belongs to.
     pub(crate) script_call_id: &'a str,
     pub(crate) cwd: &'a Path,
+    /// The deny rules a call meets, as the model's calls do, and the config
+    /// that says where a read resolves its path from.
+    pub(crate) policy: &'a ApprovalPolicy,
+    pub(crate) config: &'a RunConfig,
     pub(crate) mcp_registry: &'a McpRegistry,
     pub(crate) hooks: &'a HookRunner,
     pub(crate) cancel: &'a CancelToken,
@@ -88,6 +95,8 @@ impl<'a> ScriptToolCalls<'a> {
     pub(crate) fn new(
         script_call_id: &'a str,
         cwd: &'a Path,
+        policy: &'a ApprovalPolicy,
+        config: &'a RunConfig,
         mcp_registry: &'a McpRegistry,
         hooks: &'a HookRunner,
         cancel: &'a CancelToken,
@@ -98,6 +107,8 @@ impl<'a> ScriptToolCalls<'a> {
         Self {
             script_call_id,
             cwd,
+            policy,
+            config,
             mcp_registry,
             hooks,
             cancel,
@@ -240,6 +251,19 @@ impl<'a> ScriptToolCalls<'a> {
         let invocation =
             apply_pre_tool_outcome_with_external(invocation, &outcome, self.mcp_registry, &[])
                 .map_err(|failure| failure_text(&failure.into_result()))?;
+        // A deny rule holds for a script's read as for the model's: the
+        // script is told why, as the model is.
+        if let Some(approval) = approval_request_for_invocation(&invocation)
+            && let Some(denied) = crate::deny_rules::deny_rule_refusal(
+                self.policy,
+                self.config,
+                self.cwd,
+                &approval,
+                &invocation.effective,
+            )
+        {
+            return Err(denied.reason);
+        }
         Ok(invocation.effective)
     }
 }
@@ -481,6 +505,8 @@ mod tests {
 
     struct Fixture {
         cwd: tempfile::TempDir,
+        policy: ApprovalPolicy,
+        config: RunConfig,
         mcp_registry: McpRegistry,
         hooks: HookRunner,
         cancel: CancelToken,
@@ -490,6 +516,8 @@ mod tests {
         fn new(hooks: Vec<HookConfig>) -> Self {
             Self {
                 cwd: tempfile::tempdir().expect("tempdir"),
+                policy: ApprovalPolicy::new(orca_core::approval_types::ApprovalMode::Suggest),
+                config: RunConfig::default(),
                 mcp_registry: McpRegistry::default(),
                 hooks: HookRunner::new(hooks),
                 cancel: CancelToken::new(),
@@ -513,6 +541,8 @@ mod tests {
             ScriptToolCalls::new(
                 "outer",
                 self.cwd.path(),
+                &self.policy,
+                &self.config,
                 &self.mcp_registry,
                 &self.hooks,
                 &self.cancel,

@@ -308,6 +308,31 @@ pub fn resolve_workspace_path(cwd: &Path, target: Option<&str>) -> Result<PathBu
     resolve_workspace_read_path(cwd, target).map(|resolved| resolved.path)
 }
 
+/// What a permission rule is matched against for a call that reads
+/// `target` from the workspace at `root`, as write_file names the files it
+/// writes: the path the tool resolves, relative to the workspace, and the
+/// path as the call wrote it, relative to the workspace, where the two
+/// differ. So `./secret.txt`, and an absolute path into the workspace, are
+/// matched as `secret.txt`; the workspace itself is `.`. `None` for a path
+/// that does not resolve inside the workspace, which the tool refuses.
+pub fn read_rule_targets(root: &Path, target: Option<&str>) -> Option<Vec<String>> {
+    let resolved = resolve_workspace_read_path(root, target).ok()?;
+    let canonical_root = resolved.root.canonicalize().ok()?;
+    let label = |root: &Path, path: &Path| {
+        apply_patch::workspace_label(root, path)
+            .ok()
+            .map(|label| if label.is_empty() { ".".into() } else { label })
+    };
+    let resolved_label = label(&canonical_root, &resolved.canonical)?;
+    let mut targets = vec![resolved_label];
+    if let Some(requested) = label(&resolved.root, &resolved.path)
+        && requested != targets[0]
+    {
+        targets.push(requested);
+    }
+    Some(targets)
+}
+
 pub(crate) struct ResolvedWorkspacePath {
     pub path: PathBuf,
     pub root: PathBuf,

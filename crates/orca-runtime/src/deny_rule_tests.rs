@@ -1,0 +1,306 @@
+//! A deny rule refuses every call it covers, a read included, on each path
+//! a call runs through, as it refuses a bash call: the call does not run,
+//! the model is told why, and the turn ends.
+
+use orca_core::approval_rules::PermissionRule;
+use orca_core::approval_types::Decision;
+
+use super::*;
+
+/// What the file a rule denies holds; nothing of it may reach the model.
+const SECRET: &str = "the launch code is 4242";
+
+/// A conversation in `mode` in a workspace holding `secret.txt`, which the
+/// rule `read_file secret*` denies, and `notes.txt` and `todo.txt`, which
+/// no rule names, with `rules` added. Returns the workspace, the home in
+/// it, which this thread uses until it is dropped, and the config.
+fn a_workspace_with_a_secret(
+    mode: ApprovalMode,
+    rules: Vec<PermissionRule>,
+) -> (
+    tempfile::TempDir,
+    crate::history::TestOrcaHomeGuard,
+    RunConfig,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret.txt"), SECRET).unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "plain notes").unwrap();
+    std::fs::write(dir.path().join("todo.txt"), "plain todo").unwrap();
+    let home = crate::history::redirect_test_orca_home(&dir.path().join("home"));
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(dir.path().into());
+    config.approval_mode = mode;
+    config
+        .permission_rules
+        .rules
+        .push(PermissionRule::new("read_file", "secret*", Decision::Deny));
+    config.permission_rules.rules.extend(rules);
+    (dir, home, config)
+}
+
+/// A model reply that calls each of `calls`, given as id, tool and
+/// arguments.
+fn reply_calling(calls: &[(&str, &str, serde_json::Value)]) -> serde_json::Value {
+    let calls = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, arguments))| {
+            serde_json::json!({"index": index, "id": id, "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}})
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({"choices": [{
+        "delta": {"reasoning_content": "Call the tools.", "tool_calls": calls},
+        "finish_reason": "tool_calls"
+    }]})
+}
+
+/// Runs one turn of `session`.
+fn run(config: &RunConfig, session: &mut InteractiveSession) -> RunStatus {
+    run_thread_turn_to_writer(
+        config,
+        session,
+        &mut RuntimeSessionLifecycle::new("deny-rules"),
+        "Look at the files",
+        io::sink(),
+        ControllerRunOptions::default(),
+    )
+    .unwrap()
+}
+
+/// The result the model was given in the request `body` for the call `id`.
+fn result_of(body: &serde_json::Value, id: &str) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_else(|| panic!("no result for {id}"))
+        .to_string()
+}
+
+/// Nothing of the secret is in any request the model was sent.
+fn the_secret_never_reached_the_model(requests: &[serde_json::Value]) {
+    for request in requests {
+        assert!(!request.to_string().contains(SECRET), "{request}");
+    }
+}
+
+/// The rule holds for the path the tool resolves, whether the model writes
+/// it as the rule does, from `./` or as an absolute path into the
+/// workspace; the turn ends as on a denied bash call, and a read no rule
+/// names still runs.
+#[test]
+fn a_deny_rule_refuses_a_read_however_its_path_is_written() {
+    let (dir, _home, mut config) = a_workspace_with_a_secret(ApprovalMode::Suggest, Vec::new());
+    let absolute = dir.path().join("secret.txt").display().to_string();
+    let paths = ["secret.txt", "./secret.txt", absolute.as_str()];
+    let mut replies = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            reply_calling(&[(
+                &format!("read-{index}"),
+                "read_file",
+                serde_json::json!({ "path": path }),
+            )])
+        })
+        .collect::<Vec<_>>();
+    replies.push(reply_calling(&[(
+        "notes",
+        "read_file",
+        serde_json::json!({"path": "notes.txt"}),
+    )]));
+    replies.push(scripted_reply());
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for path in paths {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{path}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    the_secret_never_reached_the_model(&requests);
+    let last = &requests[4];
+    for index in 0..paths.len() {
+        let result = result_of(last, &format!("read-{index}"));
+        assert!(
+            result.contains("permission deny rule matches read_file secret.txt"),
+            "{}: {result}",
+            paths[index]
+        );
+    }
+    assert!(result_of(last, "notes").contains("plain notes"));
+}
+
+/// In a batch of three reads where a rule denies the second, the first
+/// runs, the second is denied and ends the turn, and the third does not
+/// start, as when the second is a bash call a rule denies.
+#[test]
+fn a_deny_rule_refuses_one_read_of_a_batch_as_it_refuses_a_bash_call() {
+    let (_dir, _home, mut config) = a_workspace_with_a_secret(ApprovalMode::Suggest, Vec::new());
+    let provider = serve_scripted_provider(
+        &mut config,
+        [
+            reply_calling(&[
+                (
+                    "notes",
+                    "read_file",
+                    serde_json::json!({"path": "notes.txt"}),
+                ),
+                (
+                    "secret",
+                    "read_file",
+                    serde_json::json!({"path": "./secret.txt"}),
+                ),
+                ("todo", "read_file", serde_json::json!({"path": "todo.txt"})),
+            ]),
+            scripted_reply(),
+        ],
+    );
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    assert_eq!(run(&config, &mut session), RunStatus::ApprovalRequired);
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    the_secret_never_reached_the_model(&requests);
+    assert!(result_of(&requests[1], "notes").contains("plain notes"));
+    let denied = result_of(&requests[1], "secret");
+    assert!(
+        denied.contains("permission deny rule matches read_file secret.txt"),
+        "{denied}"
+    );
+    let after = result_of(&requests[1], "todo");
+    assert!(!after.contains("plain todo"), "{after}");
+}
+
+/// A script's own read of a file a rule denies is refused: the script is
+/// told why, and nothing of the file reaches the model.
+#[test]
+fn a_deny_rule_refuses_a_read_a_script_makes() {
+    let (_dir, _home, mut config) = a_workspace_with_a_secret(ApprovalMode::Suggest, Vec::new());
+    config.tools.script.enabled = true;
+    let script = r#"try {
+        return await tools.read_file({ path: "./secret.txt" });
+    } catch (error) {
+        return "refused: " + (error.message || error);
+    }"#;
+    let provider = serve_scripted_provider(
+        &mut config,
+        [
+            reply_calling(&[(
+                "script",
+                "run_script",
+                serde_json::json!({ "script": script }),
+            )]),
+            scripted_reply(),
+        ],
+    );
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    run(&config, &mut session);
+    let requests = provider.join().unwrap();
+
+    the_secret_never_reached_the_model(&requests);
+    let result = result_of(&requests[1], "script");
+    assert!(
+        result.contains("refused: permission deny rule matches read_file secret.txt"),
+        "{result}"
+    );
+}
+
+/// A read-only MCP tool a server rule denies does not run: the turn ends
+/// as on a denied bash call, and the turn has read nothing from outside.
+#[test]
+fn a_deny_rule_refuses_a_read_only_mcp_tool() {
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::FullAuto,
+        vec![PermissionRule::whole_tool("mcp__docs__*", Decision::Deny)],
+    );
+    let registry = McpRegistry::from_changed_tools_for_test(
+        vec![orca_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "search".to_string(),
+            schema_name: "mcp__docs__search".to_string(),
+            description: Some("Search the docs.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: true,
+        }],
+        &[],
+        dir.path().join("mcp-credentials.json"),
+    );
+    let provider = serve_scripted_provider(
+        &mut config,
+        [
+            reply_calling(&[("search", "mcp__docs__search", serde_json::json!({}))]),
+            scripted_reply(),
+        ],
+    );
+    let mut session =
+        InteractiveSession::new_with_preloaded_and_mcp_registry(&config, "deny", None, registry)
+            .unwrap();
+
+    assert_eq!(run(&config, &mut session), RunStatus::ApprovalRequired);
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    let result = result_of(&requests[1], "search");
+    assert!(
+        result.contains("permission deny rule matches mcp__docs__search"),
+        "{result}"
+    );
+    assert!(session.conversation().external_reads().is_empty());
+}
+
+/// `request_permissions` under a deny rule is denied in full-auto, which
+/// would grant it, and in plan, which would ask: the gate denies it before
+/// either.
+#[test]
+fn a_deny_rule_refuses_request_permissions_in_full_auto_and_in_plan() {
+    for mode in [ApprovalMode::FullAuto, ApprovalMode::Plan] {
+        let (dir, _home, mut config) = a_workspace_with_a_secret(
+            mode,
+            vec![PermissionRule::whole_tool(
+                "request_permissions",
+                Decision::Deny,
+            )],
+        );
+        let elsewhere = dir.path().join("elsewhere").display().to_string();
+        let provider = serve_scripted_provider(
+            &mut config,
+            [
+                reply_calling(&[(
+                    "widen",
+                    "request_permissions",
+                    serde_json::json!({
+                        "reason": "write elsewhere",
+                        "permissions": {"fileSystem": {"write": [elsewhere]}}
+                    }),
+                )]),
+                scripted_reply(),
+            ],
+        );
+        let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{mode:?}"
+        );
+        assert_eq!(run(&config, &mut session), RunStatus::Success, "{mode:?}");
+        let requests = provider.join().unwrap();
+
+        let result = result_of(&requests[1], "widen");
+        assert!(
+            result.contains("permission deny rule matches request_permissions"),
+            "{mode:?}: {result}"
+        );
+    }
+}

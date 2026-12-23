@@ -666,8 +666,8 @@ fn deny_git_push(config: &mut orca_core::config::RunConfig) {
 /// denied as in the foreground: no card waits for it and no line says it
 /// runs; its row says it was denied and why, and the turn ends as a
 /// foreground turn does on a call the policy denies. The model hears it
-/// with the next message.
-fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) {
+/// with the next message, whose request this returns.
+fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) -> serde_json::Value {
     tui.until("the turn to end", |state| {
         the_turn_is(state, TaskStatus::Failed)
     });
@@ -694,10 +694,12 @@ fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) {
     each_call_has_one_result(&request.body, &["call-1"]);
     let result = result_of(&request.body, "call-1");
     assert!(result.contains(why), "the model hears why: {result}");
+    let body = request.body.clone();
     request.say("Nothing.", 150);
     tui.until_event("the next turn to end", |event| {
         matches!(event, TuiEvent::SessionCompleted { .. })
     });
+    body
 }
 
 /// A rule denies the parked call, and its tool is allowed for this
@@ -751,6 +753,113 @@ fn allowing_a_parked_call_a_rule_denies_does_not_run_it() {
     answer(&mut tui, ApprovalOption::Once);
 
     denied_as_in_the_foreground(&mut tui, &model, "permission deny rule");
+    tui.quit();
+}
+
+/// What the file a rule denies holds; nothing of it may reach the model.
+const SECRET: &str = "the launch code is 4242";
+
+/// A config whose rule denies reading `secret*`, in a workspace whose
+/// `secret.txt` holds [`SECRET`].
+fn deny_reading_the_secret(config: &mut orca_core::config::RunConfig) {
+    let workspace = config.cwd.clone().expect("the workspace");
+    std::fs::write(workspace.join("secret.txt"), SECRET).unwrap();
+    config
+        .permission_rules
+        .rules
+        .push(orca_core::approval_rules::PermissionRule::new(
+            "read_file",
+            "secret*",
+            orca_core::approval_types::Decision::Deny,
+        ));
+}
+
+/// A parked read of a file a rule denies does not run, however the model
+/// writes its path, as a bash call a rule denies does not: the line says
+/// so, the row says denied, and nothing of the file reaches the model.
+#[test]
+fn a_parked_read_a_rule_denies_does_not_run() {
+    for path in ["secret.txt", "./secret.txt"] {
+        let (_home, model, request, mut tui) =
+            a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_reading_the_secret);
+
+        request.call("read_file", serde_json::json!({ "path": path }), 120);
+
+        let next = denied_as_in_the_foreground(
+            &mut tui,
+            &model,
+            "permission deny rule matches read_file secret.txt",
+        );
+        assert!(!next.to_string().contains(SECRET), "{path}: {next}");
+        assert!(
+            notices(&tui.state)
+                .iter()
+                .any(|notice| notice.starts_with("Background session does not run read_file")),
+            "{path}: {:?}",
+            notices(&tui.state)
+        );
+        tui.quit();
+    }
+}
+
+/// A `request_permissions` call that asks to write `elsewhere`.
+fn ask_to_write(request: HeldRequest, elsewhere: &std::path::Path) {
+    request.call(
+        "request_permissions",
+        serde_json::json!({
+            "reason": "write elsewhere",
+            "permissions": {"fileSystem": {"write": [elsewhere.display().to_string()]}}
+        }),
+        120,
+    );
+}
+
+/// In full-auto, which grants a `request_permissions` call by itself, a
+/// parked one a rule denies is not granted: the gate denies it, as the
+/// line says.
+#[test]
+fn a_parked_request_for_permissions_a_rule_denies_is_not_granted_in_full_auto() {
+    let (home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, |config| {
+            config.permission_rules.rules.push(
+                orca_core::approval_rules::PermissionRule::whole_tool(
+                    "request_permissions",
+                    orca_core::approval_types::Decision::Deny,
+                ),
+            );
+        });
+
+    ask_to_write(request, &home.path().join("elsewhere"));
+
+    denied_as_in_the_foreground(
+        &mut tui,
+        &model,
+        "permission deny rule matches request_permissions",
+    );
+    tui.quit();
+}
+
+/// In plan, a parked `request_permissions` no rule denies waits for the
+/// person, as it did before calls went on by themselves: plan denies a call
+/// of its kind, but the gate leaves the call to ask for itself, so nothing
+/// may say it does not run.
+#[test]
+fn a_parked_request_for_permissions_waits_for_the_person_in_plan() {
+    let (home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+
+    ask_to_write(request, &home.path().join("elsewhere"));
+
+    tui.until("the dock to count the call", parked);
+    tui.until("the conversation's settings", |state| {
+        state.conversation_settings_in_view && state.approval_mode == ApprovalMode::Plan
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(parked(&tui.state));
     tui.quit();
 }
 

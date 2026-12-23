@@ -73,11 +73,7 @@ impl ApprovalPolicy {
             return ApprovalResolution {
                 id: request.id.clone(),
                 decision: approval_decision,
-                reason: format!(
-                    "permission {} rule matches {tool} {}",
-                    decision.as_str(),
-                    target.unwrap_or("")
-                ),
+                reason: rule_reason(decision, tool, target),
             };
         }
 
@@ -134,6 +130,25 @@ impl ApprovalPolicy {
         }
     }
 
+    /// The refusal of a deny rule that names `tool` and `target`, if one
+    /// does, whatever the mode and the kind of call: a deny rule holds for
+    /// every call, a read included. Its reason is the one
+    /// [`Self::resolve_for_tool`] gives.
+    pub fn deny_rule_for_tool(
+        &self,
+        request: &ApprovalRequest,
+        tool: &str,
+        target: Option<&str>,
+    ) -> Option<ApprovalResolution> {
+        (self.rules.matching_decision(tool, target) == Some(Decision::Deny)).then(|| {
+            ApprovalResolution {
+                id: request.id.clone(),
+                decision: ApprovalDecision::Deny,
+                reason: rule_reason(Decision::Deny, tool, target),
+            }
+        })
+    }
+
     /// Whether a call the runtime recognized as irreversible must still be
     /// confirmed by a person although its approval resolved to allow.
     /// `parts` holds, for each irreversible part of the call, the texts a
@@ -152,6 +167,16 @@ impl ApprovalPolicy {
                 != Some(Decision::Allow)
         })
     }
+}
+
+/// Why a rule decided a call: `permission deny rule matches read_file
+/// secret.txt`.
+fn rule_reason(decision: Decision, tool: &str, target: Option<&str>) -> String {
+    format!(
+        "permission {} rule matches {tool} {}",
+        decision.as_str(),
+        target.unwrap_or("")
+    )
 }
 
 #[cfg(test)]
