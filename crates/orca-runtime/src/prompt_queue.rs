@@ -600,8 +600,12 @@ fn normalized_input(
     mut input: PromptQueueInput,
     current: &PromptQueueSnapshot,
 ) -> Result<PromptQueueInput, PromptQueueMutationError> {
-    input.text = input.text.trim().to_string();
+    // A trim at each end, each its own edit: what the person did not type
+    // stays untyped.
     input.mention_bindings.reconcile(&input.text);
+    input.mention_bindings.trim();
+    input.text = input.text.trim().to_string();
+    debug_assert_eq!(input.mention_bindings.text(), input.text);
     if input.text.is_empty() && input.images.is_empty() {
         return Err(PromptQueueMutationError::InvalidInput {
             message: "queued input must not be blank".to_string(),
@@ -709,6 +713,31 @@ mod tests {
         assert_eq!(snapshot.items.len(), 1);
         assert!(snapshot.items[0].input.text.is_empty());
         assert_eq!(snapshot.items[0].input.images.len(), 1);
+    }
+
+    /// The queue trims what it is given: an MCP prompt with white space at
+    /// both ends stays untyped.
+    #[test]
+    fn a_queued_message_trimmed_at_both_ends_keeps_what_was_not_typed() {
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let spaced = format!("  {server}\n");
+        let mut state = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        let snapshot = state
+            .apply(
+                PromptQueueAction::Add {
+                    input: PromptQueueInput {
+                        text: spaced.clone(),
+                        mention_bindings: crate::mentions::MentionBindings::untyped(&spaced),
+                        images: Vec::new(),
+                    },
+                },
+                1,
+            )
+            .expect("queued");
+
+        let input = &snapshot.items[0].input;
+        assert_eq!(input.text, server);
+        assert!(input.mention_bindings.is_untyped(), "{input:?}");
     }
 
     #[test]

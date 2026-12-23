@@ -220,6 +220,14 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                         initial_prompt,
                     )
                     .route(event, Instant::now(), || clear_terminal(terminal))?;
+                    // Each input event's edit is its own: what the person did
+                    // not type moves with it as it would one key at a time,
+                    // not with all of a batch's edits read as one.
+                    if offset.is_some() {
+                        state
+                            .mention_bindings
+                            .reconcile(&crate::composer_textarea::textarea_text(textarea));
+                    }
                     if let Some(offset) = offset
                         && (resize
                             || state.review_editor.is_some()
@@ -942,6 +950,47 @@ mod tests {
             })
             .unwrap();
         assert_eq!(exit, 130);
+    }
+
+    /// Keys read in one batch each move what the person did not type, as
+    /// they would one at a time: typing at one end of an MCP prompt and
+    /// deleting at the other does not make all of it typed.
+    #[test]
+    fn edits_read_in_one_batch_keep_an_mcp_prompt_untyped() {
+        use crate::composer_textarea::textarea_text;
+        use orca_runtime::mentions::MentionBindings;
+
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let mut fixture = Fixture::new();
+        fixture.textarea.insert_str(server);
+        fixture.state.mention_bindings = MentionBindings::untyped(server);
+        fixture.queue_key(KeyCode::Home, KeyModifiers::NONE);
+        fixture.queue_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        fixture.queue_key(KeyCode::End, KeyModifiers::NONE);
+        fixture.queue_key(KeyCode::Backspace, KeyModifiers::NONE);
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut terminal = terminal();
+
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+
+        let text = textarea_text(&fixture.textarea);
+        let kept = &server[..server.len() - 1];
+        assert_eq!(text, format!("x{kept}"));
+        assert_eq!(
+            fixture
+                .state
+                .mention_bindings
+                .untyped_ranges()
+                .map(|range| &text[range])
+                .collect::<Vec<_>>(),
+            [kept]
+        );
     }
 
     #[test]
