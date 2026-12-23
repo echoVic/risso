@@ -5859,8 +5859,19 @@ and each of its batches gets the bounded tries of other actor commits. If its
 generation does not start it stops `NotStarted { StartCommitFailure }`, and if
 a removal does not commit it stops `ExecutionFailed`; either way it commits a
 `Failed` Terminal, and the items left go at the next removal (the next open at
-the latest). A stop or Terminal that does not commit is retried by the
-thread's actor as an admission repair, so no later operation waits behind it.
+the latest). A batch that reaches the ledger in part, or is not
+checkpointed, holds every later commit until it is complete, so it is
+completed before the stop, and the stop and Terminal are built on the
+surface as it is then: a generation whose start committed late stops
+`ExecutionFailed` with a `Failed { RuntimeInvariant }` Terminal. A stop or
+Terminal that does not commit in its tries, or a batch that cannot be
+completed before them, is retried by the thread's actor as an admission
+repair about every 100 ms, completing that batch first. Until the Terminal
+commits, the thread answers a new operation `RuntimeUnavailable`; the client
+may send it again once the Terminal is on the surface. A thread shutdown
+tries the repair the bounded number of times it gives other recoveries, then
+leaves it, fails with `typed admission repair was retained for cold
+restart`, and the next open ends the operation.
 
 ## Thread Command Contract Matrix
 

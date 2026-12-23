@@ -202,28 +202,62 @@ impl ThreadActor {
         operation_id: &surface::SurfaceOperationId,
     ) {
         let key = SurfaceCommitRetryKey::AdmissionRepair(operation_id.clone());
-        let Some(SurfaceCommitEffect::AdmissionRepair(pending)) =
+        let Some(SurfaceCommitEffect::AdmissionRepair(mut pending)) =
             self.resident_surface.commit.begin_attempt(&key)
         else {
             return;
         };
-        if self
-            .resident_surface
-            .coordinator
-            .commit_live_generation_stop_disposition_batch(
-                pending.fence.clone(),
-                operation_id.clone(),
-                pending.finalize_intent_id.clone(),
-                &pending.batch,
-            )
-            .is_err()
-        {
-            self.resident_surface.commit.resolve_attempt(
+        let retry_later = |actor: &mut Self, pending| {
+            actor.resident_surface.commit.resolve_attempt(
                 SurfaceCommitEffect::AdmissionRepair(pending),
                 SurfaceCommitResolution::RetryAt(
                     tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
                 ),
             );
+        };
+        // A Backtrack's end first completes the batch a failed step left in
+        // part on the ledger, then stops on the surface as it is then, with
+        // the terminal that goes with that stop.
+        let stop = match crate::rewind_view::retry_backtrack_end(
+            &mut self.resident_surface.coordinator,
+            &pending.fence,
+            &pending.finalize_intent_id,
+            &pending.terminal_commit_id,
+            &pending.terminal,
+        ) {
+            Ok(crate::rewind_view::BacktrackRetry::NotABacktrack) => Some(pending.batch.clone()),
+            Ok(crate::rewind_view::BacktrackRetry::End { stop, terminal }) => {
+                pending.terminal = terminal;
+                stop
+            }
+            Ok(crate::rewind_view::BacktrackRetry::Missing) => {
+                self.resident_surface.commit.resolve_attempt(
+                    SurfaceCommitEffect::AdmissionRepair(pending),
+                    SurfaceCommitResolution::Committed,
+                );
+                if self.resident_surface.commit.pending_terminals_empty() {
+                    self.operation_recovery.terminal_blocked = None;
+                }
+                return;
+            }
+            Err(_) => {
+                retry_later(self, pending);
+                return;
+            }
+        };
+        if let Some(stop) = stop
+            && self
+                .resident_surface
+                .coordinator
+                .commit_live_generation_stop_disposition_batch(
+                    pending.fence.clone(),
+                    operation_id.clone(),
+                    pending.finalize_intent_id.clone(),
+                    &stop,
+                )
+                .is_err()
+        {
+            retry_later(self, pending);
             return;
         }
         let terminal_batch = self.surface_operation_batch_with_commit_id(

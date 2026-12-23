@@ -19924,12 +19924,21 @@ impl ThreadActor {
                                 .is_some_and(|resident| {
                                     !resident.capability.transitions_empty()
                                 });
+                            let has_admission_recovery = |actor: &Self| {
+                                actor
+                                    .resident_surface
+                                    .0
+                                    .as_ref()
+                                    .is_some_and(|resident| resident.commit.has_admission_recovery())
+                            };
+                            let bounded_admission_recovery = has_admission_recovery(&self);
                             let bounded_surface_recovery = bounded_goal_recovery
                                 || bounded_workflow_recovery
                                 || bounded_provider_transfer_recovery
                                 || bounded_background_control_recovery
                                 || bounded_task_ownership_recovery
-                                || bounded_capability_transition_recovery;
+                                || bounded_capability_transition_recovery
+                                || bounded_admission_recovery;
                             let goal_recovery_operation_id =
                                 self.pending_goal_completion_recovery_operation_id();
                             let cold_goal_handoff = bounded_goal_recovery
@@ -19970,12 +19979,18 @@ impl ThreadActor {
                                 .is_some_and(|resident| {
                                     !resident.capability.transitions_empty()
                                 });
+                            // The end of an operation whose admission failed
+                            // (a Backtrack's, say) that keeps failing stays
+                            // for the next open, as the others do.
+                            let admission_recovery_still_pending =
+                                bounded_admission_recovery && has_admission_recovery(&self);
                             if goal_recovery_still_pending
                                 || workflow_recovery_still_pending
                                 || provider_transfer_still_pending
                                 || background_control_still_pending
                                 || task_ownership_still_pending
                                 || capability_transition_still_pending
+                                || admission_recovery_still_pending
                             {
                                 if let Some(operation_id) = goal_recovery_operation_id {
                                     for waiter in self
@@ -20022,7 +20037,18 @@ impl ThreadActor {
                                 let background_control_operation_ids = self
                                     .background_controller
                                     .pending_control_operation_ids();
-                                for operation_id in background_control_operation_ids {
+                                let admission_recovery_operation_ids =
+                                    if admission_recovery_still_pending {
+                                        self.resident_surface
+                                            .commit
+                                            .admission_recovery_operation_ids()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                for operation_id in background_control_operation_ids
+                                    .into_iter()
+                                    .chain(admission_recovery_operation_ids)
+                                {
                                     for waiter in self
                                         .resident_surface
                                         .commit
@@ -20048,6 +20074,9 @@ impl ThreadActor {
                                             .to_string()
                                     } else if workflow_recovery_still_pending {
                                         "typed workflow completion recovery was retained for cold restart"
+                                            .to_string()
+                                    } else if admission_recovery_still_pending {
+                                        "typed admission repair was retained for cold restart"
                                             .to_string()
                                     } else {
                                         "typed Goal completion recovery was retained for cold restart"

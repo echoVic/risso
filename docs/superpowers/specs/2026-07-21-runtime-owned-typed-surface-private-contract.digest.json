@@ -4,11 +4,11 @@
   "artifacts": [
     {
       "path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.md",
-      "sha256": "f283425e54b59112f20ae8ae20bb7a578688700f3358cfa84fe16774610891ab"
+      "sha256": "06117e7cdbb0a87979181cc914ab0c9dd2c077f9e3bbb3d665841a60e712dfcd"
     },
     {
       "path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json",
-      "sha256": "20bbf4372d45aab4903e6a62f5becf69ed69bb657dbc2921a9c4d54c4307718d"
+      "sha256": "994777081262476d968c0f040a94505c697f203ce09b67b599cdb90ec2f9b997"
     },
     {
       "path": "docs/superpowers/plans/2026-07-21-runtime-owned-typed-surface-implementation.md",
