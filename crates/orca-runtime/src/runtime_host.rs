@@ -18376,6 +18376,15 @@ impl RecoveredToolInvocationCommitter for RuntimeOwnedRecoveredToolCommitter<'_>
     }
 }
 
+/// What one step of draining the prompt queue did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueuedPromptDrain {
+    /// A message went back to the person: the next one may try.
+    GaveBack,
+    /// A message started, or none may start now.
+    Done,
+}
+
 impl ThreadActor {
     fn new(
         thread: RuntimeThread,
@@ -18981,23 +18990,31 @@ impl ThreadActor {
     }
 
     fn try_drain_prompt_queue(&mut self) {
+        // Each message given back lets the next one try, in a loop: a full
+        // queue of them is no deeper on the stack than one.
+        while self.drain_one_queued_prompt() == QueuedPromptDrain::GaveBack {}
+    }
+
+    /// Starts the next queued message, or gives it back to the person with
+    /// why when it cannot start, or does nothing when nothing may start now.
+    fn drain_one_queued_prompt(&mut self) -> QueuedPromptDrain {
         use crate::prompt_queue::QueueCloseReason;
 
         let queue = self.prompt_queue.snapshot();
         if self.active.is_some() || self.goal_controller.is_blocking() || queue.closed.is_some() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         if self.close_stopped_idle_task_queue() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         if let Some(gate) = self.task_prompt_queue.as_ref() {
             if gate.last_operation.is_none() {
                 // The launcher owns the first admission, including its raw fallback.
-                return;
+                return QueuedPromptDrain::Done;
             }
             if let Some(error) = self.operation_recovery.terminal_blocked.clone() {
                 self.fail_task_prompt_queue(error);
-                return;
+                return QueuedPromptDrain::Done;
             }
         } else if queue.paused
             || !self
@@ -19005,16 +19022,16 @@ impl ThreadActor {
                 .prompt_queue_dispatch_ready
                 .load(Ordering::Acquire)
         {
-            return;
+            return QueuedPromptDrain::Done;
         }
         if !self.reconcile_prompt_queue_dispatch() {
             self.fail_task_prompt_queue(
                 "could not reconcile the agent's prompt queue dispatch".into(),
             );
-            return;
+            return QueuedPromptDrain::Done;
         }
         if self.surface_holds_the_thread() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         if self.task_prompt_queue.is_some() && self.prompt_queue.snapshot().items.is_empty() {
             #[cfg(test)]
@@ -19029,22 +19046,22 @@ impl ThreadActor {
                 }
             }
             self.close_task_prompt_queue(QueueCloseReason::Finished, None);
-            return;
+            return QueuedPromptDrain::Done;
         }
         if queue.paused {
             self.fail_task_prompt_queue("the agent's prompt queue was paused".into());
-            return;
+            return QueuedPromptDrain::Done;
         }
         let before = self.prompt_queue.clone();
         let Some((prepared, item)) = self.prompt_queue.prepare_dispatch() else {
-            return;
+            return QueuedPromptDrain::Done;
         };
         if let Err(error) = self.persist_prompt_queue(&prepared) {
             self.prompt_queue = before;
             if self.task_prompt_queue.is_some() {
                 self.fail_task_prompt_queue(error.to_string());
             }
-            return;
+            return QueuedPromptDrain::Done;
         }
         self.handle
             .prompt_queue_updates
@@ -19061,7 +19078,7 @@ impl ThreadActor {
             }
         }
         if self.close_stopped_idle_task_queue() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cwd = self
@@ -19089,7 +19106,7 @@ impl ThreadActor {
                 let rolled_back = self.prompt_queue.rollback_dispatch();
                 let _ = self.persist_prompt_queue(&rolled_back);
                 self.fail_task_prompt_queue(error);
-                return;
+                return QueuedPromptDrain::Done;
             }
             // The message goes back to the person with why, and the ones
             // behind it go on.
@@ -19118,7 +19135,7 @@ impl ThreadActor {
         // A stop observed before admission leaves the prepared entry intact.
         // After admission the active operation owns the head and is cancelled.
         if self.close_stopped_idle_task_queue() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         // Images the surface would refuse, such as ones each within its
         // inline limit but over it together, would pause the queue: the
@@ -19182,22 +19199,25 @@ impl ThreadActor {
                 self.reject_prompt_queue_dispatch(error.to_string(), "runtime start reply")
             }
         }
+        QueuedPromptDrain::Done
     }
 
-    /// Gives the prepared queued message back to the person with why, and
-    /// goes on with the ones behind it.
+    /// Gives the prepared queued message back to the person with why: the
+    /// ones behind it may go on. One that cannot be given back pauses the
+    /// queue, as a failed start does.
     fn return_prepared_queue_message(
         &mut self,
         id: &crate::prompt_queue::QueuedSubmissionId,
         reason: String,
         boundary: &str,
-    ) {
+    ) -> QueuedPromptDrain {
         let Some(returned) = self.prompt_queue.return_prepared(id, reason.clone()) else {
-            return self.reject_prompt_queue_dispatch(reason, boundary);
+            self.reject_prompt_queue_dispatch(reason, boundary);
+            return QueuedPromptDrain::Done;
         };
         let _ = self.persist_prompt_queue(&returned);
         self.handle.prompt_queue_updates.send_replace(returned);
-        self.try_drain_prompt_queue();
+        QueuedPromptDrain::GaveBack
     }
 
     fn reject_prompt_queue_dispatch(&mut self, message: String, boundary: &str) {
