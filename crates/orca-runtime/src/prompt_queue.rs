@@ -3,8 +3,9 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 pub const PROMPT_QUEUE_CAPACITY: usize = 256;
-/// How many messages given back a queue keeps for its clients to take.
-const RETURNED_CAPACITY: usize = 16;
+/// How many messages given back a queue keeps for its clients to take: as
+/// many as it holds, so a drain that gives back every one of them loses none.
+const RETURNED_CAPACITY: usize = PROMPT_QUEUE_CAPACITY;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -977,5 +978,34 @@ mod tests {
         let mut restored = PromptQueueState::from_snapshot(state.snapshot());
         restored.restore_for_actor(false);
         assert!(restored.snapshot().returned.is_empty());
+    }
+
+    /// A full queue whose every message comes back in one drain gives all
+    /// of them back, the oldest first.
+    #[test]
+    fn a_full_queue_given_back_in_one_drain_loses_none_of_it() {
+        let mut state = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        for at in 0..PROMPT_QUEUE_CAPACITY {
+            state
+                .apply(
+                    PromptQueueAction::Add {
+                        input: format!("message {at}").into(),
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        while let Some((_, item)) = state.prepare_dispatch() {
+            let reason = format!("{} came back", item.input.text);
+            state.return_prepared(&item.id, reason).unwrap();
+        }
+
+        let returned = state.snapshot().returned;
+        assert_eq!(returned.len(), PROMPT_QUEUE_CAPACITY);
+        assert_eq!(returned[0].reason, "message 0 came back");
+        assert_eq!(
+            returned[PROMPT_QUEUE_CAPACITY - 1].submission.input.text,
+            format!("message {}", PROMPT_QUEUE_CAPACITY - 1)
+        );
     }
 }
