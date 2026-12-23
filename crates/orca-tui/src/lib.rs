@@ -98,6 +98,8 @@ mod renderer_loop;
 mod renderer_runtime;
 mod renderer_runtime_inbox;
 mod rewind_actions;
+#[cfg(test)]
+mod rewind_background_tests;
 mod rewind_panel;
 mod rewound_view;
 mod running_actions;

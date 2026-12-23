@@ -20957,6 +20957,37 @@ impl ThreadActor {
     /// the reply lets a client read the surface again: the items of the turns
     /// the saved rewinds removed (see `crate::rewind_view`). A conversation
     /// saved nowhere has no surface to cut.
+    /// Refuses a rewind that would take back, or cut before, a message of
+    /// a turn that still runs in the background: that turn goes on writing
+    /// into the conversation.
+    fn keep_background_turns(
+        &self,
+        target: crate::rewind_background::RewindTarget<'_>,
+        mode: orca_core::rewind::RewindMode,
+    ) -> Result<(), RuntimeHostError> {
+        let Some(resident) = self.resident_surface.0.as_ref() else {
+            return Ok(());
+        };
+        let saved = self
+            .state
+            .as_ref()
+            .and_then(|state| state.thread.session().writer_path());
+        match crate::rewind_background::cuts_a_background_turn(
+            resident.coordinator.state().snapshot(),
+            saved,
+            target,
+            mode,
+        ) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(RuntimeHostError::RewindFailed {
+                message: crate::rewind_background::A_TURN_STILL_RUNS.to_string(),
+            }),
+            Err(error) => Err(RuntimeHostError::RewindFailed {
+                message: error.to_string(),
+            }),
+        }
+    }
+
     fn cut_rewound_surface_items(&mut self) {
         let Some(path) = self
             .state
@@ -22190,9 +22221,15 @@ impl ThreadActor {
             ThreadCommand::BacktrackLastUser { reply } => {
                 let config = &self.config;
                 let result = self
-                    .state
-                    .as_mut()
-                    .ok_or(RuntimeHostError::ThreadUnavailable)
+                    .keep_background_turns(
+                        crate::rewind_background::RewindTarget::LastSentByPerson,
+                        orca_core::rewind::RewindMode::Conversation,
+                    )
+                    .and_then(|()| {
+                        self.state
+                            .as_mut()
+                            .ok_or(RuntimeHostError::ThreadUnavailable)
+                    })
                     .and_then(|state| {
                         state
                             .thread
@@ -22232,9 +22269,15 @@ impl ThreadActor {
                 let config = &self.config;
                 let started_at = Instant::now();
                 let result = self
-                    .state
-                    .as_mut()
-                    .ok_or(RuntimeHostError::ThreadUnavailable)
+                    .keep_background_turns(
+                        crate::rewind_background::RewindTarget::Message(&target_message_id),
+                        mode,
+                    )
+                    .and_then(|()| {
+                        self.state
+                            .as_mut()
+                            .ok_or(RuntimeHostError::ThreadUnavailable)
+                    })
                     .and_then(|state| {
                         state
                             .thread
