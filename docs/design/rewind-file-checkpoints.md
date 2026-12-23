@@ -471,8 +471,12 @@ plan(target):
 - 自动 compaction 仍按原策略运行；`session.snapshot` 与 compaction 无关。
 - 手动/自动 compaction 在 transcript 里会重置消息列表（`ManualCompactionSnapshot`）；折叠保留 compaction 之前的那份列表，供回退到其中的消息时使用（§8.4）。
 - 若 target 消息来自 compaction 之前（不在当前 `messages` 视图里）：恢复 compaction 之前的对话，并在该消息处截断。这与 live `/rewind` 的行为一致，载入也得到同样的结果。
-- Esc 只在模型当前读到的对话里撤回：compaction 之后就是压缩后的对话。其中还有本人最后发的消息就在那里截断；一条都没有就什么也不撤回。Esc 不会把 compaction 移除的内容带回来。压缩后的对话里的消息没有 id，所以 Esc 撤回的那条消息在 compaction 之前那份列表里的样子仍会列出（history_search 也仍能搜到）；回退到它会恢复 compaction 之前的对话，并在该消息处截断。
+- Esc 只在模型当前读到的对话里撤回：compaction 之后就是压缩后的对话。其中还有本人最后发的消息就在那里截断；一条都没有就什么也不撤回。Esc 不会把 compaction 移除的内容带回来。
+- compaction snapshot 里的消息没有 id，也不带 turn id。折叠时把它们从后往前按内容（角色、文本、回复的工具调用、工具结果对应的调用）对应回 compaction 之前那份列表里的原消息；loader、history_search、`/rewind` 的列表、写 rewind 的一方和界面都用同一个折叠（`thread_store/rewind_fold.rs`）。`/rewind` 用原消息保存时的 id 列出副本，不再列出 compaction 之前那份列表里的原消息，序号就是它在列表里的位置；回退到这个 id 仍会恢复 compaction 之前的对话，并在该消息处截断。Esc 撤回副本后，列表和 history_search 里都不再有它。
+- snapshot 的摘要代表它没有保留的消息，以及之前的摘要所代表的消息。界面（`read_rewound_turns`）里，snapshot 保留或摘要代表的轮次算作保留；之后的截断移除 snapshot 里的某条消息时，就移除那一轮的条目。一轮在第一条被移除的消息之后，只要对话本身还持有它的消息就整轮保留（拿不准时保留：`Removed` 补丁是持久的）；只被摘要代表的消息不会保留截断之后的条目，例如 compaction 保留了工具轮的提示词和最后的回复、摘要代表中间的调用和结果时，Esc 会移除整轮。在一轮中间（某条 steer 处）截断，再 compaction、再打开，留下的前半轮仍然显示。
+- 分叉复制的消息带 id 和 turn id（§8.4），所以分叉里 Esc 和 `/rewind` 截掉继承来的消息时，也会给出那一轮。
 - `summarize_up_to` 把目标之前的一切换成摘要，也包括 compaction 之前的那些列表：之后不能再回退到其中的消息。
+- 两种总结都只总结对话本身：交给摘要器之前去掉 Risso 自己的指令，即保存在对话开头的系统提示词及其更新、context fragment 和读入的项目指令。
 - 部分总结复用摘要器，但要保证不与自动 compaction 并发：`/rewind` 要求 idle，天然互斥。
 
 ### 9.6 与 hooks
