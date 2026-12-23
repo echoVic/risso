@@ -37,7 +37,7 @@ use super::types::{SessionRewindRecord, StoredMessage};
 use crate::history::{CompactionRecord, ContextSummaryRecord};
 
 /// A message as the fold sees it.
-pub(super) trait FoldedMessage: Sized {
+pub(super) trait FoldedMessage: Sized + Clone {
     fn is_user(&self) -> bool;
     fn is_system(&self) -> bool;
     /// The message a rewind's summary is folded in as. `replaced` are the
@@ -345,12 +345,20 @@ enum RewindKind {
 pub(super) struct ConversationFold<T = Message> {
     pub(super) current: FoldedConversation<T>,
     before_compactions: Vec<FoldedConversation<T>>,
+    /// The lists from before compactions the fold no longer has, as they
+    /// stood, each set with the lists from before its own compactions: a
+    /// summary up to a message drops them, and a cut that brings one back
+    /// changes it. They are kept only to place a rewind record that names
+    /// one of their messages, as v0.6.5 listed them for good.
+    retired: Vec<Vec<FoldedConversation<T>>>,
     /// What was done with each rewind record that could not be applied.
     pub(super) warnings: Vec<String>,
     /// Whether to keep the messages a truncate record removes, in
-    /// `removed`, for history search.
+    /// `removed`, for history search, and the ones a record brings back
+    /// from a retired list, in `restored`.
     pub(super) keep_removed: bool,
     pub(super) removed: Vec<T>,
+    pub(super) restored: Vec<T>,
 }
 
 impl<T> Default for ConversationFold<T> {
@@ -358,9 +366,11 @@ impl<T> Default for ConversationFold<T> {
         Self {
             current: FoldedConversation::default(),
             before_compactions: Vec::new(),
+            retired: Vec::new(),
             warnings: Vec::new(),
             keep_removed: false,
             removed: Vec::new(),
+            restored: Vec::new(),
         }
     }
 }
@@ -531,6 +541,11 @@ impl<T: FoldedMessage> ConversationFold<T> {
             CutPlace::BeforeCompaction { snapshot, position } => (snapshot, position),
         };
         let mut gone = Vec::new();
+        // The lists as they stood, for a later record that names one of
+        // their messages.
+        let mut stood = self.before_compactions.clone();
+        stood.push(self.current.clone());
+        self.retired.push(stood);
         let mut lists = self.before_compactions.split_off(snapshot).into_iter();
         if let Some(mut list) = lists.next() {
             // The copies of its messages go with the lists after it.
@@ -562,6 +577,53 @@ impl<T: FoldedMessage> ConversationFold<T> {
         (after, counts)
     }
 
+    /// Where a retired list holds the user message saved as `message_id`:
+    /// the set, the list in it and the position, the latest first.
+    fn locate_retired(&self, message_id: &str) -> Option<(usize, usize, usize)> {
+        self.retired
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(set, lists)| {
+                lists
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(list, conversation)| {
+                        conversation
+                            .position_of(message_id)
+                            .map(|position| (set, list, position))
+                    })
+            })
+    }
+
+    /// Brings back the conversation as it was when the message at
+    /// `position` of a retired list was sent: that list, with the lists
+    /// from before its compactions, as v0.6.5 did live. Returns the
+    /// messages of the conversation it replaces, which go.
+    fn bring_back_retired(&mut self, set: usize, list: usize, position: usize) -> Vec<T> {
+        let lists = &self.retired[set];
+        let current = lists[list].clone();
+        let before = lists[..list].to_vec();
+        if self.keep_removed {
+            self.restored.extend(
+                before
+                    .iter()
+                    .flat_map(|list| list.messages.iter())
+                    .chain(&current.messages[..position])
+                    .cloned(),
+            );
+        }
+        let mut replaced = std::mem::replace(&mut self.before_compactions, before);
+        let after = std::mem::replace(&mut self.current, current);
+        // The copies of its messages go with the lists after it.
+        self.current.copied.fill(false);
+        let gone = after.clone().into_messages().collect();
+        replaced.push(after);
+        self.retired.push(replaced);
+        gone
+    }
+
     /// Applies a rewind record. One that cannot be applied is skipped, and
     /// a warning says so.
     pub(super) fn apply_rewind(&mut self, record: &SessionRewindRecord) {
@@ -587,14 +649,25 @@ impl<T: FoldedMessage> ConversationFold<T> {
         };
         // The messages the rewind takes out of the conversation.
         let mut gone = Vec::new();
-        let counts = match self.locate(&record.at_message_id) {
+        let id = record.at_message_id.as_str();
+        let counts = match self.locate_any(id) {
             // The message the record names places the cut.
             Some(place) => {
                 let (position, after) = self.bring_back(place);
                 gone = after;
                 self.current.counts_before(position)
             }
-            // A record that names no user message cuts by its counts.
+            // Or the message of a list from before that the fold no longer
+            // has, which v0.6.5 listed.
+            None if !id.is_empty() => {
+                let (set, list, position) = self
+                    .locate_retired(id)
+                    .ok_or_else(|| format!("its message {id} is not in the conversation"))?;
+                gone = self.bring_back_retired(set, list, position);
+                self.current.counts_before(position)
+            }
+            // A record that names no message, as Esc after a compaction,
+            // cuts by its counts.
             None => {
                 let count = |value: u32| usize::try_from(value).unwrap_or(usize::MAX);
                 let (name, value) = match kind {
@@ -658,7 +731,8 @@ impl<T: FoldedMessage> ConversationFold<T> {
                 list.copied.drain(..counts.messages);
                 // Everything before the message folds into the summary,
                 // which replaces the compactions and summaries, and the
-                // lists from before a compaction.
+                // lists from before a compaction, which are kept to place
+                // a later record only.
                 list.compactions.clear();
                 list.compactions_at.clear();
                 list.summaries.clear();
@@ -678,7 +752,10 @@ impl<T: FoldedMessage> ConversationFold<T> {
                     list.copy_of.insert(at, None);
                     list.copied.insert(at, false);
                 }
-                self.before_compactions.clear();
+                let retired = std::mem::take(&mut self.before_compactions);
+                if !retired.is_empty() {
+                    self.retired.push(retired);
+                }
             }
         }
         Ok(())

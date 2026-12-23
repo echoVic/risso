@@ -424,20 +424,18 @@ fn messages_removed_by_rewind_are_not_searched() {
     let meta = create_meta(&home.project, "mock", None, "walrus");
     let id = meta.session_id.clone();
     let mut writer = SessionWriter::start_from_meta(meta).expect("start conversation");
-    for said in [
-        User("kept prompt walrus"),
-        Reply("kept reply"),
-        User("dropped prompt walrus narwhal"),
-        Reply("dropped reply narwhal"),
-    ] {
-        append(&mut writer, &said);
-    }
+    append(&mut writer, &User("kept prompt walrus"));
+    append(&mut writer, &Reply("kept reply"));
+    append(&mut writer, &User("dropped prompt walrus narwhal"));
+    // The rewind goes back to before this prompt.
+    let dropped = writer.last_committed_message_id().expect("prompt id");
+    append(&mut writer, &Reply("dropped reply narwhal"));
     writer
         .append_session_rewind(SessionRewindRecord {
             schema_version: 1,
             session_id: id.clone(),
             rewind_id: "rewind-1".into(),
-            at_message_id: "message-3".into(),
+            at_message_id: dropped,
             kept_messages: 2,
             kept_compactions: 0,
             kept_summaries: 0,

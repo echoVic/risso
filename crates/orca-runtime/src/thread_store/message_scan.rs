@@ -154,6 +154,8 @@ impl<'b> SavedConversationReader<'b> {
         mut visit: impl FnMut(SavedMessage<'_>) -> Option<T>,
     ) -> io::Result<Vec<T>> {
         let mut kept: Vec<Option<T>> = Vec::new();
+        // The results of what a truncate took back.
+        let mut taken_back = std::collections::HashSet::new();
         let mut fold = ConversationFold::<Slot>::default();
         fold.keep_removed = true;
         loop {
@@ -217,7 +219,14 @@ impl<'b> SavedConversationReader<'b> {
                         fold.apply_rewind(&rewind);
                         for slot in fold.removed.drain(..) {
                             if let Some(index) = slot.result {
-                                kept[index] = None;
+                                taken_back.insert(index);
+                            }
+                        }
+                        // A record v0.6.5 saved can bring back what an
+                        // earlier one took back.
+                        for slot in fold.restored.drain(..) {
+                            if let Some(index) = slot.result {
+                                taken_back.remove(&index);
                             }
                         }
                     }
@@ -225,7 +234,11 @@ impl<'b> SavedConversationReader<'b> {
                 },
             }
         }
-        Ok(kept.into_iter().flatten().collect())
+        Ok(kept
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, result)| result.filter(|_| !taken_back.contains(&index)))
+            .collect())
     }
 
     fn parse(&self) -> Option<SessionRecord> {
@@ -347,7 +360,7 @@ fn keep<T>(kept: &mut Vec<Option<T>>, result: Option<T>) -> Option<usize> {
 /// One message of the folded conversation: whether it is a user or a
 /// system message, what tells it from others (see
 /// [`super::rewind_fold::message_key`]) and the kept result it produced.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Slot {
     user: bool,
     system: bool,
