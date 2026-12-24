@@ -4342,6 +4342,50 @@ mod tests {
     }
 
     #[test]
+    fn repeated_compaction_keeps_a_background_reply_and_its_note_together() {
+        let config = ContextConfig {
+            max_tokens: 16,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        let mut conversation = Conversation::new();
+        conversation.add_system("Instructions.".into());
+        conversation.add_assistant(Some("Earlier assistant response.".into()), None, vec![]);
+        let note = Message::background_reply_context(Some("Earlier question."));
+        conversation.add_system(note.clone());
+        conversation.add_assistant(Some("Background answer.".into()), None, vec![]);
+
+        let mut compacted = compact_with_counter(&conversation, &config, &FixedCounter);
+        assert!(compacted.messages[2..].windows(2).any(|pair| {
+            pair[0].content_str() == Some(note.as_str())
+                && pair[1].content_str() == Some("Background answer.")
+        }));
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.content_str() == Some("Earlier assistant response."))
+        );
+        compacted.add_user("Next question.".into());
+        let compacted = compact_with_counter(&compacted, &config, &FixedCounter);
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.content_str() == Some("Background answer."))
+        );
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.background_reply_prompt().is_some()),
+            "the second compaction kept the background note after collapsing its reply"
+        );
+    }
+
+    #[test]
     fn compact_micro_compacts_stale_tool_output_before_dropping_messages() {
         let config = ContextConfig {
             max_tokens: 500,
