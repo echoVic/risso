@@ -24,7 +24,7 @@ pub(crate) struct ViewportState {
     pub(crate) transcript_area: Option<Rect>,
     pub(crate) viewport_base_row: usize,
     /// The reader's top line before a reply changed the transcript layout.
-    pub(crate) background_reply_anchor: Option<(usize, usize)>,
+    pub(crate) background_reply_anchor: Option<TranscriptAnchor>,
     pub(crate) pending_clipboard_copy: Option<String>,
     pub(crate) response_copies: crate::clipboard::ResponseCopies,
     pub(crate) last_left_click: Option<(Instant, u16, u16, u8)>,
@@ -40,6 +40,15 @@ pub(crate) struct ViewportState {
     pub(crate) recap_strip_area: Option<Rect>,
     pub(crate) composer_mouse_selecting: bool,
     pub(crate) unseen_messages: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct TranscriptAnchor {
+    pub(crate) message: usize,
+    pub(crate) line: usize,
+    /// The completed reply can present several streamed rows as one block.
+    pub(crate) messages: usize,
+    pub(crate) text: Option<String>,
 }
 
 impl Default for ViewportState {

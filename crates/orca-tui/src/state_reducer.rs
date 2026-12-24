@@ -605,6 +605,21 @@ impl AppState {
             TuiEvent::BackgroundReplyLanded(reply) => {
                 self.apply_background_reply(*reply);
             }
+            TuiEvent::BackgroundReplyDiscarded(operation) => {
+                self.remove_handed_off_reply(&operation);
+            }
+            TuiEvent::BackgroundTurnDiagnostic(ending) => {
+                let ending = *ending;
+                if !self.background_reply_precedes_snapshot(ending.position) {
+                    self.present_background_rows(
+                        &ending.operation,
+                        ending.reply_position.unwrap_or(ending.position),
+                        ending.label,
+                        vec![ChatMessage::Diagnostic(ending.diagnostic)],
+                        ending.reply_position.is_some(),
+                    );
+                }
+            }
             TuiEvent::BackgroundReplyHandoff(operation) => {
                 if self
                     .lifecycle_cursor
@@ -618,12 +633,11 @@ impl AppState {
                 self.flush_proposed_plan_parser();
                 self.finish_assistant_stream();
                 if let Some(revisions) = self.transcript.message_revisions.get(start..)
-                    && let (Some(first), Some(last)) =
-                        (revisions.iter().min(), revisions.iter().max())
+                    && !revisions.is_empty()
                 {
                     self.transcript
                         .handed_off_reply_revisions
-                        .insert(operation, *first..=*last);
+                        .insert(operation, revisions.iter().copied().collect());
                 }
             }
             TuiEvent::NewSessionStarted => {
@@ -761,10 +775,14 @@ impl AppState {
                 plan,
             } => self.show_reprojected_conversation(agent_lines, messages, plan),
             TuiEvent::ConversationRewound {
+                cursor,
                 agent_lines,
                 messages,
                 plan,
-            } => self.show_rewound_conversation(agent_lines, messages, plan),
+            } => {
+                self.transcript.background_reply_snapshot = Some(cursor);
+                self.show_rewound_conversation(agent_lines, messages, plan);
+            }
             TuiEvent::TurnStarted { started_at_ms, .. } => {
                 self.begin_main_turn_usage(started_at_ms);
                 self.invalidate_recap();
@@ -2600,44 +2618,74 @@ impl AppState {
             })
     }
 
-    fn apply_background_reply(&mut self, mut reply: crate::surface_projection::BackgroundReply) {
-        if self
-            .transcript
+    fn background_reply_precedes_snapshot(&self, position: u64) -> bool {
+        self.transcript
             .background_reply_snapshot
             .as_ref()
-            .is_some_and(|cursor| reply.position < cursor.next_seq.get())
+            .is_some_and(|cursor| position < cursor.next_seq.get())
+    }
+
+    fn apply_background_reply(&mut self, reply: crate::surface_projection::BackgroundReply) {
+        if self.background_reply_precedes_snapshot(reply.position)
             || !self.transcript.shown_background_replies.insert(reply.id)
         {
             return;
         }
-        if let Some(handed_off) = self
-            .transcript
-            .handed_off_reply_revisions
-            .remove(&reply.operation)
-        {
-            let revisions = self.transcript.message_revisions.clone();
-            let mut revisions = revisions.into_iter();
-            self.retain_messages(|row| {
-                let revision = revisions.next();
-                !revision.is_some_and(|id| handed_off.contains(&id))
-                    || !matches!(
-                        row,
-                        ChatMessage::Assistant(_)
-                            | ChatMessage::AssistantChunk { .. }
-                            | ChatMessage::Reasoning { .. }
-                            | ChatMessage::ProposedPlan(_)
-                    )
+        self.present_background_rows(
+            &reply.operation,
+            reply.position,
+            reply.label,
+            reply.rows,
+            false,
+        );
+    }
+
+    fn present_background_rows(
+        &mut self,
+        operation: &orca_runtime::surface::SurfaceOperationId,
+        position: u64,
+        label: Option<String>,
+        mut rows: Vec<ChatMessage>,
+        after_reply: bool,
+    ) {
+        self.anchor_background_reply_view();
+        let partial_line = self.remove_handed_off_reply(operation);
+        let has_label = label.is_some();
+        if let Some(text) = label {
+            rows.insert(0, crate::surface_projection::background_reply_rule(text));
+        }
+        let reply_end = after_reply
+            .then(|| {
+                self.transcript
+                    .message_revisions
+                    .iter()
+                    .rposition(|revision| {
+                        self.transcript.background_reply_revisions.get(revision) == Some(&position)
+                    })
+            })
+            .flatten();
+        let at = reply_end.map_or_else(
+            || self.background_reply_insertion_point(position),
+            |index| index + 1,
+        );
+        let count = rows.len();
+        self.splice_background_reply_rows(at, position, rows);
+        if let Some((line, text)) = partial_line {
+            let message = at + usize::from(has_label);
+            let previous = message
+                .checked_sub(1)
+                .and_then(|index| self.transcript.messages.get(index));
+            let separator = crate::ui::leading_blank(previous, &self.transcript.messages[message]);
+            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
+                message,
+                line: line + usize::from(separator),
+                messages: count - usize::from(has_label),
+                text,
             });
         }
-        if let Some(text) = reply.label.take() {
-            reply.rows.insert(
-                0,
-                ChatMessage::System {
-                    text,
-                    expanded: false,
-                },
-            );
-        }
+    }
+
+    fn background_reply_insertion_point(&mut self, position: u64) -> usize {
         let reply_open = self.transcript.assistant_reply_open;
         if !reply_open {
             self.flush_proposed_plan_parser();
@@ -2653,9 +2701,10 @@ impl AppState {
             .skip(self.transcript.call_start)
             .rev()
             .take_while(|(row, revision)| {
-                if let Some(position) = self.transcript.background_reply_revisions.get(revision) {
+                if let Some(row_position) = self.transcript.background_reply_revisions.get(revision)
+                {
                     // Independent observers can deliver replies in either order.
-                    *position > reply.position
+                    *row_position > position
                 } else {
                     match row {
                         ChatMessage::ToolCall { status, .. } => {
@@ -2670,8 +2719,72 @@ impl AppState {
                 }
             })
             .count();
-        let at = self.transcript.messages.len() - tail;
-        self.splice_background_reply_rows(at, reply.position, reply.rows);
+        self.transcript.messages.len() - tail
+    }
+
+    fn remove_handed_off_reply(
+        &mut self,
+        operation: &orca_runtime::surface::SurfaceOperationId,
+    ) -> Option<(usize, Option<String>)> {
+        let mut partial_line = None;
+        if let Some(handed_off) = self.transcript.handed_off_reply_revisions.remove(operation) {
+            self.anchor_background_reply_view();
+            let removed = |row: &ChatMessage, revision: &u64| {
+                handed_off.contains(revision)
+                    && matches!(
+                        row,
+                        ChatMessage::Assistant(_)
+                            | ChatMessage::AssistantChunk { .. }
+                            | ChatMessage::Reasoning { .. }
+                            | ChatMessage::ProposedPlan(_)
+                    )
+            };
+            if let Some(anchor) = self.viewport.background_reply_anchor.as_ref()
+                && self
+                    .transcript
+                    .messages
+                    .iter()
+                    .zip(&self.transcript.message_revisions)
+                    .nth(anchor.message)
+                    .is_some_and(|(row, revision)| removed(row, revision))
+            {
+                let cache = &self.transcript.render_cache;
+                let first = self
+                    .transcript
+                    .messages
+                    .iter()
+                    .zip(&self.transcript.message_revisions)
+                    .position(|(row, revision)| removed(row, revision))
+                    .expect("anchored handoff row");
+                if let (Some(first_rows), Some(anchor_rows)) = (
+                    cache.message_row_range(first),
+                    cache.message_row_range(anchor.message),
+                ) {
+                    let previous = first
+                        .checked_sub(1)
+                        .and_then(|index| self.transcript.messages.get(index));
+                    let separator =
+                        crate::ui::leading_blank(previous, &self.transcript.messages[first]);
+                    let text = cache
+                        .row_text_at(anchor_rows.start + anchor.line)
+                        .map(|text| text.trim_start_matches(['●', ' ']).to_owned())
+                        .filter(|text| !text.trim().is_empty());
+                    partial_line = Some((
+                        (anchor_rows.start - first_rows.start + anchor.line)
+                            .saturating_sub(usize::from(separator)),
+                        text,
+                    ));
+                }
+            }
+            let revisions = self.transcript.message_revisions.clone();
+            let mut revisions = revisions.iter();
+            self.retain_messages(|row| {
+                !revisions
+                    .next()
+                    .is_some_and(|revision| removed(row, revision))
+            });
+        }
+        partial_line
     }
 
     /// Move the live plan out of the bottom panel and into the scrollback as an archived

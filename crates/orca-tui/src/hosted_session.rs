@@ -913,8 +913,12 @@ impl HostedConversation {
         }
     }
 
-    pub(crate) fn into_rewound_event(self) -> TuiEvent {
+    pub(crate) fn into_rewound_event(
+        self,
+        cursor: orca_runtime::surface::SurfaceCursor,
+    ) -> TuiEvent {
         TuiEvent::ConversationRewound {
+            cursor,
             agent_lines: self.agent_lines,
             messages: self.messages,
             plan: self.plan,

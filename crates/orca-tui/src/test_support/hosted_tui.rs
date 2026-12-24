@@ -336,6 +336,13 @@ impl HeldRequest {
         );
     }
 
+    pub(crate) fn fail_stream(mut self) {
+        use std::io::Write;
+
+        assert!(self.streaming);
+        self.socket.write_all(b"data: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Scripted stream failure\"}}\n\n").unwrap();
+    }
+
     /// Answers with a call of tool `name` with `arguments`, having read
     /// `prompt_tokens` tokens.
     pub(crate) fn call(self, name: &str, arguments: serde_json::Value, prompt_tokens: u64) {

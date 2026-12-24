@@ -128,7 +128,7 @@ pub(crate) struct TranscriptState {
     pub(crate) shown_background_replies:
         std::collections::HashSet<orca_runtime::surface::SurfaceItemId>,
     pub(crate) handed_off_reply_revisions:
-        HashMap<orca_runtime::surface::SurfaceOperationId, std::ops::RangeInclusive<u64>>,
+        HashMap<orca_runtime::surface::SurfaceOperationId, std::collections::HashSet<u64>>,
     /// Surface position of each row from a live background reply.
     pub(crate) background_reply_revisions: HashMap<u64, u64>,
     pub(crate) pending_deliveries: Vec<PresentedDelivery>,

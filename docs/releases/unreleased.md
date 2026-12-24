@@ -6,7 +6,7 @@ A turn moved to the background with `Ctrl+B` keeps its reply: you see it when it
 
 ### Background turns
 
-- **Their replies are shown and read.** When a turn moved to the background ended with a reply in text, the reply was not shown and the model never read it. Now it appears as soon as it arrives. If the conversation has moved on by then, a line above the reply names the message it answers, on the screen and for the model. If you have scrolled up, the view stays where it is and the reply counts as a new message.
+- **Their replies are shown and read.** When a turn moved to the background ended with a reply in text, the reply was not shown and the model never read it. Now it appears as soon as it arrives. If the conversation has moved on by then, a line above the reply names the message it answers, on the screen and for the model. If you have scrolled up, the view stays where it is and the reply counts as a new message. If a background turn fails, the conversation shows why.
 - **The next turn is shown in full.** While a turn ran in the background, the reply to your next message lost its beginning on the screen, or did not appear at all, until you opened the conversation again. When that turn ended, the notice `Background session completed` named the wrong one, and in plan mode the dialog for its plan did not open.
 
 ### After a crash

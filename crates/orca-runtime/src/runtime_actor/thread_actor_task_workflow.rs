@@ -440,16 +440,45 @@ impl ThreadActor {
         if self.state.is_none() {
             return;
         }
-        while let Some(mut pending) = self.deferred_provider_replies.pop_front() {
-            if let Err(error) = self.settle_typed_provider_completion(&mut pending) {
+        while let Some(pending) = self.deferred_provider_replies.front_mut() {
+            if pending.retry_at > tokio::time::Instant::now() {
+                return;
+            }
+            let state = self.state.as_mut().expect("history has its conversation");
+            if let Err(error) = journal_background_provider_reply(
+                &mut state.thread,
+                &mut state.events,
+                self.resident_surface.coordinator.state().snapshot(),
+                &pending.reply,
+                pending.retry,
+            ) {
+                pending.retry = true;
+                if let Some(writer) = state.thread.session_mut().writer_mut() {
+                    writer.mark_degraded();
+                }
+                tracing::warn!(%error, "Background reply history write failed; keeping it for retry");
                 pending.retry_at =
                     tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
-                self.background_controller
-                    .retain_provider_completion(pending.operation_id.clone(), pending);
-                self.operation_recovery.terminal_blocked = Some(error.to_string());
-                break;
+                return;
             }
+            Self::clear_mirrored_provider_outcome(&pending.typed);
+            self.deferred_provider_replies.pop_front();
         }
+    }
+
+    pub(super) fn pending_background_reply_operations(
+        &self,
+    ) -> impl Iterator<Item = &surface::SurfaceOperationId> {
+        self.deferred_provider_replies
+            .iter()
+            .map(|pending| &pending.typed.fence.operation_fence.operation_id)
+    }
+
+    pub(super) fn next_background_reply_retry_at(&self) -> Option<tokio::time::Instant> {
+        self.state.as_ref()?;
+        self.deferred_provider_replies
+            .front()
+            .map(|reply| reply.retry_at)
     }
 
     pub(super) fn flush_provider_replies_before_continuation(
@@ -556,14 +585,19 @@ impl ThreadActor {
                 message: "typed provider task revision is invalid".to_string(),
             })?;
         let usage = surface_usage_totals(outcome.usage.unwrap_or_default());
-        let failure_message = surface::SafeDiagnosticText::try_new(
-            if outcome.error.as_deref() == Some(TURN_THAT_CANNOT_PARK) {
-                TURN_THAT_CANNOT_PARK
-            } else {
-                "background provider failed"
-            },
-        )
-        .expect("fixed diagnostic is bounded");
+        let failure_message = outcome
+            .error
+            .as_deref()
+            .and_then(|error| {
+                surface::SafeDiagnosticText::try_new(orca_core::redaction::redact_sensitive_text(
+                    error,
+                ))
+                .ok()
+            })
+            .unwrap_or_else(|| {
+                surface::SafeDiagnosticText::try_new("background provider failed")
+                    .expect("fixed diagnostic is bounded")
+            });
         let approval_message =
             surface::SafeDiagnosticText::try_new("background provider requires approval")
                 .expect("fixed diagnostic is bounded");
@@ -652,17 +686,40 @@ impl ThreadActor {
                     usage: usage.clone(),
                 },
             ),
-            (None, RunStatus::Failed | RunStatus::VerificationFailed, None) => (
-                surface::SurfaceTaskStatus::Failed,
-                surface::GenerationStopReason::ExecutionFailed {
-                    class: surface::GenerationExecutionFailureClass::RuntimeInvariant,
-                    message: failure_message.clone(),
-                },
-                surface::OperationTerminal::Failed {
-                    class: surface::FailureClass::RuntimeInvariant,
-                    message: failure_message,
-                },
-            ),
+            (None, RunStatus::Failed | RunStatus::VerificationFailed, None) => {
+                let (stop_class, terminal_class) = if outcome
+                    .response
+                    .as_ref()
+                    .is_some_and(|response| response.response.error().is_some())
+                    || matches!(
+                        outcome.operation_terminal,
+                        Some(orca_core::budget::OperationTerminal::Failed {
+                            class: orca_core::budget::FailureClass::Provider,
+                            ..
+                        })
+                    ) {
+                    (
+                        surface::GenerationExecutionFailureClass::Provider,
+                        surface::FailureClass::Provider,
+                    )
+                } else {
+                    (
+                        surface::GenerationExecutionFailureClass::RuntimeInvariant,
+                        surface::FailureClass::RuntimeInvariant,
+                    )
+                };
+                (
+                    surface::SurfaceTaskStatus::Failed,
+                    surface::GenerationStopReason::ExecutionFailed {
+                        class: stop_class,
+                        message: failure_message.clone(),
+                    },
+                    surface::OperationTerminal::Failed {
+                        class: terminal_class,
+                        message: failure_message,
+                    },
+                )
+            }
         };
         let finalize_intent_id =
             surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
@@ -985,19 +1042,6 @@ impl ThreadActor {
             })?;
             pending.stage = TypedProviderCompletionStage::Terminal;
         }
-        if let Some(reply) = pending.reply.as_ref() {
-            let Some(state) = self.state.as_mut() else {
-                self.deferred_provider_replies.push_back(pending.clone());
-                return Ok(());
-            };
-            journal_background_provider_reply(
-                &mut state.thread,
-                &mut state.events,
-                self.resident_surface.coordinator.state().snapshot(),
-                reply,
-            )?;
-            pending.reply = None;
-        }
         if let Some(prepared) = pending.background_approval.take() {
             self.resident_surface.interactions.insert(
                 prepared.interaction_id.clone(),
@@ -1019,6 +1063,7 @@ impl ThreadActor {
                 pending.shutdown_reason.as_ref(),
                 false,
             );
+            Self::clear_mirrored_provider_outcome(&pending.typed);
             return Ok(());
         }
         if self.resident_surface.coordinator.has_incomplete_batch()
@@ -1099,12 +1144,6 @@ impl ThreadActor {
             .map_err(|error| RuntimeHostError::ThreadStartFailed {
                 message: format!("failed to commit typed provider terminal: {error:?}"),
             })?;
-        self.cache_surface_terminal(
-            pending
-                .terminal_value
-                .clone()
-                .expect("typed provider terminal owns its public value"),
-        );
         self.mirror_typed_provider_outcome_after_terminal(
             &pending.typed,
             pending.shutdown_reason.as_ref(),
@@ -1113,6 +1152,23 @@ impl ThreadActor {
                 surface::OperationTerminal::Cancelled { .. }
             ),
         );
+        self.cache_surface_terminal(
+            pending
+                .terminal_value
+                .clone()
+                .expect("typed provider terminal owns its public value"),
+        );
+        if let Some(reply) = pending.reply.take() {
+            self.deferred_provider_replies
+                .push_back(PendingBackgroundReply {
+                    typed: pending.typed.clone(),
+                    reply,
+                    retry: false,
+                    retry_at: tokio::time::Instant::now(),
+                });
+        } else {
+            Self::clear_mirrored_provider_outcome(&pending.typed);
+        }
         Ok(())
     }
 
@@ -1226,11 +1282,7 @@ impl ThreadActor {
                     typed.task_id.as_str()
                 );
             }
-            if let Some(writer) = self
-                .state
-                .as_mut()
-                .and_then(|state| state.thread.session_mut().writer_mut())
-            {
+            if let Some(mut writer) = typed.history_writer.clone() {
                 let _ = writer.append_background_task_provider_response(
                     typed.task_id.as_str(),
                     outcome.status.as_str(),
@@ -1239,6 +1291,9 @@ impl ThreadActor {
                 );
             }
         }
+    }
+
+    fn clear_mirrored_provider_outcome(typed: &TypedProviderBackground) {
         if let Err(error) = typed
             .task_registry
             .clear_typed_provider_outcome(typed.task_id.as_str())
@@ -2005,6 +2060,7 @@ impl ThreadActor {
         command_rx.close();
         Self::drain_closed_thread_commands(command_rx);
         for _ in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            self.flush_deferred_provider_replies();
             if !self.background_controller.has_pending_completion() {
                 return Ok(());
             }

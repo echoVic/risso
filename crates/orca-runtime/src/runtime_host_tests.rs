@@ -9732,6 +9732,149 @@ type DurableProviderOutcomeRecoveryFixture = (
     String,
 );
 
+#[test]
+fn a_background_history_write_failure_allows_the_next_turn() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(
+        surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+        "background history write failure",
+    ).unwrap();
+    let path = SessionStore::new().load_session(thread.thread_id()).unwrap().path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let release = ReleaseMarker(cwd.path().join("release-background"));
+    let (operation, fence) = admit_surface_turn(&surface, &attachment,
+        &format!("mock_stream_release_marker {}", release.0.display()));
+    committed_surface_value(attachment.client.transfer_background(
+        surface_request_id(), surface::BackgroundTarget::ActiveGeneration { fence },
+    ).unwrap());
+    crate::thread_store::SessionWriter::fail_background_reply_writes(&path, true);
+    release.release();
+    assert!(matches!(
+        attachment.client.wait_operation_terminal(surface_request_id(), operation).unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { .. },
+    ));
+    assert!(matches!(thread.backtrack_last_user(), Err(RuntimeHostError::RewindFailed { .. })),
+        "Esc must preserve the prompt of a reply still waiting for history");
+    // A legacy StartTurn entered the global terminal recovery guard.
+    let next = thread.start_turn(HostedTurnRequest::new("Next question."), io::sink());
+    crate::thread_store::SessionWriter::fail_background_reply_writes(&path, false);
+    next.expect("the next message must start while a background history write is failing").wait();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let snapshot = thread.snapshot().unwrap();
+        let replies = snapshot.messages().iter().filter(|message| {
+            message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
+        }).count();
+        if replies != 0 {
+            assert_eq!(replies, 1, "the retried reply must appear in memory exactly once");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the background history retry did not land");
+        std::thread::yield_now();
+    }
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_background_reply_retry_uses_the_context_of_its_written_position() {
+    for (first_write_landed, separated) in [(true, false), (true, true), (false, false)] {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        let mut thread = RuntimeThread::start(&config, "retry a background reply").unwrap();
+        let turn = TurnId::new();
+        let reply = crate::model_response::RuntimeModelResponse::from_parts(
+            orca_core::provider_types::ProviderResponse {
+                steps: Vec::new(), assistant_content: Some("Background answer.".into()),
+                assistant_reasoning: None, tool_calls: Vec::new(), usage: None,
+            }, orca_core::thread_item_projection::ModelResponseIdentity::new(turn.clone()),
+        );
+        let prompt = "First question.";
+        let later_prompt = "Later question.";
+        let writer = thread.session_mut().writer_mut().unwrap();
+        writer.enter_turn(turn.clone());
+        writer.append_message(&Message::user(prompt.into())).unwrap();
+        let path = writer.path().to_path_buf();
+        let mut snapshot = initial_surface_snapshot(
+            surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes()).unwrap(),
+            surface::SurfaceIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+            surface::ThreadOwnerEpoch::new(1), surface::ThreadPersistence::EphemeralAttached,
+            &config, "retry a background reply", None,
+        ).unwrap();
+        let user_item = |turn_id, text: &str| surface::SurfaceItem::UserMessage {
+            id: surface::SurfaceItemId::new(), turn_id, pinned: false,
+            input: surface::SurfaceUserInputState::Pending {
+                presentation: surface::SurfaceInputPresentation::Visible {
+                    text: surface::DisplayText::new(text),
+                },
+                correlation_id: surface::SurfaceInputCorrelationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                ).unwrap(),
+            },
+            origin: surface::SurfaceItemOrigin::UserInput,
+        };
+        snapshot.items.push(user_item(turn, prompt));
+        let add_later_prompt = |thread: &mut RuntimeThread, snapshot: &mut surface::SurfaceSnapshot| {
+            let turn = TurnId::new();
+            let writer = thread.session_mut().writer_mut().unwrap();
+            writer.enter_turn(turn.clone());
+            writer.append_message(&Message::user(later_prompt.into())).unwrap();
+            snapshot.items.push(user_item(turn, later_prompt));
+        };
+        if separated {
+            add_later_prompt(&mut thread, &mut snapshot);
+        }
+        let mut events = thread.event_factory();
+        if first_write_landed {
+            crate::thread_store::SessionWriter::fail_background_reply_after_write_once(&path);
+        } else {
+            crate::thread_store::SessionWriter::fail_background_reply_writes(&path, true);
+        }
+        let error = journal_background_provider_reply(
+            &mut thread, &mut events, &snapshot, &reply, false,
+        ).unwrap_err();
+        crate::thread_store::SessionWriter::fail_background_reply_writes(&path, false);
+        let failure = if first_write_landed { "sync" } else { "write" };
+        assert!(error.to_string().contains(&format!("injected background reply {failure} failure")));
+        if !separated {
+            add_later_prompt(&mut thread, &mut snapshot);
+        }
+        journal_background_provider_reply(
+            &mut thread, &mut events, &snapshot, &reply, true,
+        ).unwrap();
+        let reply_and_note = |messages: &[Message]| messages.iter()
+            .filter(|message| message.background_reply_prompt().is_some()
+                || message.content_str() == Some("Background answer."))
+            .map(|message| message.content_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let saved = crate::thread_store::read_transcript(&path).unwrap();
+        let mut expected = Vec::new();
+        if separated || !first_write_landed {
+            expected.push(Message::background_reply_context(Some(prompt)));
+        }
+        expected.push("Background answer.".into());
+        assert_eq!(reply_and_note(&saved.messages), expected,
+            "retry must use the context where the reply was written (first write landed: {first_write_landed})");
+        let reply_position = saved.messages.iter().position(|message|
+            message.content_str() == Some("Background answer.")
+        ).unwrap();
+        let later_position = saved.messages.iter().position(|message|
+            message.content_str() == Some(later_prompt)
+        ).unwrap();
+        assert_eq!(reply_position < later_position, first_write_landed && !separated);
+        if separated || !first_write_landed {
+            assert_eq!(saved.messages[reply_position - 1].background_reply_prompt(), Some(Some(prompt)));
+        }
+        assert_eq!(reply_and_note(&thread.session().conversation().messages), expected,
+            "retry added a context note that was absent from the first write");
+        let records = thread.session().conversation_records().unwrap();
+        let written_messages = records.into_iter().map(|record| Message::from(record.message))
+            .collect::<Vec<_>>();
+        assert_eq!(reply_and_note(&written_messages), expected);
+    }
+}
+
 fn durable_provider_outcome_recovery_fixture_path() -> PathBuf {
     PathBuf::from(
         std::env::var_os("ORCA_HOME").expect("ORCA_HOME for durable provider outcome child"),
@@ -9752,7 +9895,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
     let attachment = fresh_surface_attachment(&surface);
     let release = ReleaseMarker(cwd.path().join("release-provider"));
     let prompt = match mode {
-        "completed" | "completed-projected" | "cancelled-ready" => {
+        "completed" | "completed-projected" | "completed-terminal" | "cancelled-ready" => {
             format!("mock_stream_release_marker {}", release.0.display())
         }
         "approval"
@@ -9858,7 +10001,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         .task_id
         .clone()
         .expect("durable provider outcome owns a task");
-    let foreground_hold = if mode == "completed-projected" {
+    let foreground_hold = if matches!(mode, "completed-projected" | "completed-terminal") {
         let foreground = ReleaseMarker(cwd.path().join("hold-foreground"));
         let prompt = format!("mock_stream_release_marker {}", foreground.0.display());
         let (_, fence) = admit_surface_turn(&surface, &attachment, &prompt);
@@ -9867,7 +10010,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
     } else {
         None
     };
-    let expected_status = if matches!(mode, "completed" | "completed-projected" | "cancelled-ready") {
+    let expected_status = if matches!(mode, "completed" | "completed-projected" | "completed-terminal" | "cancelled-ready") {
         TaskStatus::Completed
     } else {
         TaskStatus::ApprovalRequired
@@ -9906,18 +10049,30 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
             let view = fresh_surface_attachment_with_capabilities(
                 &surface, BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
             );
-            let projected = !view.baseline.snapshot.background_reply_items.is_empty();
+            let snapshot = &view.baseline.snapshot;
+            let projected = !snapshot.background_reply_items.is_empty();
+            let terminal = snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == reserved.operation_id && operation.terminal.is_some()
+            });
             detach_surface_attachment(&surface, &view);
-            if projected {
+            if projected && (mode != "completed-terminal" || terminal) {
                 break;
             }
-            assert!(Instant::now() < deadline, "the reply did not reach the surface");
+            assert!(Instant::now() < deadline, "{mode} did not complete while the foreground turn still held its state");
             std::thread::yield_now();
         }
         let transcript = SessionStore::new().load_session(thread.thread_id()).unwrap();
         assert!(!transcript.messages.iter().any(|message| {
             message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
         }));
+        if mode == "completed-terminal" {
+            assert_eq!(thread.task_registry().get(task_id.as_str()).unwrap().status, TaskStatus::Completed);
+            assert!(thread.task_registry().typed_provider_outcome(task_id.as_str()).is_some(), "durable reply must survive the terminal until history has it");
+            assert!(matches!(
+                attachment.client.manual_compact(surface_request_id(), attachment.baseline.snapshot.context.revision),
+                Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+            ));
+        }
         let checkpoint = crate::saved_view::read_saved_messages(&transcript.path)
             .unwrap()
             .into_iter()
@@ -10133,7 +10288,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
     let cwd = tempfile::tempdir().unwrap();
     // Reopen the completed fixtures in their original workspace so a new
     // cwd system-prompt update does not add a message after the prompt.
-    let recovery_cwd = if matches!(mode, "completed" | "completed-projected") {
+    let recovery_cwd = if matches!(mode, "completed" | "completed-projected" | "completed-terminal") {
         PathBuf::from(SessionStore::new().load_session(&thread_id).unwrap().meta.cwd)
     } else {
         cwd.path().to_path_buf()
@@ -10226,7 +10381,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
             assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
             assert_background_cancel_race_reply(&snapshot, &thread);
         }
-        "completed" | "completed-projected" => {
+        "completed" | "completed-projected" | "completed-terminal" => {
             assert!(snapshot.background_operations.is_empty());
             assert!(matches!(
                 operation.terminal.as_ref().map(|record| &record.terminal),
@@ -10253,7 +10408,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
             let position = transcript.messages.iter().position(|message| {
                 message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
             }).unwrap();
-            if mode == "completed-projected" {
+            if matches!(mode, "completed-projected" | "completed-terminal") {
                 let context = &transcript.messages[position - 1];
                 assert!(context.background_reply_prompt().is_some());
                 assert!(transcript.messages[..position - 1].iter().any(|message| {
@@ -10580,6 +10735,7 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
     for mode in [
         "completed",
         "completed-projected",
+        "completed-terminal",
         "cancelled-ready",
         "approval",
         "approval-finalizing",
@@ -10592,7 +10748,7 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
         "approval-refused",
         "approval-invalid",
     ] {
-        let phases: &[_] = if matches!(mode, "completed" | "completed-projected") {
+        let phases: &[_] = if matches!(mode, "completed" | "completed-projected" | "completed-terminal") {
             &["seed", "recover", "recover"]
         } else {
             &["seed", "recover"]
@@ -11539,25 +11695,13 @@ fn assert_kept_reply_with_transcript(
         let surface::OperationTerminal::Failed { class, message } = value.terminal else {
             panic!("unexpected terminal: {:?}", value.terminal);
         };
-        assert_eq!(
-            class,
-            if background {
-                surface::FailureClass::RuntimeInvariant
-            } else {
-                surface::FailureClass::Provider
-            }
-        );
-        assert_eq!(
-            message.as_str(),
-            if background {
-                "background provider failed"
-            } else {
-                "DeepSeek provider error: Response truncated: model hit max_tokens limit (finish_reason=length); ask the model to continue in smaller chunks"
-            }
-        );
+        assert_eq!(class, surface::FailureClass::Provider);
+        assert!(message.as_str().contains("Response truncated: model hit max_tokens limit (finish_reason=length)"), "{message:?}");
     }
     let snapshot = snapshot();
     assert!(snapshot.tools.is_empty());
+    // A background terminal can arrive before the idle actor journals the reply.
+    thread.snapshot().expect("the idle actor has settled history");
     let transcript = SessionStore::new()
         .load_session(thread.thread_id())
         .unwrap();
@@ -12293,6 +12437,7 @@ fn the_background_reply_waits_to_be_saved_until_the_foreground_turn_ends() {
             if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
         ));
     }
+    thread.snapshot().expect("the idle actor has settled history");
     let saved = saved();
     let foreground = saved.iter().position(|message| message.content_str() == Some(&foreground_prompt)).unwrap();
     let kept = &saved[foreground + 1..];
@@ -12499,6 +12644,7 @@ fn assert_background_cancel_race_reply(
         Some(orca_core::conversation::CutShort::Interrupted),
     )];
     assert_eq!(replies, expected);
+    thread.snapshot().expect("the idle actor has settled history");
     let transcript = SessionStore::new()
         .load_session(thread.thread_id())
         .unwrap();
