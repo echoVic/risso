@@ -9191,21 +9191,13 @@ fn journal_background_provider_reply(
     {
         return Ok(());
     }
-    if context.is_none() {
-        let (prompt, separated) =
-            background_reply_prompt(thread, snapshot, response).map_err(|error| {
-                RuntimeHostError::ThreadStartFailed {
-                    message: format!("failed to find the prompt of a background reply: {error}"),
-                }
-            })?;
-        *context = Some(separated.then(|| Message::background_reply_context(prompt.as_deref())));
-    }
-    let context = context.as_ref().expect("computed background reply context");
+    let retry = context.is_some();
+    let context = context.get_or_insert_with(|| background_reply_context(snapshot, response));
     if thread.session_mut().writer_mut().is_some() {
         let mut event = events.model_response_completed(&completed);
-        // The writer consumes this hint and commits the system message and
-        // the ordinary response record together.
+        // The writer consumes these hints before saving the response.
         event.payload["background_reply_context"] = serde_json::json!(context);
+        event.payload["background_reply_retry"] = serde_json::json!(retry);
         observe_event(None, event).map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: format!("failed to record the background reply: {error}"),
         })?;
@@ -9219,21 +9211,23 @@ fn journal_background_provider_reply(
     Ok(())
 }
 
-fn background_reply_prompt(
-    thread: &mut RuntimeThread,
+fn background_reply_context(
     snapshot: &surface::SurfaceSnapshot,
     response: &crate::model_response::RuntimeModelResponse,
-) -> io::Result<(Option<String>, bool)> {
+) -> Option<String> {
     let turn = &response.identity.turn_id;
-    if let Some(writer) = thread.session_mut().writer_mut() {
-        let (prompt, separated) = writer.background_reply_context(turn)?;
-        return Ok((
-            prompt
-                .filter(|message| message.sent_by_person(written_by_risso))
-                .and_then(|message| message.content_str().map(str::to_owned)),
-            separated,
-        ));
-    }
+    let own_turn = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| {
+            operation.initial_logical_turn_id.as_ref() == Some(turn)
+                || operation
+                    .agent_loop_turns
+                    .iter()
+                    .any(|step| &step.turn_id == turn)
+        })
+        .and_then(|operation| operation.initial_logical_turn_id.as_ref())
+        .unwrap_or(turn);
     let own_prompt = snapshot
         .items
         .iter()
@@ -9244,7 +9238,7 @@ fn background_reply_prompt(
                 input,
                 origin,
                 ..
-            } if turn_id == turn => match input {
+            } if turn_id == own_turn || turn_id == turn => match input {
                 surface::SurfaceUserInputState::Resolved {
                     fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
                 } => Some((index, input.canonical_text.as_str(), *origin)),
@@ -9265,7 +9259,7 @@ fn background_reply_prompt(
         });
     let separated = crate::background_turn::reply_is_separated(
         own_prompt.is_some(),
-        turn,
+        own_turn,
         turn,
         snapshot
             .items
@@ -9273,14 +9267,14 @@ fn background_reply_prompt(
             .skip(own_prompt.map_or(0, |(index, _, _)| index + 1))
             .map(crate::background_turn::reply_context_item),
     );
-    Ok((
-        own_prompt
+    separated.then(|| {
+        let prompt = own_prompt
             .filter(|(_, prompt, origin)| {
                 *origin == surface::SurfaceItemOrigin::UserInput && !written_by_risso(prompt)
             })
-            .map(|(_, text, _)| text.to_owned()),
-        separated,
-    ))
+            .map(|(_, text, _)| text);
+        Message::background_reply_context(prompt)
+    })
 }
 
 fn background_provider_reply(

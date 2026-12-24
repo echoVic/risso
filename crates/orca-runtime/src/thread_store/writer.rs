@@ -2857,59 +2857,6 @@ impl SessionWriter {
         ))
     }
 
-    pub(crate) fn background_reply_context(
-        &self,
-        turn: &TurnId,
-    ) -> io::Result<(Option<Message>, bool)> {
-        let records = self.conversation_records();
-        let Some(prompt) = records.iter().find(|record| {
-            if record.turn_id.as_ref() != Some(turn) {
-                return false;
-            }
-            let message = Message::from(record.message.clone());
-            starts_a_turn(&message)
-                || matches!(message, Message::User { ref content, origin: UserOrigin::Risso, .. }
-                    if crate::runtime_host::runtime_wake_for_prompt(content).is_some()
-                        || crate::runtime_host::is_goal_continuation(content))
-        }) else {
-            return Ok((None, true));
-        };
-        let Some(id) = prompt.item_id.as_ref() else {
-            return Ok((None, true));
-        };
-        let fold = fold_saved_conversation(&self.path)?;
-        let current = &fold.conversation.current;
-        let position = current
-            .anchors
-            .iter()
-            .zip(&current.copy_of)
-            .position(|(anchor, copy)| anchor.as_deref().or(copy.as_deref()) == Some(id.as_str()));
-        let turns = records
-            .iter()
-            .filter_map(|record| {
-                Some((record.item_id.as_ref()?.as_str(), record.turn_id.as_ref()?))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-        let separated = crate::background_turn::reply_is_separated(
-            position.is_some(),
-            turn,
-            turn,
-            current
-                .messages
-                .iter()
-                .zip(current.anchors.iter().zip(&current.copy_of))
-                .skip(position.map_or(0, |index| index + 1))
-                .map(|(message, (anchor, copy))| {
-                    let owner = anchor
-                        .as_deref()
-                        .or(copy.as_deref())
-                        .and_then(|id| turns.get(id).copied());
-                    (owner, message.is_context_fragment_batch())
-                }),
-        );
-        Ok((Some(Message::from(prompt.message.clone())), separated))
-    }
-
     pub(crate) fn next_event_seq(&self) -> u64 {
         *self
             .event_sequence_cursor
@@ -3586,13 +3533,13 @@ impl SessionWriter {
     fn append_semantic_event_record(&self, event: &EventEnvelope) -> io::Result<()> {
         if let Some(context) = event.payload.get("background_reply_context") {
             let mut event = event.clone();
-            event
-                .payload
-                .as_object_mut()
-                .expect("response payload")
-                .remove("background_reply_context");
-            event.payload["background_reply"] = serde_json::Value::Bool(true);
-            return self.append_background_reply(&event, context.as_str());
+            let payload = event.payload.as_object_mut().expect("response payload");
+            payload.remove("background_reply_context");
+            let retry = payload
+                .remove("background_reply_retry")
+                .and_then(|value| value.as_bool());
+            payload.insert("background_reply".to_owned(), serde_json::Value::Bool(true));
+            return self.append_background_reply(&event, context.as_str(), retry == Some(true));
         }
         let record = conversation_record_from_semantic_event(event)?;
         if let Some(record) = record {
@@ -3621,6 +3568,7 @@ impl SessionWriter {
         &self,
         event: &EventEnvelope,
         context: Option<&str>,
+        retry: bool,
     ) -> io::Result<()> {
         #[cfg(test)]
         if BACKGROUND_REPLY_WRITE_FAILURES
@@ -3653,37 +3601,39 @@ impl SessionWriter {
                 StoredMessage::from(&Message::system(text.to_owned())),
             )
         });
-        // The prior write can be present after an unsuccessful sync.
-        let mut previous = None;
-        for record in iter_records(&self.path, HydrateImages::None)? {
-            let record = record?;
-            if let SessionRecord::SemanticEvent { event } = &record
-                && let Some(existing) = conversation_record_from_semantic_event(event)?
-                && existing.item_id == reply.item_id
-            {
-                file.sync_all()?;
-                sync_parent()?;
-                if let Some(expected) = context
-                    && let Some(SessionRecord::Message {
-                        id,
-                        turn_id,
-                        message,
-                    }) = previous
-                    && turn_id == reply.turn_id
-                    && matches!(&message, StoredMessage::System { content, .. }
-                        if *content == redact_sensitive_text(expected))
+        if retry {
+            // The prior write can be present after an unsuccessful sync.
+            let mut previous = None;
+            for record in iter_records(&self.path, HydrateImages::None)? {
+                let record = record?;
+                if let SessionRecord::SemanticEvent { event } = &record
+                    && let Some(existing) = conversation_record_from_semantic_event(event)?
+                    && existing.item_id == reply.item_id
                 {
-                    records.push(StoredConversationRecord {
-                        item_id: id,
-                        turn_id,
-                        message,
-                        completed_model_items: None,
-                    });
+                    file.sync_all()?;
+                    sync_parent()?;
+                    if let Some(expected) = context
+                        && let Some(SessionRecord::Message {
+                            id,
+                            turn_id,
+                            message,
+                        }) = previous
+                        && turn_id == reply.turn_id
+                        && matches!(&message, StoredMessage::System { content, .. }
+                            if *content == redact_sensitive_text(expected))
+                    {
+                        records.push(StoredConversationRecord {
+                            item_id: id,
+                            turn_id,
+                            message,
+                            completed_model_items: None,
+                        });
+                    }
+                    records.push(existing);
+                    return Ok(());
                 }
-                records.push(existing);
-                return Ok(());
+                previous = Some(record);
             }
-            previous = Some(record);
         }
         let reply_line = encode_record_line(
             &self.path,
@@ -4699,30 +4649,75 @@ mod tests {
         );
     }
 
+    fn background_reply_event(turn: TurnId) -> EventEnvelope {
+        let response = CompletedModelResponse::new(
+            ModelResponseIdentity::new(turn),
+            Some("Background answer.".into()),
+            None,
+            Vec::new(),
+        );
+        EventEnvelope {
+            version: "1".to_owned(),
+            run_id: String::new(),
+            seq: 0,
+            timestamp_ms: 0,
+            event_type: EventType::ModelResponseCompleted,
+            payload: serde_json::to_value(response).unwrap(),
+        }
+    }
+
     #[test]
-    fn background_reply_context_finds_the_prompt_of_a_runtime_wake() {
-        let (_directory, _path, mut writer) = new_transcript();
+    fn first_background_reply_append_does_not_read_prior_records() {
+        let (_directory, path, writer) = new_transcript();
+        // A malformed earlier record distinguishes an append from a scan.
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"{invalid}\n")
+            .unwrap();
+        writer
+            .append_background_reply(&background_reply_event(TurnId::new()), None, false)
+            .expect("first background append must not parse prior records");
+    }
+
+    #[test]
+    #[ignore = "measures a durable landing on a 40 MiB transcript"]
+    fn measure_separated_background_reply_append() {
+        let (_directory, path, mut writer) = new_transcript();
         let turn = TurnId::new();
         writer.enter_turn(turn.clone());
-        let prompt = Message::pinned_user(crate::runtime_host::ALARM_WAKE_PROMPT.to_owned())
-            .with_user_origin(UserOrigin::Risso);
-        writer.append_message(&prompt).unwrap();
-        let (actual, separated) = writer.background_reply_context(&turn).unwrap();
-        assert_eq!(
-            actual.as_ref().and_then(Message::content_str),
-            prompt.content_str()
-        );
-        assert!(!separated);
-        writer.enter_turn(TurnId::new());
         writer
-            .append_message(&Message::user("Later message.".into()))
+            .append_message(&Message::user("First question.".into()))
             .unwrap();
-        let (actual, separated) = writer.background_reply_context(&turn).unwrap();
-        assert_eq!(
-            actual.as_ref().and_then(Message::content_str),
-            prompt.content_str()
+        let padding = "sample transcript words ".repeat(2_500);
+        while fs::metadata(&path).unwrap().len() < 40 * 1024 * 1024 {
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user(padding.clone()))
+                .unwrap();
+        }
+        File::open(&path).unwrap().sync_all().unwrap();
+        let bytes = fs::metadata(&path).unwrap().len();
+        let event = background_reply_event(turn);
+        let note = Message::background_reply_context(Some("First question."));
+        let start = std::time::Instant::now();
+        writer
+            .append_background_reply(&event, Some(&note), false)
+            .unwrap();
+        eprintln!(
+            "separated reply append on {bytes} bytes took {:?}",
+            start.elapsed()
         );
-        assert!(separated);
+        let transcript = read_transcript(&path).unwrap();
+        assert_eq!(
+            transcript.messages[transcript.messages.len() - 2].content_str(),
+            Some(note.as_str())
+        );
+        assert_eq!(
+            transcript.messages.last().unwrap().content_str(),
+            Some("Background answer.")
+        );
     }
 
     #[test]
