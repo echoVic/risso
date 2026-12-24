@@ -2025,6 +2025,11 @@ impl AppState {
             self.invalidate_selection();
         }
         let revision = self.allocate_message_revision();
+        for handed_off in self.transcript.handed_off_reply_revisions.values_mut() {
+            if handed_off.remove(&old_revision) {
+                handed_off.insert(revision);
+            }
+        }
         if let Some(position) = self
             .transcript
             .background_reply_revisions

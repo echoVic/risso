@@ -7067,6 +7067,65 @@ fn background_replies_from_separate_observers_follow_surface_order() {
 }
 
 #[test]
+fn handoff_removes_the_partial_reasoning_even_after_it_is_expanded() {
+    check_expanded_handoff_reasoning(false);
+}
+
+#[test]
+fn handoff_keeps_older_reasoning_that_was_expanded_during_the_stream() {
+    check_expanded_handoff_reasoning(true);
+}
+
+fn check_expanded_handoff_reasoning(expand_old: bool) {
+    use crate::surface_projection::BackgroundReply;
+    use orca_runtime::surface::SurfaceItemId;
+
+    let mut state = state();
+    state.push_message(ChatMessage::User("Older question.".into()));
+    state.update(TuiEvent::ReasoningDelta("Older reasoning.".into()));
+    state.update(TuiEvent::MessageDelta("Older answer.\n\n".into()));
+    state.finish_assistant_stream();
+    state.push_message(ChatMessage::User("Background question.".into()));
+    state.update(TuiEvent::ReasoningDelta("Partial reasoning.".into()));
+    state.update(TuiEvent::MessageDelta("Partial reply.\n\n".into()));
+    state.update(TuiEvent::ReasoningDelta("More partial reasoning.".into()));
+    let index = state.transcript.messages.iter().position(|row| matches!(row,
+        ChatMessage::Reasoning { text, .. } if text == if expand_old { "Older reasoning." } else { "Partial reasoning." }
+    )).unwrap();
+    if expand_old {
+        assert!(state.toggle_expandable_at(index));
+        // Another streamed row gives the handoff revisions an upper bound
+        // above the revision of the older row.
+        state.update(TuiEvent::MessageDelta("More partial reply.\n\n".into()));
+    }
+    let operation = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    state.update(TuiEvent::BackgroundReplyHandoff(operation.clone()));
+    if !expand_old {
+        assert!(state.toggle_expandable_at(index));
+    }
+    state.update(TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+        operation,
+        id: SurfaceItemId::new(),
+        position: 10,
+        label: None,
+        rows: vec![ChatMessage::Reasoning {
+            text: "Completed reasoning.".into(),
+            expanded: false,
+        }],
+    })));
+    let reasoning = state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|row| match row {
+            ChatMessage::Reasoning { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reasoning, ["Older reasoning.", "Completed reasoning."]);
+}
+
+#[test]
 fn foreground_tail_survives_a_projection_with_only_background_work() {
     let mut state = state();
     let owner = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();

@@ -618,12 +618,11 @@ impl AppState {
                 self.flush_proposed_plan_parser();
                 self.finish_assistant_stream();
                 if let Some(revisions) = self.transcript.message_revisions.get(start..)
-                    && let (Some(first), Some(last)) =
-                        (revisions.iter().min(), revisions.iter().max())
+                    && !revisions.is_empty()
                 {
                     self.transcript
                         .handed_off_reply_revisions
-                        .insert(operation, *first..=*last);
+                        .insert(operation, revisions.iter().copied().collect());
                 }
             }
             TuiEvent::NewSessionStarted => {
