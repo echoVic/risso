@@ -3510,9 +3510,10 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                 });
             }
         }
-        if let Some(super::SurfaceEvent::Goal(super::GoalPatchEnvelope { receipt, .. })) =
-            events.first().map(|event| &event.event)
-        {
+        if let Some(receipt) = events.iter().find_map(|event| match &event.event {
+            super::SurfaceEvent::Goal(super::GoalPatchEnvelope { receipt, .. }) => Some(receipt),
+            _ => None,
+        }) {
             let goal = SurfacePublisherPermit::Goal {
                 permit_id: next_permit_id(),
                 goal_fence: super::SurfaceGoalFence {
