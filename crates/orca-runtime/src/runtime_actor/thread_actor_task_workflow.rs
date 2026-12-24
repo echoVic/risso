@@ -441,21 +441,41 @@ impl ThreadActor {
     }
 
     fn flush_background_reply_history(&mut self, closing: bool) {
-        if self.state.is_none() {
+        let Some(state) = &mut self.state else {
             return;
-        }
-        while let Some(pending) = self.deferred_provider_replies.front_mut() {
-            if !closing && pending.retry_at > tokio::time::Instant::now() {
-                return;
+        };
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        // A failed write holds the journal order, but every reply still
+        // reaches the conversation before another turn starts.
+        let mut history_waiting = false;
+        let count = self.deferred_provider_replies.len();
+        for _ in 0..count {
+            let mut pending = self
+                .deferred_provider_replies
+                .pop_front()
+                .expect("pending reply");
+            if history_waiting || (!closing && pending.retry_at > tokio::time::Instant::now()) {
+                if !pending.published {
+                    add_background_provider_reply(
+                        &mut state.thread,
+                        &pending.reply.completed(),
+                        background_reply_context(snapshot, &pending.reply),
+                    );
+                    pending.published = true;
+                }
+                history_waiting = true;
+                self.deferred_provider_replies.push_back(pending);
+                continue;
             }
-            let state = self.state.as_mut().expect("history has its conversation");
             if let Err(error) = journal_background_provider_reply(
                 &mut state.thread,
                 &mut state.events,
-                self.resident_surface.coordinator.state().snapshot(),
+                snapshot,
                 &pending.reply,
+                pending.published,
                 pending.retry,
             ) {
+                pending.published = true;
                 pending.retry = true;
                 if let Some(writer) = state.thread.session_mut().writer_mut() {
                     writer.mark_degraded();
@@ -463,10 +483,11 @@ impl ThreadActor {
                 tracing::warn!(%error, "Background reply history write failed; keeping it for retry");
                 pending.retry_at =
                     tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
-                return;
+                history_waiting = true;
+                self.deferred_provider_replies.push_back(pending);
+            } else {
+                Self::clear_mirrored_provider_outcome(&pending.typed);
             }
-            Self::clear_mirrored_provider_outcome(&pending.typed);
-            self.deferred_provider_replies.pop_front();
         }
     }
 
@@ -1167,6 +1188,7 @@ impl ThreadActor {
                 .push_back(PendingBackgroundReply {
                     typed: pending.typed.clone(),
                     reply,
+                    published: false,
                     retry: false,
                     retry_at: tokio::time::Instant::now(),
                 });

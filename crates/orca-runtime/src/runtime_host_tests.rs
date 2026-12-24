@@ -9757,23 +9757,35 @@ fn a_background_history_write_failure_allows_the_next_turn() {
     ));
     assert!(matches!(thread.backtrack_last_user(), Err(RuntimeHostError::RewindFailed { .. })),
         "Esc must preserve the prompt of a reply still waiting for history");
-    // A legacy StartTurn entered the global terminal recovery guard.
-    let next = thread.start_turn(HostedTurnRequest::new("Next question."), io::sink());
+    assert!(thread.snapshot().unwrap().messages().iter().any(|message| {
+        message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
+    }), "the next turn must see the live background reply while history is still failing");
+    let requests = crate::provider_turn::observe_provider_requests(&path);
+    let (next, _) = admit_surface_turn(&surface, &attachment, "Next question.");
+    assert!(matches!(attachment.client.wait_operation_terminal(surface_request_id(), next).unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { .. }));
+    let (_, sent) = requests.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let replies = |messages: &[Message]| messages.iter().filter(|message| {
+        message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
+    }).count();
+    assert_eq!(replies(&sent), 1, "the next request must contain the unsaved reply once");
+    assert_eq!(replies(&crate::thread_store::read_transcript(&path).unwrap().messages), 0);
+    assert_eq!(thread.backtrack_last_user().unwrap().unwrap().text, "Next question.");
+    assert_eq!(replies(thread.snapshot().unwrap().messages()), 1,
+        "taking back the later prompt must keep the already visible reply");
     crate::thread_store::SessionWriter::fail_background_reply_writes(&path, false);
-    next.expect("the next message must start while a background history write is failing").wait();
     let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
     loop {
-        let snapshot = thread.snapshot().unwrap();
-        let replies = snapshot.messages().iter().filter(|message| {
-            message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
-        }).count();
-        if replies != 0 {
-            assert_eq!(replies, 1, "the retried reply must appear in memory exactly once");
+        let saved = crate::thread_store::read_transcript(&path).unwrap();
+        if replies(&saved.messages) != 0 {
+            assert_eq!(replies(&saved.messages), 1, "the retry must save the reply once");
             break;
         }
         assert!(Instant::now() < deadline, "the background history retry did not land");
         std::thread::yield_now();
     }
+    assert_eq!(replies(thread.snapshot().unwrap().messages()), 1,
+        "the retried reply must appear in memory exactly once");
     host.shutdown().unwrap();
 }
 
@@ -9834,6 +9846,7 @@ fn a_background_reply_retry_uses_the_context_of_its_written_position() {
         writer.enter_turn(turn.clone());
         writer.append_message(&Message::user(prompt.into())).unwrap();
         let path = writer.path().to_path_buf();
+        thread.session_mut().conversation_mut().messages.push(Message::user(prompt.into()));
         let mut snapshot = initial_surface_snapshot(
             surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes()).unwrap(),
             surface::SurfaceIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
@@ -9858,6 +9871,7 @@ fn a_background_reply_retry_uses_the_context_of_its_written_position() {
             let writer = thread.session_mut().writer_mut().unwrap();
             writer.enter_turn(turn.clone());
             writer.append_message(&Message::user(later_prompt.into())).unwrap();
+            thread.session_mut().conversation_mut().messages.push(Message::user(later_prompt.into()));
             snapshot.items.push(user_item(turn, later_prompt));
         };
         if separated {
@@ -9870,7 +9884,7 @@ fn a_background_reply_retry_uses_the_context_of_its_written_position() {
             crate::thread_store::SessionWriter::fail_background_reply_writes(&path, true);
         }
         let error = journal_background_provider_reply(
-            &mut thread, &mut events, &snapshot, &reply, false,
+            &mut thread, &mut events, &snapshot, &reply, false, false,
         ).unwrap_err();
         crate::thread_store::SessionWriter::fail_background_reply_writes(&path, false);
         let failure = if first_write_landed { "sync" } else { "write" };
@@ -9878,8 +9892,20 @@ fn a_background_reply_retry_uses_the_context_of_its_written_position() {
         if !separated {
             add_later_prompt(&mut thread, &mut snapshot);
         }
+        if !first_write_landed {
+            let live = thread.session().conversation().clone();
+            let identity = crate::session::ManualCompactionPersistenceIdentity {
+                operation_id: surface::SurfaceOperationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                ).unwrap(),
+                snapshot_id: uuid::Uuid::now_v7().to_string(),
+            };
+            thread.session_mut().writer_mut().unwrap().append_manual_compaction_snapshot(
+                &identity, live.messages.len(), "local_truncation", &live,
+            ).unwrap();
+        }
         journal_background_provider_reply(
-            &mut thread, &mut events, &snapshot, &reply, true,
+            &mut thread, &mut events, &snapshot, &reply, true, true,
         ).unwrap();
         let reply_and_note = |messages: &[Message]| messages.iter()
             .filter(|message| message.background_reply_prompt().is_some()
@@ -9904,8 +9930,21 @@ fn a_background_reply_retry_uses_the_context_of_its_written_position() {
         if separated || !first_write_landed {
             assert_eq!(saved.messages[reply_position - 1].background_reply_prompt(), Some(Some(prompt)));
         }
-        assert_eq!(reply_and_note(&thread.session().conversation().messages), expected,
-            "retry added a context note that was absent from the first write");
+        let mut live_expected = Vec::new();
+        if separated {
+            live_expected.push(Message::background_reply_context(Some(prompt)));
+        }
+        live_expected.push("Background answer.".into());
+        assert_eq!(reply_and_note(&thread.session().conversation().messages), live_expected,
+            "retry changed the context of the live reply");
+        let live = &thread.session().conversation().messages;
+        let live_reply = live.iter().position(|message|
+            message.content_str() == Some("Background answer.")
+        ).unwrap();
+        let live_later = live.iter().position(|message|
+            message.content_str() == Some(later_prompt)
+        ).unwrap();
+        assert_eq!(live_reply < live_later, !separated, "retry moved the live reply");
         let records = thread.session().conversation_records().unwrap();
         let written_messages = records.into_iter().map(|record| Message::from(record.message))
             .collect::<Vec<_>>();

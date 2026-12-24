@@ -863,6 +863,15 @@ impl InteractiveSession {
         self.writer.as_ref().map(SessionWriter::path)
     }
 
+    pub(crate) fn unsaved_background_reply_ranges(
+        &self,
+    ) -> io::Result<Vec<std::ops::Range<usize>>> {
+        self.writer.as_ref().map_or_else(
+            || Ok(Vec::new()),
+            |writer| writer.unsaved_background_reply_ranges(&self.conversation.messages),
+        )
+    }
+
     /// Durable session id of the live transcript, when known.
     pub(crate) fn transcript_session_id(&self) -> Option<String> {
         self.writer.as_ref().and_then(SessionWriter::session_id)
