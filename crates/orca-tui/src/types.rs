@@ -1931,6 +1931,7 @@ impl AppState {
             if self
                 .viewport
                 .background_reply_anchor
+                .as_ref()
                 .is_some_and(|anchor| anchor.message >= len)
             {
                 self.viewport.background_reply_anchor = None;
