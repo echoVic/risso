@@ -1755,10 +1755,10 @@ fn check_cut_surface(
                         return Err(format!("tool call {:?} is missing from the view", request.tool_call_id));
                     }
                 }
-                surface::SurfaceEvent::Tool(surface::ToolPatch::Completed { result }) => {
-                    if calls.get(&result.tool_call_id).and_then(|result| result.as_ref()) != Some(result) {
-                        return Err(format!("tool result {:?} changed in the view", result.tool_call_id));
-                    }
+                surface::SurfaceEvent::Tool(surface::ToolPatch::Completed { result })
+                    if calls.get(&result.tool_call_id).and_then(|result| result.as_ref()) != Some(result) =>
+                {
+                    return Err(format!("tool result {:?} changed in the view", result.tool_call_id));
                 }
                 _ => {}
             }
