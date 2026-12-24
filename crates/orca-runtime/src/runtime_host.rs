@@ -8899,21 +8899,7 @@ fn journal_background_provider_reply(
                 message: format!("failed to find the prompt of a background reply: {error}"),
             }
         })?;
-    let context = separated.then(|| match prompt {
-        Some(text) => {
-            let first_line: String = text
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(80)
-                .collect();
-            format!(
-                "{BACKGROUND_REPLY_CONTEXT_PREFIX}{first_line}{BACKGROUND_REPLY_CONTEXT_SUFFIX}"
-            )
-        }
-        None => BACKGROUND_REPLY_WITHOUT_PROMPT.to_owned(),
-    });
+    let context = separated.then(|| Message::background_reply_context(prompt.as_deref()));
     if thread.session_mut().writer_mut().is_some() {
         let mut event = events.model_response_completed(&completed);
         // The writer consumes this hint and commits the system message and
@@ -8931,12 +8917,6 @@ fn journal_background_provider_reply(
     conversation.messages.push(completed.assistant_message());
     Ok(())
 }
-
-pub(crate) const BACKGROUND_REPLY_CONTEXT_PREFIX: &str =
-    "[The next message is your reply to an earlier message of the user: \"";
-pub(crate) const BACKGROUND_REPLY_CONTEXT_SUFFIX: &str =
-    "\". That turn ran in the background while the conversation went on.]";
-pub(crate) const BACKGROUND_REPLY_WITHOUT_PROMPT: &str = "[The next message is your reply to an earlier turn. It ran in the background while the conversation went on.]";
 
 fn background_reply_prompt(
     thread: &mut RuntimeThread,
@@ -9085,8 +9065,8 @@ fn reconcile_durable_provider_outcomes_on_start(
             })?;
             // The surface decides what survived a cancellation. For an
             // intact projected reply use the original provider payload.
-            let reply = projected_kept_background_reply(snapshot, &response.identity)
-                .unwrap_or(response);
+            let reply =
+                projected_kept_background_reply(snapshot, &response.identity).unwrap_or(response);
             Some((position, reply))
         })
         .collect::<Vec<_>>();

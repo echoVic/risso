@@ -1691,7 +1691,7 @@ impl HistoryReplay {
                 if let Some(rows) = by_message.remove(&position) {
                     return rows;
                 }
-                if let Some(prompt) = orca_runtime::saved_view::background_reply_prompt(&message) {
+                if let Some(prompt) = message.background_reply_prompt() {
                     self.background_reply_label =
                         Some(crate::surface_projection::background_reply_label(prompt));
                     return Vec::new();

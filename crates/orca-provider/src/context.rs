@@ -1747,8 +1747,8 @@ fn leading_system_count(messages: &[Message]) -> usize {
 
 /// Compaction works on units: a user message that opens a turn, or an
 /// assistant message together with the tool results that answer it. System
-/// notices and image-analysis messages ride with the unit before them, so a
-/// cut never separates a tool call from its result.
+/// notices and image-analysis messages ride with the unit before them. The
+/// context line of a background reply rides with its assistant message.
 struct CompactionUnit {
     range: std::ops::Range<usize>,
     opens_turn: bool,
@@ -1756,11 +1756,18 @@ struct CompactionUnit {
 
 fn compaction_units(messages: &[Message]) -> Vec<CompactionUnit> {
     let mut units: Vec<CompactionUnit> = Vec::new();
-    for (index, message) in messages
-        .iter()
-        .enumerate()
-        .skip(leading_system_count(messages))
-    {
+    let mut index = leading_system_count(messages);
+    while let Some(message) = messages.get(index) {
+        if message.background_reply_prompt().is_some()
+            && matches!(messages.get(index + 1), Some(Message::Assistant { .. }))
+        {
+            units.push(CompactionUnit {
+                range: index..index + 2,
+                opens_turn: false,
+            });
+            index += 2;
+            continue;
+        }
         let opens_turn = matches!(message, Message::User { content, images, .. }
             if !images.is_empty() || !orca_core::conversation::is_internal_image_analysis(content));
         if units.is_empty() || opens_turn || matches!(message, Message::Assistant { .. }) {
@@ -1771,6 +1778,7 @@ fn compaction_units(messages: &[Message]) -> Vec<CompactionUnit> {
         } else if let Some(unit) = units.last_mut() {
             unit.range.end = index + 1;
         }
+        index += 1;
     }
     units
 }
