@@ -868,6 +868,75 @@ fn the_alarm_wake_reads_the_background_reply_after_the_running_turn() {
 }
 
 #[test]
+fn the_finished_child_wake_reads_the_background_reply_after_the_running_turn() {
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Later question.");
+    let foreground = model.next();
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until(
+        "the background reply while the later request is held",
+        background_answer_is_visible,
+    );
+    finish_later_turn(&mut tui, foreground, LATER_ANSWER);
+
+    let thread = tui.control().runtime_thread().unwrap();
+    let tasks = thread.task_registry();
+    let child = tasks.create_subagent("Check the tests".to_owned(), None);
+    assert!(tasks.mark_subagent_result_pending(&child.id));
+    tasks
+        .complete(&child.id, "The tests are green.".to_owned())
+        .unwrap();
+    let wake = model.next();
+    let messages = wake.body["messages"].as_array().unwrap();
+    assert!(messages.windows(3).any(|messages| {
+        messages[0]["content"] == LATER_ANSWER
+            && messages[1]["content"] == REPLY_CONTEXT
+            && messages[2]["content"] == BACKGROUND_ANSWER
+    }));
+    assert!(messages.iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("The tests are green."))
+    }));
+    finish_later_turn(&mut tui, wake, "Child result received.");
+}
+
+#[test]
+fn the_goal_continuation_reads_the_background_reply_after_its_first_turn() {
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.state
+        .event_tx
+        .send(UserAction::GoalSet("Check the build".to_owned().into()))
+        .unwrap();
+    let first_goal_turn = model.next();
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until(
+        "the background reply during the goal turn",
+        background_answer_is_visible,
+    );
+    first_goal_turn.say("First goal answer.", 150);
+    let continuation = model.next();
+    let messages = continuation.body["messages"].as_array().unwrap();
+    assert!(
+        messages.windows(3).any(|messages| {
+            messages[0]["content"] == "First goal answer."
+                && messages[1]["content"] == REPLY_CONTEXT
+                && messages[2]["content"] == BACKGROUND_ANSWER
+        }),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str())
+            .is_some_and(|text| text.starts_with("[Goal continuation #2]"))
+    );
+    tui.quit();
+}
+
+#[test]
 fn a_background_reply_leaves_the_foreground_stream_together() {
     let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
     tui.send("Later question.");
