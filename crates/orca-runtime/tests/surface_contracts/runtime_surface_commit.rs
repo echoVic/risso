@@ -2393,7 +2393,12 @@ fn post_materialization_recovery_matches_all_fifteen_manifest_rows() {
             ColdOwnerTakeover,
             FinalizeRequested,
         ),
-        (Reserved, Replayable, ColdOwnerTakeover, StopAndFinalizeRecoveryAbort),
+        (
+            Reserved,
+            Replayable,
+            ColdOwnerTakeover,
+            StopAndFinalizeRecoveryAbort,
+        ),
         (
             Reserved,
             NonReplayableCurrent,

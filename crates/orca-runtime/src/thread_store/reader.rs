@@ -449,7 +449,9 @@ impl Iterator for SessionRecords {
             }
             let text = match std::str::from_utf8(&self.line) {
                 Ok(text) => text.trim_end_matches(['\r', '\n']),
-                Err(_) if !terminated && !self.compressed && incomplete_utf8_json_tail(&self.line) => {
+                Err(_)
+                    if !terminated && !self.compressed && incomplete_utf8_json_tail(&self.line) =>
+                {
                     return self.handle_parse_error("incomplete_record", start, false);
                 }
                 Err(_) => return self.fail("invalid_utf8", start),

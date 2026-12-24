@@ -1203,7 +1203,7 @@ fn prepared_terminal_task_reconciliation_recovers_only_safe_shape() {
 
     assert!(matches!(
         coordinator.issue_exact_recovered_authority(&safe),
-        Ok(RecoveredBatchAuthority::TaskReconciliation { .. })
+        Ok(RecoveredBatchAuthority::RecoveredTaskReconciliation { .. })
     ));
     assert!(matches!(
         coordinator.issue_exact_recovered_authority(&active),
@@ -1284,7 +1284,7 @@ fn prepared_active_task_adoption_recovers_only_canonical_shape() {
             .unwrap();
     assert!(matches!(
         coordinator.issue_exact_recovered_authority(&canonical),
-        Ok(RecoveredBatchAuthority::ActiveTaskAdoption { .. })
+        Ok(RecoveredBatchAuthority::RecoveredActiveTaskAdoption { .. })
     ));
     for batch in [replayability, missing_task, wrong_fence, non_main] {
         assert!(matches!(

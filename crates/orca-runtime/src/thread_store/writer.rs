@@ -2718,6 +2718,19 @@ impl SessionWriter {
             .any(|record| record.item_id.as_ref() == Some(item_id))
     }
 
+    pub(crate) fn append_recovered_conversation_message(
+        &self,
+        item_id: ConversationItemId,
+        turn_id: TurnId,
+        message: &Message,
+    ) -> io::Result<()> {
+        self.append_conversation_record(StoredConversationRecord::identified(
+            item_id,
+            turn_id,
+            StoredMessage::from(message),
+        ))
+    }
+
     pub(crate) fn next_event_seq(&self) -> u64 {
         *self
             .event_sequence_cursor
@@ -3047,7 +3060,7 @@ impl SessionWriter {
         ))
     }
 
-    fn append_conversation_record(&mut self, record: StoredConversationRecord) -> io::Result<()> {
+    fn append_conversation_record(&self, record: StoredConversationRecord) -> io::Result<()> {
         let mut records = self
             .conversation_records
             .lock()
