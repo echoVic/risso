@@ -341,7 +341,22 @@ fn a_foreground_task_wait_observes_the_background_terminal() {
             .iter()
             .any(|message| { message.content_str() == Some(BACKGROUND_ANSWER) })
     );
-    finish_later_turn(&mut tui, next, LATER_ANSWER);
+    tui.command("/fork");
+    assert!(tui.state.transcript.messages.iter().any(|row| matches!(
+        row, crate::transcript_state::ChatMessage::Error(text)
+            if text == "finish or cancel the current work before forking this conversation"
+    )));
+    thread.shutdown().unwrap();
+    let reopened = orca_runtime::thread_store::load_session(thread.thread_id()).unwrap();
+    assert_eq!(
+        reopened
+            .messages
+            .iter()
+            .filter(|message| { message.content_str() == Some(BACKGROUND_ANSWER) })
+            .count(),
+        1,
+        "closing the thread must save the deferred reply after cancelling the foreground turn"
+    );
 }
 
 fn reply_rows(messages: &[crate::transcript_state::ChatMessage]) -> Vec<String> {

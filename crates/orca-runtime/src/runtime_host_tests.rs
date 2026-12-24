@@ -12214,6 +12214,7 @@ fn assert_background_cancel_race_reply(
         Some(orca_core::conversation::CutShort::Interrupted),
     )];
     assert_eq!(replies, expected);
+    thread.snapshot().expect("the idle actor has settled history");
     let transcript = SessionStore::new()
         .load_session(thread.thread_id())
         .unwrap();
