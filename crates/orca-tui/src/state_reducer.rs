@@ -2671,14 +2671,24 @@ impl AppState {
         }
         // Items of an open foreground response commit after this reply. Keep
         // its live reasoning, text, plan and receiving call rows together.
+        let exists_since_call = self
+            .transcript
+            .call_start
+            .min(self.transcript.messages.len());
         let at = if self.transcript.assistant_reply_open {
-            self.current_call_boundary()
-                .map_or(self.transcript.call_start, |row| row + 1)
-                .min(
-                    self.transcript
-                        .assistant_stream_tail
-                        .unwrap_or(self.transcript.messages.len()),
-                )
+            self.transcript
+                .messages
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, row)| {
+                    (index < exists_since_call || !matches!(row,
+                    ChatMessage::Assistant(_) | ChatMessage::AssistantChunk { .. }
+                    | ChatMessage::Reasoning { .. } | ChatMessage::ProposedPlan(_)
+                ) && !matches!(row, ChatMessage::ToolCall { status, .. } if status == "receiving"))
+                    .then_some(index + 1)
+                })
+                .unwrap_or(exists_since_call)
         } else {
             self.transcript.messages.len()
         };

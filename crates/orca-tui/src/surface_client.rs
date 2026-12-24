@@ -1272,6 +1272,11 @@ pub(crate) fn foreground_task(
         let delivery_watermark = controller.surface_delivery_watermark(&operation_id);
         let terminal_status = projection.terminal_status_for_operation(&operation_id);
         let terminal_diagnostic = projection.terminal_diagnostic_for_operation(&operation_id);
+        if terminal_status.is_some() && controller.surface_terminal_was_delivered(&operation_id) {
+            return Err(format!(
+                "surface task '{task_id}' terminal output was already delivered"
+            ));
+        }
         if terminal_status.is_some() {
             let replies = projection.background_replies_for(&operation_id);
             if !replies.is_empty() {
@@ -1286,11 +1291,6 @@ pub(crate) fn foreground_task(
                     &attachment.baseline.snapshot,
                 ));
             }
-        }
-        if terminal_status.is_some() && controller.surface_terminal_was_delivered(&operation_id) {
-            return Err(format!(
-                "surface task '{task_id}' terminal output was already delivered"
-            ));
         }
         if terminal_status.is_none() && task.backgrounded {
             before_the_task_comes_back(task_id);
@@ -3961,9 +3961,6 @@ fn monitor_background_presentation(
                                 ended,
                             );
                         }
-                        if !shown_replies.is_empty() {
-                            controller.remember_surface_terminal_delivery(operation_id.clone());
-                        }
                         break false;
                     }
                 }
@@ -4863,12 +4860,30 @@ mod tests {
             TuiHostedOperationOutcome::Turn { status } if status == "success"
         ));
         let background_monitor_events = event_rx.try_iter().collect::<Vec<_>>();
+        let replies: Vec<_> = background_monitor_events
+            .iter()
+            .filter_map(|event| match event {
+                TuiEvent::BackgroundReplyLanded(reply) => Some(reply),
+                _ => None,
+            })
+            .collect();
+        let [reply] = replies.as_slice() else {
+            panic!("expected one completed reply, got {}", replies.len());
+        };
+        assert_eq!(reply.operation, background_operation_id);
+        assert!(matches!(
+            reply.rows.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text)]
+                if text == "Mock slow stream started.Mock slow stream completed."
+        ));
         assert!(
             background_monitor_events.iter().all(|event| matches!(
                 event,
                 TuiEvent::Notice(_)
                     | TuiEvent::BackgroundApprovalNeeded { .. }
                     | TuiEvent::SurfaceProjectionSynced(_)
+                    | TuiEvent::BackgroundReplyHandoff(_)
+                    | TuiEvent::BackgroundReplyLanded(_)
             )),
             "background observer must not project a later foreground operation: \
              {background_monitor_events:?}"
@@ -4937,7 +4952,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_after_background_before_first_delta_hydrates_typed_output_and_terminal() {
+    fn foreground_after_background_uses_the_completed_reply_item_once() {
         let _guard = crate::test_support::lock_process_env();
         let home = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("ORCA_HOME");
@@ -5027,21 +5042,15 @@ mod tests {
         )
         .expect("terminal foreground attach");
         let foreground_events = foreground_rx.try_iter().collect::<Vec<_>>();
-        assert!(foreground_events.iter().any(|event| {
-            matches!(
-                event,
-                TuiEvent::MessageDelta(text)
-                    if text.contains("Mock slow stream completed.")
-            )
-        }));
-        assert!(foreground_events.iter().any(|event| {
-            matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
-        }));
-        assert!(
-            !controller
-                .surface_delivery_watermark(&operation_id)
-                .is_empty()
-        );
+        let [TuiEvent::BackgroundReplyLanded(reply)] = foreground_events.as_slice() else {
+            panic!("expected one completed background reply, got {foreground_events:?}");
+        };
+        assert_eq!(reply.operation, operation_id);
+        assert!(matches!(
+            reply.rows.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text)]
+                if text == "Mock slow stream started.Mock slow stream completed."
+        ));
         let restarted_controller = TuiSurfaceTaskControl::isolated_for_test();
         let (restart_tx, restart_rx) = mpsc::unbounded();
         foreground_task(
@@ -5052,16 +5061,10 @@ mod tests {
         )
         .expect("restart-local terminal attach hydrates typed output");
         let restart_events = restart_rx.try_iter().collect::<Vec<_>>();
-        assert!(restart_events.iter().any(|event| {
-            matches!(
-                event,
-                TuiEvent::MessageDelta(text)
-                    if text.contains("Mock slow stream completed.")
-            )
-        }));
-        assert!(restart_events.iter().any(|event| {
-            matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
-        }));
+        let [TuiEvent::BackgroundReplyLanded(restarted_reply)] = restart_events.as_slice() else {
+            panic!("expected one completed background reply, got {restart_events:?}");
+        };
+        assert_eq!(restarted_reply.id, reply.id);
 
         let (duplicate_tx, duplicate_rx) = mpsc::unbounded();
         let duplicate = foreground_task(
