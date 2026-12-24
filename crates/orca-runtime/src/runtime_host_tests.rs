@@ -13527,6 +13527,53 @@ fn recorded_restart_adopts_and_stops_registry_only_running_main_session_once() {
 }
 
 #[test]
+fn a_recovered_outcome_leaves_a_task_that_already_ended_alone() {
+    let registry = TaskRegistry::new("recovered-outcome".to_string());
+    let outcome = |status| DurableTypedProviderOutcome {
+        status,
+        response: None,
+        error: None,
+        usage: None,
+        operation_terminal: None,
+        completed_at_ms: 1,
+    };
+    for (status, update) in [
+        (
+            TaskStatus::Completed,
+            MainSessionTerminalUpdate::Completed {
+                result: "success".into(),
+            },
+        ),
+        (
+            TaskStatus::Failed,
+            MainSessionTerminalUpdate::Failed {
+                error: "provider failed".into(),
+            },
+        ),
+    ] {
+        let task = registry.create_main_session("turn whose reply waited".into());
+        // The restart came before the outcome reached the task ...
+        refresh_recovered_task_mirror(&registry, &task.id, &outcome(status), false)
+            .expect("end the task");
+        assert_eq!(registry.get(&task.id).unwrap().status, status);
+
+        // ... or after it, while the reply still waited for the turn in front.
+        let task = registry.create_main_session("turn whose reply waited".into());
+        registry
+            .apply_main_session_terminal_update(&task.id, update, None)
+            .expect("end the task before the restart");
+        let ended = registry.get(&task.id).unwrap();
+        refresh_recovered_task_mirror(&registry, &task.id, &outcome(status), false)
+            .expect("a task that already ended needs no refresh");
+        let after = registry.get(&task.id).unwrap();
+        assert_eq!(
+            (after.status, after.result, after.error, after.completed_at_ms),
+            (ended.status, ended.result, ended.error, ended.completed_at_ms)
+        );
+    }
+}
+
+#[test]
 fn recorded_restart_does_not_reconcile_active_approval_failed_or_rich_tasks() {
     let _env = crate::history::lock_test_env();
     let home = tempfile::tempdir().expect("create isolated ORCA_HOME");

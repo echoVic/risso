@@ -10149,10 +10149,29 @@ fn mirror_recovered_typed_provider_outcome(
     outcome: &DurableTypedProviderOutcome,
     committed_user_cancel: bool,
 ) {
-    let result = if committed_user_cancel {
+    if let Err(error) =
+        refresh_recovered_task_mirror(task_registry, task_id, outcome, committed_user_cancel)
+    {
+        eprintln!("risso: recovered typed provider outcome could not refresh task mirror: {error}");
+    }
+}
+
+fn refresh_recovered_task_mirror(
+    task_registry: &TaskRegistry,
+    task_id: &str,
+    outcome: &DurableTypedProviderOutcome,
+    committed_user_cancel: bool,
+) -> Result<(), String> {
+    // A reply can wait for the turn in front after its task has ended, so a
+    // restart in between finds a task with nothing left to add.
+    let ended = task_registry
+        .get(task_id)
+        .is_some_and(|task| !task.status.is_active());
+    if committed_user_cancel {
         task_registry.stop_with_usage(task_id, "cancelled".to_string(), outcome.usage)
     } else {
         match outcome.status {
+            TaskStatus::Completed | TaskStatus::Blocked | TaskStatus::Failed if ended => Ok(()),
             TaskStatus::Completed => task_registry
                 .apply_main_session_terminal_update(
                     task_id,
@@ -10212,9 +10231,6 @@ fn mirror_recovered_typed_provider_outcome(
             | TaskStatus::Paused
             | TaskStatus::Stopping => Err("recovered provider outcome is not terminal".to_string()),
         }
-    };
-    if let Err(error) = result {
-        eprintln!("risso: recovered typed provider outcome could not refresh task mirror: {error}");
     }
 }
 
