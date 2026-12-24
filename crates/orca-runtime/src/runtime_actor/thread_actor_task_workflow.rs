@@ -985,18 +985,8 @@ impl ThreadActor {
             })?;
             pending.stage = TypedProviderCompletionStage::Terminal;
         }
-        if let Some(reply) = pending.reply.as_ref() {
-            let Some(state) = self.state.as_mut() else {
-                self.deferred_provider_replies.push_back(pending.clone());
-                return Ok(());
-            };
-            journal_background_provider_reply(
-                &mut state.thread,
-                &mut state.events,
-                self.resident_surface.coordinator.state().snapshot(),
-                reply,
-            )?;
-            pending.reply = None;
+        if pending.stage == TypedProviderCompletionStage::History {
+            return self.journal_typed_provider_reply(pending);
         }
         if let Some(prepared) = pending.background_approval.take() {
             self.resident_surface.interactions.insert(
@@ -1019,6 +1009,7 @@ impl ThreadActor {
                 pending.shutdown_reason.as_ref(),
                 false,
             );
+            Self::clear_mirrored_provider_outcome(&pending.typed);
             return Ok(());
         }
         if self.resident_surface.coordinator.has_incomplete_batch()
@@ -1113,6 +1104,32 @@ impl ThreadActor {
                 surface::OperationTerminal::Cancelled { .. }
             ),
         );
+        pending.stage = TypedProviderCompletionStage::History;
+        if pending.reply.is_some() && self.state.is_none() {
+            self.deferred_provider_replies.push_back(pending.clone());
+            return Ok(());
+        }
+        self.journal_typed_provider_reply(pending)
+    }
+
+    fn journal_typed_provider_reply(
+        &mut self,
+        pending: &mut PendingTypedProviderCompletion,
+    ) -> Result<(), RuntimeHostError> {
+        if let Some(reply) = pending.reply.as_ref() {
+            let Some(state) = self.state.as_mut() else {
+                self.deferred_provider_replies.push_back(pending.clone());
+                return Ok(());
+            };
+            journal_background_provider_reply(
+                &mut state.thread,
+                &mut state.events,
+                self.resident_surface.coordinator.state().snapshot(),
+                reply,
+            )?;
+            pending.reply = None;
+        }
+        Self::clear_mirrored_provider_outcome(&pending.typed);
         Ok(())
     }
 
@@ -1239,6 +1256,9 @@ impl ThreadActor {
                 );
             }
         }
+    }
+
+    fn clear_mirrored_provider_outcome(typed: &TypedProviderBackground) {
         if let Err(error) = typed
             .task_registry
             .clear_typed_provider_outcome(typed.task_id.as_str())

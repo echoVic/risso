@@ -9324,7 +9324,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
     let attachment = fresh_surface_attachment(&surface);
     let release = ReleaseMarker(cwd.path().join("release-provider"));
     let prompt = match mode {
-        "completed" | "completed-projected" | "cancelled-ready" => {
+        "completed" | "completed-projected" | "completed-terminal" | "cancelled-ready" => {
             format!("mock_stream_release_marker {}", release.0.display())
         }
         "approval"
@@ -9430,7 +9430,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         .task_id
         .clone()
         .expect("durable provider outcome owns a task");
-    let foreground_hold = if mode == "completed-projected" {
+    let foreground_hold = if matches!(mode, "completed-projected" | "completed-terminal") {
         let foreground = ReleaseMarker(cwd.path().join("hold-foreground"));
         let prompt = format!("mock_stream_release_marker {}", foreground.0.display());
         let (_, fence) = admit_surface_turn(&surface, &attachment, &prompt);
@@ -9439,7 +9439,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
     } else {
         None
     };
-    let expected_status = if matches!(mode, "completed" | "completed-projected" | "cancelled-ready") {
+    let expected_status = if matches!(mode, "completed" | "completed-projected" | "completed-terminal" | "cancelled-ready") {
         TaskStatus::Completed
     } else {
         TaskStatus::ApprovalRequired
@@ -9478,18 +9478,26 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
             let view = fresh_surface_attachment_with_capabilities(
                 &surface, BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
             );
-            let projected = !view.baseline.snapshot.background_reply_items.is_empty();
+            let snapshot = &view.baseline.snapshot;
+            let projected = !snapshot.background_reply_items.is_empty();
+            let terminal = snapshot.operation_history.iter().any(|operation| {
+                operation.operation_id == reserved.operation_id && operation.terminal.is_some()
+            });
             detach_surface_attachment(&surface, &view);
-            if projected {
+            if projected && (mode != "completed-terminal" || terminal) {
                 break;
             }
-            assert!(Instant::now() < deadline, "the reply did not reach the surface");
+            assert!(Instant::now() < deadline, "{mode} did not complete while the foreground turn still held its state");
             std::thread::yield_now();
         }
         let transcript = SessionStore::new().load_session(thread.thread_id()).unwrap();
         assert!(!transcript.messages.iter().any(|message| {
             message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
         }));
+        if mode == "completed-terminal" {
+            assert_eq!(thread.task_registry().get(task_id.as_str()).unwrap().status, TaskStatus::Completed);
+            assert!(thread.task_registry().typed_provider_outcome(task_id.as_str()).is_some(), "durable reply must survive the terminal until history has it");
+        }
         let checkpoint = crate::saved_view::read_saved_messages(&transcript.path)
             .unwrap()
             .into_iter()
@@ -9705,7 +9713,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
     let cwd = tempfile::tempdir().unwrap();
     // Reopen the completed fixtures in their original workspace so a new
     // cwd system-prompt update does not add a message after the prompt.
-    let recovery_cwd = if matches!(mode, "completed" | "completed-projected") {
+    let recovery_cwd = if matches!(mode, "completed" | "completed-projected" | "completed-terminal") {
         PathBuf::from(SessionStore::new().load_session(&thread_id).unwrap().meta.cwd)
     } else {
         cwd.path().to_path_buf()
@@ -9798,7 +9806,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
             assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
             assert_background_cancel_race_reply(&snapshot, &thread);
         }
-        "completed" | "completed-projected" => {
+        "completed" | "completed-projected" | "completed-terminal" => {
             assert!(snapshot.background_operations.is_empty());
             assert!(matches!(
                 operation.terminal.as_ref().map(|record| &record.terminal),
@@ -9825,7 +9833,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
             let position = transcript.messages.iter().position(|message| {
                 message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
             }).unwrap();
-            if mode == "completed-projected" {
+            if matches!(mode, "completed-projected" | "completed-terminal") {
                 let context = &transcript.messages[position - 1];
                 assert!(context.background_reply_prompt().is_some());
                 assert!(transcript.messages[..position - 1].iter().any(|message| {
@@ -10152,6 +10160,7 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
     for mode in [
         "completed",
         "completed-projected",
+        "completed-terminal",
         "cancelled-ready",
         "approval",
         "approval-finalizing",
@@ -10164,7 +10173,7 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
         "approval-refused",
         "approval-invalid",
     ] {
-        let phases: &[_] = if matches!(mode, "completed" | "completed-projected") {
+        let phases: &[_] = if matches!(mode, "completed" | "completed-projected" | "completed-terminal") {
             &["seed", "recover", "recover"]
         } else {
             &["seed", "recover"]

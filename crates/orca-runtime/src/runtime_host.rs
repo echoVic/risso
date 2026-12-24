@@ -9379,13 +9379,40 @@ fn reconcile_durable_provider_outcomes_on_start(
             // intact projected reply use the original provider payload.
             let reply =
                 projected_kept_background_reply(snapshot, &response.identity).unwrap_or(response);
-            Some((position, reply))
+            Some((position, task, reply))
         })
         .collect::<Vec<_>>();
-    projected.sort_by_key(|(position, _)| *position);
-    for (_, reply) in &projected {
-        if let Some(reply) = background_provider_reply(Some(reply)) {
+    projected.sort_by_key(|(position, _, _)| *position);
+    for (_, task, reply) in projected {
+        if let Some(reply) = background_provider_reply(Some(&reply)) {
             journal_background_provider_reply(thread, &mut events, snapshot, reply)?;
+            if let Some(operation) = task.parent_operation.as_ref().and_then(|id| {
+                snapshot
+                    .operation_history
+                    .iter()
+                    .find(|operation| &operation.operation_id == id)
+            }) && let Some(terminal) = operation.terminal.as_ref()
+            {
+                if let Some(outcome) = task_registry.typed_provider_outcome(task.task_id.as_str()) {
+                    mirror_recovered_typed_provider_outcome(
+                        &task_registry,
+                        task.task_id.as_str(),
+                        &outcome,
+                        matches!(
+                            terminal.terminal,
+                            surface::OperationTerminal::Cancelled { .. }
+                        ),
+                    );
+                }
+                task_registry
+                    .clear_typed_provider_outcome(task.task_id.as_str())
+                    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "failed to clear recovered typed provider outcome for {}: {error}",
+                            task.task_id.as_str()
+                        ),
+                    })?;
+            }
         }
     }
     let mcp_registry = thread.session().mcp_registry().clone();
@@ -16963,6 +16990,7 @@ impl ScheduledBackgroundRetry for PendingTypedProviderPreparation {
 enum TypedProviderCompletionStage {
     Completion,
     Terminal,
+    History,
 }
 
 #[derive(Clone)]
