@@ -2861,7 +2861,7 @@ impl RuntimeThreadStartRequest {
         self
     }
 
-    fn start(self) -> io::Result<RuntimeThread> {
+    fn start(self, defer_resume_writes: bool) -> io::Result<RuntimeThread> {
         let inherited_conversation = self.inherited_conversation;
         // The servers connect in the background. A turn waits, before its
         // first model request, only for those still connecting.
@@ -2878,6 +2878,7 @@ impl RuntimeThreadStartRequest {
             mcp_registry,
             self.prepared_record_meta,
             self.prepared_runtime_thread_id,
+            defer_resume_writes,
         )?;
         if let Some(mut conversation) = inherited_conversation {
             // Preserve the inherited provider-cache prefix unless it advertises
@@ -2957,7 +2958,6 @@ impl RuntimeThreadStartRequest {
                     owner_lease,
                     persistence: PreparedSurfacePersistence::EphemeralAttached,
                 }),
-                resume_scope_replacement: None,
             });
         }
         if let Some(close_after) = self.ephemeral_one_shot {
@@ -2993,7 +2993,6 @@ impl RuntimeThreadStartRequest {
                         close_after,
                     },
                 }),
-                resume_scope_replacement: None,
             });
         }
         let (thread_id, path) = match self.config.history_mode.clone() {
@@ -3109,7 +3108,6 @@ impl RuntimeThreadStartRequest {
                 return Ok(PreparedRuntimeThreadStart {
                     request: self,
                     surface_owner: None,
-                    resume_scope_replacement: None,
                 });
             }
         };
@@ -3117,7 +3115,6 @@ impl RuntimeThreadStartRequest {
             return Ok(PreparedRuntimeThreadStart {
                 request: self,
                 surface_owner: None,
-                resume_scope_replacement: None,
             });
         };
         let surface_thread_id = surface::SurfaceThreadId::try_from_bytes(*raw_thread_id.as_bytes())
@@ -3152,9 +3149,11 @@ impl RuntimeThreadStartRequest {
                 thread_id,
                 surface_thread_id,
                 owner_lease,
-                persistence: PreparedSurfacePersistence::Recorded { path },
+                persistence: PreparedSurfacePersistence::Recorded {
+                    path,
+                    resume_scope_replacement,
+                },
             }),
-            resume_scope_replacement,
         })
     }
 }
@@ -3162,7 +3161,6 @@ impl RuntimeThreadStartRequest {
 struct PreparedRuntimeThreadStart {
     request: RuntimeThreadStartRequest,
     surface_owner: Option<PreparedSurfaceOwner>,
-    resume_scope_replacement: Option<ResumeScopeReplacement>,
 }
 
 struct ResumeScopeReplacement {
@@ -3180,6 +3178,7 @@ struct PreparedSurfaceOwner {
 enum PreparedSurfacePersistence {
     Recorded {
         path: std::path::PathBuf,
+        resume_scope_replacement: Option<ResumeScopeReplacement>,
     },
     EphemeralNonCataloguedOneShot {
         close_after: surface::FirstOperationCompletionPolicy,
@@ -6511,7 +6510,6 @@ fn prepare_and_start_runtime_thread(
     let PreparedRuntimeThreadStart {
         request,
         surface_owner,
-        resume_scope_replacement,
     } = request.prepare()?;
     let actor_title = request.title.clone();
     let parent_thread_id = request.parent_thread_id.clone();
@@ -6523,11 +6521,16 @@ fn prepare_and_start_runtime_thread(
     let actor_config = request.config.clone();
     let mcp_registry_owned = request.mcp_registry.is_none();
     let scheduled_run = request.scheduled_run.clone();
-    let thread = request
-        .start()
-        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+    let defer_resume_writes = surface_owner.is_some()
+        && matches!(
+            actor_config.history_mode,
+            HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. }
+        );
+    let thread = request.start(defer_resume_writes).map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
             message: error.to_string(),
-        })?;
+        }
+    })?;
     if let Some(run) = scheduled_run {
         thread.thread_extensions().insert(run);
     }
@@ -6547,27 +6550,6 @@ fn prepare_and_start_runtime_thread(
             })
     }) {
         thread.session().mcp_registry().wait_for_startup(&|| false);
-    }
-    if let Some(replacement) = resume_scope_replacement {
-        let owner = surface_owner
-            .as_ref()
-            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
-                message: "replacement runtime scope requires a durable surface owner".to_string(),
-            })?;
-        SessionStore::new()
-            .update_thread_metadata(
-                &owner.thread_id,
-                ThreadMetadataPatch {
-                    runtime_workspace_roots: Some(replacement.runtime_workspace_roots),
-                    additional_working_directories: Some(
-                        replacement.additional_working_directories,
-                    ),
-                    ..ThreadMetadataPatch::default()
-                },
-            )
-            .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                message: format!("failed to persist replacement runtime scope: {error}"),
-            })?;
     }
     Ok(PreparedStartedRuntimeThread {
         thread,
@@ -12215,7 +12197,11 @@ fn bootstrap_recorded_surface(
     surface_owner: PreparedSurfaceOwner,
     surface_hub_config: surface::SurfaceHubConfig,
 ) -> Result<(surface::RuntimeSurfaceHandle, ResidentSurfaceState), RuntimeHostError> {
-    let PreparedSurfacePersistence::Recorded { path } = surface_owner.persistence else {
+    let PreparedSurfacePersistence::Recorded {
+        path,
+        resume_scope_replacement,
+    } = surface_owner.persistence
+    else {
         unreachable!("recorded surface bootstrap received ephemeral persistence")
     };
     let materialized_path = thread.session().surface_commit_path().ok_or_else(|| {
@@ -12283,6 +12269,28 @@ fn bootstrap_recorded_surface(
     .map_err(|error| RuntimeHostError::ThreadStartFailed {
         message: format!("failed to recover typed runtime surface: {error:?}"),
     })?;
+    thread
+        .session_mut()
+        .finish_runtime_resume()
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to reopen history: {error}"),
+        })?;
+    if let Some(replacement) = resume_scope_replacement {
+        SessionStore::new()
+            .update_thread_metadata(
+                &surface_owner.thread_id,
+                ThreadMetadataPatch {
+                    runtime_workspace_roots: Some(replacement.runtime_workspace_roots),
+                    additional_working_directories: Some(
+                        replacement.additional_working_directories,
+                    ),
+                    ..ThreadMetadataPatch::default()
+                },
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to persist replacement runtime scope: {error}"),
+            })?;
+    }
     reconcile_foreground_history_on_start(thread, &coordinator)?;
     let mut cold_recovery_owners = HashMap::new();
     let mut cold_recovery_permission_owners = HashMap::new();

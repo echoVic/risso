@@ -783,7 +783,44 @@ impl<'owner> RuntimeCommitCoordinator<'owner, JsonlSurfaceCommitLedger> {
             let permit_count = coordinator.issued_permits.len();
             coordinator.incomplete = Some(batch.clone());
             coordinator.recovered_prepared = Some(batch.clone());
-            if coordinator.retry_incomplete_batch().is_err() {
+            if let Err(error) = coordinator.retry_incomplete_batch() {
+                let refused = match &error {
+                    SurfaceCommitError::OversizedBatch
+                    | SurfaceCommitError::InvalidBatch(_)
+                    | SurfaceCommitError::StalePublisherPermit
+                    | SurfaceCommitError::CursorRangeAlreadyConsumed => true,
+                    SurfaceCommitError::StaleOwnerEpoch => {
+                        !coordinator.authorizes_batch_owner_epoch(&batch)
+                            && coordinator
+                                .owner_lease
+                                .lease()
+                                .authorizes_thread(&coordinator.state.snapshot().thread.thread_id)
+                    }
+                    SurfaceCommitError::Ledger(error) => match error {
+                        SurfaceLedgerError::CommitIdentityConflict => true,
+                        SurfaceLedgerError::AppendFailed
+                        | SurfaceLedgerError::PartialAppend
+                        | SurfaceLedgerError::CheckpointFailed
+                        | SurfaceLedgerError::CheckpointIo(_) => false,
+                    },
+                    SurfaceCommitError::Settlement(_)
+                    | SurfaceCommitError::ProjectionPending { .. } => false,
+                };
+                if !refused {
+                    return Err(match error {
+                        SurfaceCommitError::Ledger(SurfaceLedgerError::CheckpointFailed) => {
+                            coordinator.ledger.take_checkpoint_write_error().map_or(
+                                error,
+                                |cause| {
+                                    SurfaceCommitError::Ledger(SurfaceLedgerError::CheckpointIo(
+                                        cause,
+                                    ))
+                                },
+                            )
+                        }
+                        _ => error,
+                    });
+                }
                 if coordinator
                     .ledger
                     .drop_prepared_on_cold_open()
@@ -4914,16 +4951,7 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
         ) {
             return Err(SurfaceCommitError::OversizedBatch);
         }
-        let batch_owner_epoch = match &batch.commit_class {
-            CommitClass::Recorded {
-                thread_owner_epoch, ..
-            } => Some(thread_owner_epoch),
-            CommitClass::Ephemeral { .. } => None,
-        };
-        if batch_owner_epoch.is_some_and(|epoch| {
-            epoch != &self.owner_epoch
-                && !self.recovered_prepared_authorizes_owner_transition(batch, epoch)
-        }) {
+        if !self.authorizes_batch_owner_epoch(batch) {
             return Err(SurfaceCommitError::StaleOwnerEpoch);
         }
         match &self.incomplete {
@@ -5022,6 +5050,19 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
             }
         }
         Ok(SurfaceCommitApplied { receipt })
+    }
+
+    fn authorizes_batch_owner_epoch(&self, batch: &SurfaceCommitBatch) -> bool {
+        match &batch.commit_class {
+            CommitClass::Recorded {
+                thread_owner_epoch, ..
+            } => {
+                *thread_owner_epoch == self.owner_epoch
+                    || self
+                        .recovered_prepared_authorizes_owner_transition(batch, thread_owner_epoch)
+            }
+            CommitClass::Ephemeral { .. } => true,
+        }
     }
 
     fn recovered_prepared_authorizes_owner_transition(

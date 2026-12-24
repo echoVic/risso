@@ -72,6 +72,7 @@ pub enum SurfaceLedgerError {
     AppendFailed,
     PartialAppend,
     CheckpointFailed,
+    CheckpointIo(String),
     CommitIdentityConflict,
 }
 
@@ -3033,6 +3034,8 @@ pub struct JsonlSurfaceCommitLedger {
     cursor_template: SurfaceCursor,
     store: JsonlThreadStore,
     commit_index: Result<SurfaceCommitIndex, SurfaceLedgerError>,
+    // Live callers retry CheckpointFailed. Cold open also reports the I/O cause.
+    checkpoint_write_error: Option<std::io::Error>,
 }
 
 #[derive(Clone)]
@@ -3197,16 +3200,21 @@ pub(crate) fn saved_tool_diffs(
 #[derive(PartialEq, Eq)]
 struct PreparedSurfaceLine {
     bytes: Range<u64>,
-    digest: Sha256Digest,
     commit_id: Option<SurfaceCommitId>,
     kind: &'static str,
+}
+
+#[derive(PartialEq, Eq)]
+struct IndexedPreparedSurfaceLine {
+    line: PreparedSurfaceLine,
+    digest: Sha256Digest,
 }
 
 #[derive(Default)]
 struct SurfaceCommitIndex {
     ordered: Vec<IndexedSurfaceCommit>,
     by_id: BTreeMap<SurfaceCommitId, usize>,
-    prepared: Option<PreparedSurfaceLine>,
+    prepared: Option<IndexedPreparedSurfaceLine>,
     snapshot: Option<Result<crate::thread_store::SessionRecordSnapshot, SurfaceLedgerError>>,
 }
 
@@ -3230,6 +3238,7 @@ impl SurfaceCommitIndex {
         let mut records = snapshot
             .records(crate::thread_store::HydrateImages::NotToolMessages)
             .map_err(JsonlSurfaceCommitLedger::io_error)?;
+        let mut pending = None;
         while let Some(record) = records.next() {
             match record.map_err(JsonlSurfaceCommitLedger::io_error)? {
                 SessionRecord::SurfaceCommitPrepared {
@@ -3267,10 +3276,15 @@ impl SurfaceCommitIndex {
                     } else {
                         None
                     };
-                    index.note_prepared(&records, records.line_bytes(), id, kind)?;
+                    Self::note_prepared(&mut pending, records.current_line_range(), id, kind)?;
                 }
                 SessionRecord::MalformedSurfacePrepare(line) => {
-                    index.note_prepared(&records, &line, None, "Unknown")?;
+                    Self::note_prepared(
+                        &mut pending,
+                        records.line_range(line.len()),
+                        None,
+                        "Unknown",
+                    )?;
                 }
                 SessionRecord::SurfaceCommitCommitted {
                     commit_id,
@@ -3281,11 +3295,10 @@ impl SurfaceCommitIndex {
                 } => {
                     let id = serde_json::from_value(serde_json::Value::String(commit_id))
                         .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)?;
-                    if let Some(prepared) = &index.prepared {
+                    if let Some(prepared) = pending.take() {
                         if prepared.commit_id.as_ref() != Some(&id) {
                             return Err(SurfaceLedgerError::CommitIdentityConflict);
                         }
-                        index.prepared = None;
                     }
                     let entry = index
                         .get_mut(&id)
@@ -3304,23 +3317,30 @@ impl SurfaceCommitIndex {
             }
         }
         drop(records);
+        if let Some(prepared) = pending {
+            let bytes = snapshot
+                .read_range(prepared.bytes.clone())
+                .map_err(JsonlSurfaceCommitLedger::io_error)?;
+            index.prepared = Some(IndexedPreparedSurfaceLine {
+                line: prepared,
+                digest: Sha256Digest::digest(bytes),
+            });
+        }
         index.snapshot = Some(Ok(snapshot));
         Ok(index)
     }
 
     fn note_prepared(
-        &mut self,
-        records: &crate::thread_store::SessionRecords,
-        line: &[u8],
+        pending: &mut Option<PreparedSurfaceLine>,
+        bytes: Range<u64>,
         commit_id: Option<SurfaceCommitId>,
         kind: &'static str,
     ) -> Result<(), SurfaceLedgerError> {
-        if self.prepared.is_some() {
+        if pending.is_some() {
             return Err(SurfaceLedgerError::CommitIdentityConflict);
         }
-        self.prepared = Some(PreparedSurfaceLine {
-            bytes: records.line_range(line.len()),
-            digest: Sha256Digest::digest(line),
+        *pending = Some(PreparedSurfaceLine {
+            bytes,
             commit_id,
             kind,
         });
@@ -3605,11 +3625,18 @@ impl JsonlSurfaceCommitLedger {
             cursor_template,
             store,
             commit_index,
+            checkpoint_write_error: None,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn take_checkpoint_write_error(&mut self) -> Option<String> {
+        self.checkpoint_write_error
+            .take()
+            .map(|error| error.to_string())
     }
 
     #[cfg(test)]
@@ -3705,6 +3732,15 @@ impl JsonlSurfaceCommitLedger {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_terminal_checkpoint_failure_once(path: impl Into<PathBuf>) {
+        PENDING_TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .insert(path.into(), 1);
     }
 
     #[cfg(test)]
@@ -4852,7 +4888,7 @@ impl JsonlSurfaceCommitLedger {
         }))
     }
 
-    /// Returns true if a checkpoint reported failure after writing its receipt.
+    /// Returns true if the recheck finds a receipt for this batch.
     pub(crate) fn drop_prepared_on_cold_open(&mut self) -> Result<bool, SurfaceLedgerError> {
         let _lock = crate::thread_store::acquire_file_lock(&self.path).map_err(Self::io_error)?;
         let prepared = self
@@ -4869,6 +4905,7 @@ impl JsonlSurfaceCommitLedger {
         if index.prepared.as_ref() != Some(&prepared) {
             if index.prepared.is_none()
                 && prepared
+                    .line
                     .commit_id
                     .as_ref()
                     .and_then(|id| index.get(id))
@@ -4880,6 +4917,7 @@ impl JsonlSurfaceCommitLedger {
             return Err(SurfaceLedgerError::CommitIdentityConflict);
         }
         drop(index);
+        let prepared = prepared.line;
         crate::thread_store::remove_record_unlocked(&self.path, prepared.bytes)
             .map_err(Self::io_error)?;
         self.commit_index = Ok(SurfaceCommitIndex::load(&self.path)?);
@@ -5050,6 +5088,7 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
     }
 
     fn checkpoint(&mut self, receipt: &SurfaceBatchReceipt) -> Result<(), SurfaceLedgerError> {
+        self.checkpoint_write_error = None;
         let SurfaceBatchReceipt::Recorded(receipt) = receipt else {
             return Err(SurfaceLedgerError::CommitIdentityConflict);
         };
@@ -5058,9 +5097,18 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         {
             return Ok(());
         }
-        #[cfg(test)]
-        if self.take_pending_terminal_checkpoint_failure() {
-            return Err(SurfaceLedgerError::CheckpointFailed);
+        let index = self.commit_index.as_ref().map_err(Clone::clone)?;
+        let Some(indexed) = index.get(&receipt.commit_id) else {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        };
+        if !indexed.header.matches_receipt(
+            receipt.event_count,
+            receipt.batch_digest.as_bytes(),
+            receipt.cursor_after.next_seq.get(),
+            receipt.durable_revision.get(),
+        ) || indexed.header.cursor_after != receipt.cursor_after
+        {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
         }
         #[cfg(test)]
         if self.take_admission_checkpoint_failure() {
@@ -5094,8 +5142,8 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         if self.take_background_approval_resume_checkpoint_failure() {
             return Err(SurfaceLedgerError::CheckpointFailed);
         }
-        self.store
-            .append_surface_commit_committed(
+        let write_checkpoint = || {
+            self.store.append_surface_commit_committed(
                 &self.path,
                 Self::id_string(&receipt.commit_id),
                 receipt.event_count,
@@ -5103,20 +5151,23 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
                 receipt.cursor_after.next_seq.get(),
                 receipt.durable_revision.get(),
             )
-            .map_err(|_| SurfaceLedgerError::CheckpointFailed)?;
-        let index = self
-            .commit_index
-            .as_mut()
-            .map_err(|_| SurfaceLedgerError::CheckpointFailed)?;
-        let Some(indexed) = index.get_mut(&receipt.commit_id) else {
-            return Err(SurfaceLedgerError::CommitIdentityConflict);
         };
-        if indexed.header.batch_digest != receipt.batch_digest
-            || indexed.header.event_count != receipt.event_count
-            || indexed.header.cursor_after != receipt.cursor_after
-        {
-            return Err(SurfaceLedgerError::CommitIdentityConflict);
-        }
+        #[cfg(test)]
+        let result = if self.take_pending_terminal_checkpoint_failure() {
+            Err(std::io::Error::other("injected checkpoint write failure"))
+        } else {
+            write_checkpoint()
+        };
+        #[cfg(not(test))]
+        let result = write_checkpoint();
+        result.map_err(|error| {
+            self.checkpoint_write_error = Some(error);
+            SurfaceLedgerError::CheckpointFailed
+        })?;
+        let index = self.commit_index.as_mut().expect("validated commit index");
+        let indexed = index
+            .get_mut(&receipt.commit_id)
+            .expect("validated receipt");
         indexed.committed = true;
         index.prepared = None;
         index.snapshot = Some(

@@ -60,6 +60,35 @@ impl SessionRecordSnapshot {
     pub fn records(&self, images: HydrateImages) -> io::Result<SessionRecords> {
         SessionRecords::from_snapshot(self, None, images)
     }
+
+    fn is_compressed(&self) -> bool {
+        super::retention::original_path(&self.path)
+            .as_deref()
+            .unwrap_or(&self.path)
+            .extension()
+            .and_then(|value| value.to_str())
+            == Some("zst")
+    }
+
+    pub(crate) fn read_range(&self, range: Range<u64>) -> io::Result<Vec<u8>> {
+        let compressed = self.is_compressed();
+        let offset = if compressed { 0 } else { range.start };
+        let reader = SnapshotReader {
+            file: Arc::clone(&self.file),
+            offset,
+        }
+        .take(self.encoded_bytes.saturating_sub(offset));
+        let mut bytes = vec![0; (range.end - range.start) as usize];
+        if compressed {
+            let mut decoder = zstd::stream::read::Decoder::new(reader)?;
+            io::copy(&mut (&mut decoder).take(range.start), &mut io::sink())?;
+            decoder.read_exact(&mut bytes)?;
+        } else {
+            let mut reader = reader;
+            reader.read_exact(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
 }
 
 struct SnapshotReader {
@@ -207,12 +236,7 @@ impl SessionRecords {
             offset: 0,
         }
         .take(snapshot.encoded_bytes);
-        let compressed = super::retention::original_path(path)
-            .as_deref()
-            .unwrap_or(path)
-            .extension()
-            .and_then(|s| s.to_str())
-            == Some("zst");
+        let compressed = snapshot.is_compressed();
         let reader: Box<dyn BufRead> = if compressed {
             let decoder = zstd::stream::read::Decoder::new(file)?;
             Box::new(BufReader::new(decoder))
@@ -253,8 +277,8 @@ impl SessionRecords {
             .trim_end_matches(['\r', '\n'])
     }
 
-    pub(crate) fn line_bytes(&self) -> &[u8] {
-        &self.line
+    pub(crate) fn current_line_range(&self) -> Range<u64> {
+        self.line_range(self.line.len())
     }
 
     pub(crate) fn line_range(&self, length: usize) -> Range<u64> {

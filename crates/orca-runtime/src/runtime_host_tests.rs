@@ -251,7 +251,7 @@ fn attached_side_prompt_does_not_inherit_the_parents_computer_advertisement() {
     inherited.add_user("keep inherited user context".to_string());
     let mut side = RuntimeThreadStartRequest::new(config, "side")
         .with_attached_side_context("parent", inherited)
-        .start()
+        .start(false)
         .expect("side thread");
     let conversation = side.session_mut().conversation_mut();
     let prompt = conversation.messages[0]
@@ -341,7 +341,7 @@ fn attached_side_first_request_preserves_the_parent_prompt_without_computer() {
         let request = RuntimeThreadStartRequest::new(config, "side")
             .with_attached_side_context("parent", inherited);
         let side_config = request.config.clone();
-        let mut side = request.start().unwrap();
+        let mut side = request.start(false).unwrap();
         assert_eq!(
             side.run_turn_to_writer(
                 &side_config,
@@ -1993,10 +1993,12 @@ fn a_cut_between_surface_and_history_keeps_the_foreground_response_and_result() 
     let _home = crate::history::redirect_test_orca_home(home.path());
     let cwd = tempfile::tempdir().unwrap();
     let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
-    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
-    cut_transcript_turn(&thread, "read fixture.txt").unwrap();
     let thread_id = thread.thread_id().to_string();
     let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    crate::thread_store::SessionWriter::append_to_existing(path.clone()).unwrap()
+        .append_usage(UsageTotals { input_tokens: 100, ..UsageTotals::default() }).unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    cut_transcript_turn(&thread, "read fixture.txt").unwrap();
     host.shutdown().unwrap();
     let whole = fs::read(&path).unwrap();
     let mut tested = 0;
@@ -2013,9 +2015,30 @@ fn a_cut_between_surface_and_history_keeps_the_foreground_response_and_result() 
             continue;
         }
         tested += 1;
-        fs::write(&path, &whole[..offset + line.len()]).unwrap();
+        let cut = &whole[..offset + line.len()];
+        fs::write(&path, cut).unwrap();
+        let failed_checkpoint_id = if completed {
+            surface::JsonlSurfaceCommitLedger::inject_pending_terminal_checkpoint_failure_once(path.clone());
+            let host = RuntimeHost::start().unwrap();
+            let error = host.start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id.clone())),
+                "crash recovery",
+            ).expect_err("a failed recovery checkpoint must stop the open");
+            assert!(error.to_string().contains("injected checkpoint write failure"), "{error}");
+            assert!(fs::read(&path).unwrap() == cut, "failed recovery changed the cut transcript");
+            host.shutdown().unwrap();
+            surface::JsonlSurfaceCommitLedger::clear_terminal_checkpoint_failures(path.clone());
+            Some(record["commit_id"].clone())
+        } else {
+            None
+        };
         for reopen in 1..=2 {
             let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(thread_id.clone())).unwrap();
+            if let Some(id) = &failed_checkpoint_id {
+                assert!(crash_record_lines(&fs::read(&path).unwrap()).any(|(_, _, row)| {
+                    row["type"] == "runtime.surface_commit.committed" && &row["commit_id"] == id
+                }));
+            }
             let view = fresh_surface_attachment(&thread.surface());
             assert_eq!(view.baseline.snapshot.tools.len(), usize::from(!input_resolved));
             let model = thread.snapshot().unwrap();

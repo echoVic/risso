@@ -57,6 +57,7 @@ pub struct InteractiveSession {
     pub(crate) user_workflow_directory: Option<PathBuf>,
     conversation: Conversation,
     writer: Option<SessionWriter>,
+    deferred_resume_updates: Option<Vec<Message>>,
     session_id: Option<String>,
     completion_error: Option<String>,
     instructions: ProjectInstructions,
@@ -72,6 +73,16 @@ pub struct InteractiveSession {
     task_registry: TaskRegistry,
     last_manual_compaction: Option<ManualCompactionOutcome>,
     runtime_extensions: Option<std::sync::Arc<crate::extension::ExtensionData>>,
+}
+
+fn persist_resume_prompt_updates(writer: &mut SessionWriter, updates: &[Message]) {
+    for update in updates {
+        if let Err(error) = writer.append_message(update) {
+            eprintln!("risso: warning: history write failed: {error}");
+            writer.mark_degraded();
+            break;
+        }
+    }
 }
 
 pub(crate) struct InteractiveSessionRuntimeParts<'a> {
@@ -476,6 +487,7 @@ impl InteractiveSession {
             mcp_registry,
             prepared_record_meta,
             None,
+            false,
         )
     }
 
@@ -486,6 +498,7 @@ impl InteractiveSession {
         mcp_registry: McpRegistry,
         prepared_record_meta: Option<SessionMeta>,
         runtime_thread_id: Option<String>,
+        defer_resume_writes: bool,
     ) -> io::Result<Self> {
         crate::pricing::refresh::ensure_background_refresh(config.pricing_refresh);
         // Like build_run_config (also used by detached workers), install the
@@ -599,6 +612,7 @@ impl InteractiveSession {
             UsageTotals::default()
         };
         let mut session_id = None;
+        let mut deferred_resume_updates = None;
         let writer = match &config.history_mode {
             HistoryMode::Disabled => None,
             // Resume continues the original thread: keep its session id and
@@ -607,15 +621,18 @@ impl InteractiveSession {
             HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. } => match loaded_transcript {
                 Some(transcript) => {
                     let thread_session_id = transcript.meta.session_id.clone();
-                    match SessionWriter::append_to_existing(transcript.path) {
+                    let writer = if defer_resume_writes {
+                        SessionWriter::open_for_runtime_resume(transcript.path)
+                    } else {
+                        SessionWriter::append_to_existing(transcript.path)
+                    };
+                    match writer {
                         Ok(mut writer) => {
                             session_id = Some(thread_session_id);
-                            for update in &prompt_updates {
-                                if let Err(error) = writer.append_message(update) {
-                                    eprintln!("risso: warning: history write failed: {error}");
-                                    writer.mark_degraded();
-                                    break;
-                                }
+                            if defer_resume_writes {
+                                deferred_resume_updates = Some(prompt_updates);
+                            } else {
+                                persist_resume_prompt_updates(&mut writer, &prompt_updates);
                             }
                             Some(writer)
                         }
@@ -732,6 +749,7 @@ impl InteractiveSession {
             user_workflow_directory,
             conversation,
             writer,
+            deferred_resume_updates,
             session_id,
             completion_error: None,
             instructions,
@@ -781,6 +799,16 @@ impl InteractiveSession {
 
     pub fn writer_mut(&mut self) -> Option<&mut SessionWriter> {
         self.writer.as_mut()
+    }
+
+    pub(crate) fn finish_runtime_resume(&mut self) -> io::Result<()> {
+        if let (Some(writer), Some(updates)) =
+            (&mut self.writer, self.deferred_resume_updates.take())
+        {
+            writer.append_usage_baseline()?;
+            persist_resume_prompt_updates(writer, &updates);
+        }
+        Ok(())
     }
 
     /// Path of the live transcript, when this session is being recorded.

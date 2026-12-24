@@ -286,12 +286,32 @@ pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::R
         .truncate(false)
         .open(path)?;
     repair_incomplete_final_record(&mut file)?;
-    file.write_all(&line)?;
-    file.flush()?;
-    file.sync_data()?;
+    if matches!(record, SessionRecord::SurfaceCommitCommitted { .. }) {
+        let append_offset = file.stream_position()?;
+        if let Err(error) = append_and_sync(&mut file, &line) {
+            // A write can leave part of the receipt, and a failed sync can
+            // leave the whole receipt. Keep the prepared record retryable.
+            if let Err(rollback_error) = file.set_len(append_offset).and_then(|()| file.sync_data())
+            {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}. Could not roll back the checkpoint append. {rollback_error}"),
+                ));
+            }
+            return Err(error);
+        }
+    } else {
+        append_and_sync(&mut file, &line)?;
+    }
     #[cfg(not(test))]
     let _ = session_index::touch_path(path);
     Ok(())
+}
+
+fn append_and_sync(file: &mut File, line: &[u8]) -> io::Result<()> {
+    file.write_all(line)?;
+    file.flush()?;
+    file.sync_data()
 }
 
 /// Remove a verified JSONL record while the caller holds the append lock.
@@ -2685,6 +2705,14 @@ impl SessionWriter {
     }
 
     pub fn append_to_existing(path: PathBuf) -> io::Result<Self> {
+        Self::open_existing(path, true)
+    }
+
+    pub(crate) fn open_for_runtime_resume(path: PathBuf) -> io::Result<Self> {
+        Self::open_existing(path, false)
+    }
+
+    fn open_existing(path: PathBuf, append_baseline: bool) -> io::Result<Self> {
         if !path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -2700,13 +2728,18 @@ impl SessionWriter {
             let archived = path.starts_with(super::local::archive_dir());
             let _ = session_index::upsert_meta(&path, &meta, archived);
         }
-        append_usage_baseline(&path)?;
-        let event_sequence_cursor = read_transcript(&path)?.next_event_seq;
+        if append_baseline {
+            append_usage_baseline(&path)?;
+        }
+        let mut event_sequence_cursor = 0;
         let mut conversation_records = Vec::new();
         let mut session_id = None;
         for record in iter_records(&path, HydrateImages::NotToolMessages)? {
             match record? {
                 SessionRecord::Meta(meta) => session_id = Some(meta.session_id),
+                SessionRecord::EventSequenceReserved { next_seq } => {
+                    event_sequence_cursor = event_sequence_cursor.max(next_seq);
+                }
                 SessionRecord::Message {
                     id,
                     turn_id,
@@ -2733,6 +2766,10 @@ impl SessionWriter {
             turn_id: None,
             session_id,
         })
+    }
+
+    pub(crate) fn append_usage_baseline(&self) -> io::Result<()> {
+        append_usage_baseline(&self.path)
     }
 
     pub fn enter_turn(&mut self, turn_id: TurnId) {

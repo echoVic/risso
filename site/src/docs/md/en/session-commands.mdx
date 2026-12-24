@@ -33,8 +33,9 @@ through a specific persisted message. See
 ## What is durable
 
 A recorded conversation includes the model and tool history needed to resume.
-When reopening after a crash, Risso finishes an interrupted commit if it can.
-Otherwise it discards the unfinished batch. It also repairs an incomplete
+When reopening after a crash, Risso finishes a valid interrupted commit and
+discards an invalid unfinished batch. If writing the commit fails, Risso reports
+the error and keeps the batch for the next open. It also repairs an incomplete
 final record. A turn that was admitted before the crash but had
 yet to start ends, so you can send another message. Inspect any tool that
 started without a terminal result before issuing the same write, network
