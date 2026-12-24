@@ -525,6 +525,7 @@ impl Message {
         matches!(self, Self::System { pinned: false, .. })
             && !self.is_context_fragment_batch()
             && !self.is_system_prompt_update()
+            && self.background_reply_prompt().is_none()
     }
 
     pub fn pinned_system(content: String) -> Self {

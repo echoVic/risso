@@ -1728,7 +1728,7 @@ impl AppState {
         self.transcript.messages.splice(at..at, rows);
         self.transcript.message_revisions.splice(at..at, revisions);
         if inserted {
-            self.transcript.render_cache.clear();
+            self.transcript.render_cache.insert_rows(at, count);
         } else {
             self.transcript
                 .render_cache

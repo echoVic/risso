@@ -7067,6 +7067,81 @@ fn background_replies_from_separate_observers_follow_surface_order() {
 }
 
 #[test]
+fn two_background_landings_in_one_frame_keep_the_reading_line() {
+    use crate::surface_projection::BackgroundReply;
+    use orca_runtime::surface::SurfaceItemId;
+
+    let operation =
+        || SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    for first_lands_first in [true, false] {
+        let mut state = state();
+        let first = operation();
+        let second = operation();
+        state.push_message(ChatMessage::User("First question.".into()));
+        state.update(TuiEvent::BackgroundReplyHandoff(first.clone()));
+        state.push_message(ChatMessage::User("Second question.".into()));
+        let partial = (0..12)
+            .map(|n| format!("Second line {n}.\n\n"))
+            .collect::<String>();
+        state.update(TuiEvent::MessageDelta(partial.clone()));
+        state.update(TuiEvent::BackgroundReplyHandoff(second.clone()));
+        assert!(
+            state
+                .transcript
+                .handed_off_reply_revisions
+                .contains_key(&second)
+        );
+        state.push_message(ChatMessage::User("Third question.".into()));
+        state.update(TuiEvent::MessageDelta("Third reply starts.\n\n".into()));
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 5)).unwrap();
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        let mut top = |state: &mut AppState| {
+            terminal
+                .draw(|frame| crate::ui::render_live_messages(frame, frame.area(), state, &theme))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..70).map(|x| buffer[(x, 0)].symbol()).collect::<String>()
+        };
+        top(&mut state);
+        state.scroll_to_top();
+        for _ in 0..state.viewport.total_lines {
+            if top(&mut state).contains("Second line 3.") {
+                break;
+            }
+            state.scroll_down(1usize);
+        }
+        assert!(top(&mut state).contains("Second line 3."));
+        let landing = |operation, position, answer| {
+            TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+                operation,
+                id: SurfaceItemId::new(),
+                position,
+                label: None,
+                rows: vec![ChatMessage::Assistant(answer)],
+            }))
+        };
+        let first_answer = (0..20).map(|n| format!("First line {n}.\n\n")).collect();
+        let first_landing = landing(first, 1, first_answer);
+        let second_landing = landing(second, 2, format!("{partial}Second reply ends."));
+        let events = if first_lands_first {
+            [first_landing, second_landing]
+        } else {
+            [second_landing, first_landing]
+        };
+        for event in events {
+            state.update(event);
+        }
+        let line = top(&mut state);
+        assert!(
+            line.contains("Second line 3."),
+            "first reply landed first: {first_lands_first}, top: {line:?}"
+        );
+    }
+}
+
+#[test]
 fn handoff_removes_the_partial_reasoning_even_after_it_is_expanded() {
     check_expanded_handoff_reasoning(false);
 }

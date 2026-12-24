@@ -2551,9 +2551,17 @@ pub(crate) struct Delivered {
 }
 
 #[derive(Clone, Debug)]
+struct LiveBackgroundReply {
+    index: usize,
+    response: CompletedModelResponse,
+    context: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SessionWriter {
     path: PathBuf,
     conversation_records: Arc<Mutex<Vec<StoredConversationRecord>>>,
+    pending_background_replies: Arc<Mutex<Vec<LiveBackgroundReply>>>,
     event_sequence_cursor: Arc<Mutex<u64>>,
     degraded: Arc<AtomicBool>,
     turn_id: Option<TurnId>,
@@ -2813,6 +2821,7 @@ impl SessionWriter {
         Ok(Self {
             path,
             conversation_records: Arc::new(Mutex::new(Vec::new())),
+            pending_background_replies: Arc::default(),
             event_sequence_cursor: Arc::new(Mutex::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
             turn_id: None,
@@ -2877,6 +2886,7 @@ impl SessionWriter {
         Ok(Self {
             path,
             conversation_records: Arc::new(Mutex::new(conversation_records)),
+            pending_background_replies: Arc::default(),
             event_sequence_cursor: Arc::new(Mutex::new(event_sequence_cursor)),
             degraded: Arc::new(AtomicBool::new(false)),
             turn_id: None,
@@ -2907,19 +2917,80 @@ impl SessionWriter {
             .any(|record| record.item_id.as_ref() == Some(item_id))
     }
 
-    pub(crate) fn recorded_background_reply_note(
+    pub(crate) fn remember_live_background_reply(
         &self,
-        item_id: &ConversationItemId,
-    ) -> Option<String> {
-        let records = self
-            .conversation_records
+        index: usize,
+        reply: CompletedModelResponse,
+        context: Option<String>,
+    ) {
+        self.pending_background_replies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(LiveBackgroundReply {
+                index,
+                response: reply,
+                context,
+            });
+    }
+
+    pub(crate) fn unsaved_background_reply_ranges(
+        &self,
+        messages: &[Message],
+    ) -> io::Result<Vec<std::ops::Range<usize>>> {
+        let pending = self
+            .pending_background_replies
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let index = records
-            .iter()
-            .rposition(|record| record.item_id.as_ref() == Some(item_id))?;
-        let note = records.get(index.checked_sub(1)?)?;
-        background_reply_note(note, &records[index]).map(str::to_owned)
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A write may be on disk even when its sync reported an error.
+        let mut saved = HashSet::new();
+        for record in iter_records(&self.path, HydrateImages::None)? {
+            if let SessionRecord::SemanticEvent { event } = record?
+                && event
+                    .payload
+                    .get("background_reply")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                && let Some(record) = conversation_record_from_semantic_event(&event)?
+            {
+                saved.extend(record.item_id);
+            }
+        }
+        let mut ranges = Vec::new();
+        let mut end = messages.len();
+        for LiveBackgroundReply {
+            index,
+            response: reply,
+            context: note,
+        } in pending.iter().rev()
+        {
+            let matches = |at: usize| {
+                let reply_at = at + usize::from(note.is_some());
+                reply_at < end
+                    && note
+                        .as_ref()
+                        .is_none_or(|note| messages[at].content_str() == Some(note))
+                    && matches!(&messages[reply_at], Message::Assistant {
+                        content, reasoning_content, tool_calls, cut_short, pinned: false,
+                    } if *content == reply.assistant_content && *reasoning_content == reply.assistant_reasoning
+                        && *tool_calls == reply.tool_calls && *cut_short == reply.cut_short)
+            };
+            let at = if matches(*index) {
+                Some(*index)
+            } else {
+                (0..end).rfind(|&at| matches(at))
+            };
+            if let Some(at) = at {
+                if !saved.contains(reply.conversation_item_id()) {
+                    ranges.push(at..at + 1 + usize::from(note.is_some()));
+                }
+                end = at;
+            }
+        }
+        ranges.reverse();
+        Ok(ranges)
     }
 
     pub(crate) fn append_identified_message(
@@ -3600,6 +3671,14 @@ impl SessionWriter {
             ));
         }
         let mut messages = conversation.messages.clone();
+        // A retry saves each pending reply at its own place in the file.
+        for range in self
+            .unsaved_background_reply_ranges(&messages)?
+            .into_iter()
+            .rev()
+        {
+            messages.drain(range);
+        }
         keep_newest_tool_images(&mut messages, MAX_REQUEST_TOOL_IMAGES);
         let record = SessionRecord::ManualCompactionSnapshot(ManualCompactionSnapshotRecord {
             snapshot_id: identity.snapshot_id.clone(),
@@ -3706,7 +3785,16 @@ impl SessionWriter {
                 .remove("background_reply_retry")
                 .and_then(|value| value.as_bool());
             payload.insert("background_reply".to_owned(), serde_json::Value::Bool(true));
-            return self.append_background_reply(&event, context.as_str(), retry == Some(true));
+            self.append_background_reply(&event, context.as_str(), retry == Some(true))?;
+            let reply =
+                conversation_record_from_semantic_event(&event)?.expect("background response");
+            self.pending_background_replies
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|pending| {
+                    Some(pending.response.conversation_item_id()) != reply.item_id.as_ref()
+                });
+            return Ok(());
         }
         let record = conversation_record_from_semantic_event(event)?;
         if let Some(record) = record {
@@ -3771,10 +3859,16 @@ impl SessionWriter {
         if retry {
             // The prior write can be present after an unsuccessful sync.
             let mut previous = None;
+            let mut insert_at = 0;
             for record in iter_records(&self.path, HydrateImages::None)? {
                 let record = record?;
-                if let SessionRecord::SemanticEvent { event } = &record
-                    && let Some(existing) = conversation_record_from_semantic_event(event)?
+                let semantic_message = match &record {
+                    SessionRecord::SemanticEvent { event } => {
+                        conversation_record_from_semantic_event(event)?
+                    }
+                    _ => None,
+                };
+                if let Some(existing) = &semantic_message
                     && existing.item_id == reply.item_id
                 {
                     file.sync_all()?;
@@ -3791,12 +3885,28 @@ impl SessionWriter {
                             message,
                             completed_model_items: None,
                         };
-                        if background_reply_note(&preceding, &existing).is_some() {
-                            records.push(preceding);
+                        if background_reply_note(&preceding, existing).is_some()
+                            && !records
+                                .iter()
+                                .any(|entry| entry.item_id == preceding.item_id)
+                        {
+                            records.insert(insert_at, preceding);
+                            insert_at += 1;
                         }
                     }
-                    records.push(existing);
+                    records.insert(insert_at, semantic_message.expect("matching reply"));
                     return Ok(());
+                }
+                let id = match &record {
+                    SessionRecord::Message { id, .. } => Some(id),
+                    _ => semantic_message.as_ref().map(|entry| &entry.item_id),
+                };
+                if let Some(id) = id
+                    && records
+                        .get(insert_at)
+                        .is_some_and(|entry| &entry.item_id == id)
+                {
+                    insert_at += 1;
                 }
                 previous = Some(record);
             }
@@ -4413,6 +4523,7 @@ mod tests {
         let writer = SessionWriter {
             path: path.clone(),
             conversation_records: Arc::new(Mutex::new(Vec::new())),
+            pending_background_replies: Arc::default(),
             event_sequence_cursor: Arc::new(Mutex::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
             turn_id: None,
@@ -4885,6 +4996,54 @@ mod tests {
         writer
             .append_background_reply(&background_reply_event(TurnId::new()), None, false)
             .expect("first background append must not parse prior records");
+    }
+
+    #[test]
+    fn a_background_reply_retry_restores_the_ledger_in_file_order() {
+        for separated in [false, true] {
+            let (_directory, path, mut writer) = new_transcript();
+            let turn = TurnId::new();
+            writer.enter_turn(turn.clone());
+            writer
+                .append_message(&Message::user("First question.".into()))
+                .unwrap();
+            let event = background_reply_event(turn);
+            let note =
+                separated.then(|| Message::background_reply_context(Some("First question.")));
+            SessionWriter::fail_background_reply_after_write_once(&path);
+            assert!(
+                writer
+                    .append_background_reply(&event, note.as_deref(), false)
+                    .is_err()
+            );
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user("Later question.".into()))
+                .unwrap();
+            let later = writer.last_committed_message_id();
+
+            writer
+                .append_background_reply(&event, note.as_deref(), true)
+                .unwrap();
+            assert_eq!(
+                writer.last_committed_message_id(),
+                later,
+                "the later prompt is still the resume boundary"
+            );
+            let live = writer.conversation_records();
+            let reopened = SessionWriter::append_to_existing(path)
+                .unwrap()
+                .conversation_records();
+            assert_eq!(
+                live.iter()
+                    .map(|record| &record.item_id)
+                    .collect::<Vec<_>>(),
+                reopened
+                    .iter()
+                    .map(|record| &record.item_id)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

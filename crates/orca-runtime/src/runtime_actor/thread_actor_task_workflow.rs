@@ -437,21 +437,45 @@ impl ThreadActor {
     }
 
     pub(super) fn flush_deferred_provider_replies(&mut self) {
-        if self.state.is_none() {
+        self.flush_background_reply_history(false);
+    }
+
+    fn flush_background_reply_history(&mut self, closing: bool) {
+        let Some(state) = &mut self.state else {
             return;
-        }
-        while let Some(pending) = self.deferred_provider_replies.front_mut() {
-            if pending.retry_at > tokio::time::Instant::now() {
-                return;
+        };
+        let snapshot = self.resident_surface.coordinator.state().snapshot();
+        // A failed write holds the journal order, but every reply still
+        // reaches the conversation before another turn starts.
+        let mut history_waiting = false;
+        let count = self.deferred_provider_replies.len();
+        for _ in 0..count {
+            let mut pending = self
+                .deferred_provider_replies
+                .pop_front()
+                .expect("pending reply");
+            if history_waiting || (!closing && pending.retry_at > tokio::time::Instant::now()) {
+                if !pending.published {
+                    add_background_provider_reply(
+                        &mut state.thread,
+                        &pending.reply.completed(),
+                        background_reply_context(snapshot, &pending.reply),
+                    );
+                    pending.published = true;
+                }
+                history_waiting = true;
+                self.deferred_provider_replies.push_back(pending);
+                continue;
             }
-            let state = self.state.as_mut().expect("history has its conversation");
             if let Err(error) = journal_background_provider_reply(
                 &mut state.thread,
                 &mut state.events,
-                self.resident_surface.coordinator.state().snapshot(),
+                snapshot,
                 &pending.reply,
+                pending.published,
                 pending.retry,
             ) {
+                pending.published = true;
                 pending.retry = true;
                 if let Some(writer) = state.thread.session_mut().writer_mut() {
                     writer.mark_degraded();
@@ -459,10 +483,11 @@ impl ThreadActor {
                 tracing::warn!(%error, "Background reply history write failed; keeping it for retry");
                 pending.retry_at =
                     tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
-                return;
+                history_waiting = true;
+                self.deferred_provider_replies.push_back(pending);
+            } else {
+                Self::clear_mirrored_provider_outcome(&pending.typed);
             }
-            Self::clear_mirrored_provider_outcome(&pending.typed);
-            self.deferred_provider_replies.pop_front();
         }
     }
 
@@ -1163,6 +1188,7 @@ impl ThreadActor {
                 .push_back(PendingBackgroundReply {
                     typed: pending.typed.clone(),
                     reply,
+                    published: false,
                     retry: false,
                     retry_at: tokio::time::Instant::now(),
                 });
@@ -2059,11 +2085,7 @@ impl ThreadActor {
         }
         command_rx.close();
         Self::drain_closed_thread_commands(command_rx);
-        for _ in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
-            self.flush_deferred_provider_replies();
-            if !self.background_controller.has_pending_completion() {
-                return Ok(());
-            }
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
             let operation_ids = self
                 .background_controller
                 .pending_completion_operation_ids();
@@ -2072,9 +2094,23 @@ impl ThreadActor {
                 self.retry_typed_provider_preparation(&operation_id);
                 self.retry_typed_provider_completion(&operation_id);
             }
-            if self.background_controller.has_pending_completion() {
+            self.flush_background_reply_history(true);
+            if !self.background_controller.has_pending_completion()
+                && self.deferred_provider_replies.is_empty()
+            {
+                return Ok(());
+            }
+            if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
                 tokio::time::sleep(SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL).await;
             }
+        }
+        if let Some(reply) = self.deferred_provider_replies.front() {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "unsaved background reply for task {}",
+                    reply.typed.task_id.as_str(),
+                ),
+            });
         }
         first_error.map_or_else(
             || {

@@ -9354,6 +9354,7 @@ fn journal_background_provider_reply(
     events: &mut EventFactory,
     snapshot: &surface::SurfaceSnapshot,
     response: &crate::model_response::RuntimeModelResponse,
+    published: bool,
     retry: bool,
 ) -> Result<(), RuntimeHostError> {
     let completed = response.completed();
@@ -9364,8 +9365,11 @@ fn journal_background_provider_reply(
     {
         return Ok(());
     }
-    let mut context = background_reply_context(snapshot, response);
-    if let Some(writer) = thread.session_mut().writer_mut() {
+    let context = background_reply_context(snapshot, response);
+    if !published {
+        add_background_provider_reply(thread, &completed, context.clone());
+    }
+    if thread.session_mut().writer_mut().is_some() {
         let mut event = events.model_response_completed(&completed);
         // The writer consumes these hints before saving the response.
         event.payload["background_reply_context"] = serde_json::json!(context);
@@ -9373,17 +9377,25 @@ fn journal_background_provider_reply(
         observe_event(None, event).map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: format!("failed to record the background reply: {error}"),
         })?;
-        if retry {
-            context = writer.recorded_background_reply_note(completed.conversation_item_id());
-        }
+    }
+    Ok(())
+}
+
+fn add_background_provider_reply(
+    thread: &mut RuntimeThread,
+    response: &orca_core::thread_item_projection::CompletedModelResponse,
+    context: Option<String>,
+) {
+    let index = thread.session().conversation().messages.len();
+    if let Some(writer) = thread.session_mut().writer_mut() {
+        writer.remember_live_background_reply(index, response.clone(), context.clone());
     }
     let conversation = thread.session_mut().conversation_mut();
     if let Some(context) = context {
         conversation.add_system(context);
     }
     conversation.internal_context.note_assistant_turn();
-    conversation.messages.push(completed.assistant_message());
-    Ok(())
+    conversation.messages.push(response.assistant_message());
 }
 
 fn background_reply_context(
@@ -9575,7 +9587,7 @@ fn reconcile_durable_provider_outcomes_on_start(
     projected.sort_by_key(|(position, _, _)| *position);
     for (_, task, reply) in projected {
         if let Some(reply) = background_provider_reply(Some(&reply)) {
-            journal_background_provider_reply(thread, &mut events, snapshot, reply, false)?;
+            journal_background_provider_reply(thread, &mut events, snapshot, reply, false, false)?;
             if let Some(operation) = task.parent_operation.as_ref().and_then(|id| {
                 snapshot
                     .operation_history
@@ -10091,6 +10103,7 @@ fn reconcile_durable_provider_outcomes_on_start(
                 &mut events,
                 coordinator.state().snapshot(),
                 reply,
+                false,
                 false,
             )?;
         }
@@ -17218,6 +17231,7 @@ enum TypedProviderCompletionStage {
 struct PendingBackgroundReply {
     typed: TypedProviderBackground,
     reply: crate::model_response::RuntimeModelResponse,
+    published: bool,
     retry: bool,
     retry_at: tokio::time::Instant,
 }
@@ -21299,7 +21313,9 @@ impl ThreadActor {
                                 if let Some(reply) = reply.as_ref() {
                                     let _ = reply.send(ThreadShutdownAck::Failed(error));
                                 }
-                                if reason == surface::SurfaceShutdownReason::HostShutdown {
+                                if reason == surface::SurfaceShutdownReason::HostShutdown
+                                    || !self.deferred_provider_replies.is_empty()
+                                {
                                     break;
                                 }
                                 std::future::pending::<()>().await;
