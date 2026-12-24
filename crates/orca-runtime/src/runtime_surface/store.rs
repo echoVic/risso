@@ -52,6 +52,8 @@ use super::projection::{
 };
 use super::reducer::{canonical_batch_digest, preflight_batch};
 use crate::thread_store::JsonlThreadStore;
+use orca_core::external_content::ExternalSource;
+use orca_core::tool_types::ToolResult;
 use orca_platform::PlatformError;
 use orca_platform::fs::ExclusiveFileLock;
 use orca_platform::fs::{AtomicWritePolicy, atomic_write};
@@ -315,6 +317,19 @@ type SurfaceBatchReplay<'a> =
     Box<dyn Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + 'a>;
 
 impl RuntimeSurfaceCommitLedger {
+    pub(crate) fn set_prepared_tool_history(
+        &mut self,
+        batch: &SurfaceCommitBatch,
+        history: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
+    ) {
+        if let Self::Recorded(ledger) = self {
+            ledger.prepared_tool_history = (!history.is_empty()).then(|| PreparedToolHistory {
+                commit_id: SurfaceCommitIndex::commit_id(batch).clone(),
+                results: history,
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn recover_batches(&self) -> Result<RecoveredSurfaceBatches, SurfaceLedgerError> {
         match self {
@@ -1897,6 +1912,117 @@ struct StoredSurfaceEventEnvelopeV1 {
     // Keep this outside the event so older readers compute the same digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cut_short: Option<orca_core::conversation::CutShort>,
+    // History metadata stays outside the surface digest and client events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_tool_history: Option<StoredExternalToolHistory>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StoredExternalToolHistory {
+    Source {
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span: Option<Range<usize>>,
+    },
+    // Round 4 saved the marked result as a string. Keep reading those files.
+    Legacy(String),
+}
+
+impl StoredExternalToolHistory {
+    pub(crate) fn for_result(result: &ToolResult, saved: &str) -> Option<Self> {
+        use crate::agent_common::tool_external_span;
+        use crate::thread_store::redact_sensitive_text;
+
+        let source = result.external.as_ref()?.label().to_owned();
+        let text = result.output_preview().or(result.error.as_deref())?;
+        let span = tool_external_span(text, result.external_span.clone()).and_then(|span| {
+            if span == (0..text.len()) {
+                return None;
+            }
+            if saved.starts_with(text) {
+                return Some(span);
+            }
+            // The stored span is in redacted bytes. If redaction changed the
+            // framing across a span boundary, mark the entire saved text.
+            let before = redact_sensitive_text(&text[..span.start]);
+            let external = redact_sensitive_text(&text[span.clone()]);
+            let after = redact_sensitive_text(&text[span.end..]);
+            saved
+                .strip_prefix(&before)
+                .and_then(|rest| rest.strip_prefix(&external))
+                .filter(|rest| rest.starts_with(&after))
+                .map(|_| before.len()..before.len() + external.len())
+        });
+        Some(Self::Source { source, span })
+    }
+
+    pub(crate) fn into_model_text(self, text: &str, is_error: bool) -> String {
+        match self {
+            Self::Source { source, span } => {
+                let source = ExternalSource::from_saved_label(&source);
+                let marked = crate::agent_common::mark_external_tool_text(&source, text, span);
+                if is_error {
+                    crate::agent_common::format_tool_error_for_model(marked)
+                } else {
+                    marked
+                }
+            }
+            Self::Legacy(text) => text,
+        }
+    }
+}
+
+#[cfg(test)]
+mod external_tool_history_tests {
+    use super::*;
+    use crate::agent_common::format_tool_result_for_model;
+    use orca_core::approval_types::ActionKind;
+    use orca_core::external_content::{marked_sources, outside_marked_blocks, unmark};
+    use orca_core::tool_types::{ToolName, ToolRequest};
+
+    #[test]
+    fn recovered_external_errors_keep_the_prefix_and_span() {
+        let request = ToolRequest {
+            id: "read".into(),
+            name: ToolName::ReadMcpResource,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let source = ExternalSource::new("read_mcp_resource", Some("memo://example"));
+        let external = "the server said 世界";
+        let error = format!("warning: risky\n{external}\ntry again");
+        for span in [None, Some(15..15 + external.len())] {
+            let result = match span.clone() {
+                Some(span) => ToolResult::failed(&request, &error, None)
+                    .with_external_span(source.clone(), span),
+                None => ToolResult::failed(&request, &error, None).with_external(source.clone()),
+            };
+            let history = StoredExternalToolHistory::for_result(&result, &error).unwrap();
+            let saved = serde_json::to_value(history).unwrap();
+            assert_eq!(saved["source"], source.label());
+            assert_eq!(saved["span"], serde_json::json!(span));
+            let history: StoredExternalToolHistory = serde_json::from_value(saved).unwrap();
+            let recovered = history.into_model_text(&error, true);
+            let live = format_tool_result_for_model(&result);
+            assert_eq!(unmark(&recovered), unmark(&live));
+            assert_eq!(
+                outside_marked_blocks(&recovered),
+                outside_marked_blocks(&live)
+            );
+            assert_eq!(marked_sources(&recovered), [source.clone()]);
+        }
+    }
+
+    #[test]
+    fn round_four_marked_results_still_decode() {
+        let source = ExternalSource::new("read_mcp_resource", None);
+        let marked = orca_core::external_content::mark(&source, "saved result");
+        let history: StoredExternalToolHistory =
+            serde_json::from_value(serde_json::json!(marked)).unwrap();
+        assert_eq!(history.into_model_text("saved result", false), marked);
+    }
 }
 
 impl StoredSurfaceEventEnvelopeV1 {
@@ -1913,6 +2039,7 @@ impl StoredSurfaceEventEnvelopeV1 {
                 }
                 _ => None,
             },
+            external_tool_history: None,
         })
     }
 
@@ -1939,6 +2066,38 @@ pub(crate) struct StoredSurfaceCommitBatchV1 {
 }
 
 impl StoredSurfaceCommitBatchV1 {
+    fn add_external_tool_history(
+        &mut self,
+        history: &[(SurfaceToolCallId, StoredExternalToolHistory)],
+    ) {
+        for event in &mut self.events {
+            if let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
+                && let Some((_, provenance)) =
+                    history.iter().find(|(id, _)| *id == result.tool_call_id)
+            {
+                event.external_tool_history = Some(provenance.clone());
+            }
+        }
+    }
+
+    fn take_external_tool_history(
+        &mut self,
+    ) -> Vec<(SurfaceToolCallId, StoredExternalToolHistory)> {
+        self.events
+            .iter_mut()
+            .filter_map(|event| {
+                let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
+                else {
+                    return None;
+                };
+                Some((
+                    result.tool_call_id.clone(),
+                    event.external_tool_history.take()?,
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn from_live(batch: &SurfaceCommitBatch) -> Result<Self, SurfaceLedgerError> {
         Ok(Self {
             version: 1,
@@ -3036,6 +3195,19 @@ pub struct JsonlSurfaceCommitLedger {
     commit_index: Result<SurfaceCommitIndex, SurfaceLedgerError>,
     // Live callers retry CheckpointFailed. Cold open also reports the I/O cause.
     checkpoint_write_error: Option<std::io::Error>,
+    prepared_tool_history: Option<PreparedToolHistory>,
+}
+
+struct PreparedToolHistory {
+    commit_id: SurfaceCommitId,
+    results: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
+}
+
+pub(crate) struct PositionedSurfaceBatch {
+    pub(crate) committed: bool,
+    pub(crate) batch: SurfaceCommitBatch,
+    pub(crate) line: Range<u64>,
+    pub(crate) tool_history: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
 }
 
 #[derive(Clone)]
@@ -3054,10 +3226,24 @@ struct SurfaceCommitHeader {
     cursor_before: SurfaceCursor,
     cursor_after: SurfaceCursor,
     subagent_source_digest: Option<Sha256Digest>,
+    takeover_from_epoch: Option<ThreadOwnerEpoch>,
 }
 
 impl SurfaceCommitHeader {
     fn from_batch(batch: &SurfaceCommitBatch) -> Self {
+        let takeover_from_epoch = match batch.events.as_slice() {
+            [event] if batch.cursor_before.incarnation != batch.cursor_after.incarnation => {
+                match &event.event {
+                    SurfaceEvent::Session(SessionPatch::OwnerEpochChanged { previous, next })
+                        if matches!(batch.commit_class, CommitClass::Recorded { thread_owner_epoch, .. } if thread_owner_epoch == *next) =>
+                    {
+                        Some(*previous)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         Self {
             commit_class: batch.commit_class.clone(),
             event_count: batch.event_count,
@@ -3065,6 +3251,7 @@ impl SurfaceCommitHeader {
             cursor_before: batch.cursor_before.clone(),
             cursor_after: batch.cursor_after.clone(),
             subagent_source_digest: subagent_source_digest(batch),
+            takeover_from_epoch,
         }
     }
 
@@ -3626,11 +3813,22 @@ impl JsonlSurfaceCommitLedger {
             store,
             commit_index,
             checkpoint_write_error: None,
+            prepared_tool_history: None,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// A history insertion preserves the batch index and replaces its file.
+    pub(crate) fn refresh_transcript_snapshot(&mut self) -> Result<(), SurfaceLedgerError> {
+        let index = self.commit_index.as_mut().map_err(|error| error.clone())?;
+        index.snapshot = Some(Ok(crate::thread_store::SessionRecordSnapshot::open(
+            &self.path,
+        )
+        .map_err(Self::io_error)?));
+        Ok(())
     }
 
     pub(crate) fn take_checkpoint_write_error(&mut self) -> Option<String> {
@@ -3660,22 +3858,44 @@ impl JsonlSurfaceCommitLedger {
         acquired_epoch: u64,
     ) -> Result<u64, SurfaceLedgerError> {
         let index = self.commit_index.as_ref().map_err(Clone::clone)?;
-        Ok(index
+        let committed_epoch = index
             .ordered
             .iter()
-            // A prepare ahead of the acquired fence has not passed recovery
-            // validation and cannot advance the durable owner epoch.
+            .filter(|entry| entry.committed)
             .filter_map(|entry| match entry.header.commit_class {
                 CommitClass::Recorded {
                     thread_owner_epoch, ..
-                } if entry.committed || thread_owner_epoch.get() <= acquired_epoch => {
-                    Some(thread_owner_epoch.get())
-                }
-                CommitClass::Recorded { .. } => None,
+                } => Some(thread_owner_epoch.get()),
                 CommitClass::Ephemeral { .. } => None,
             })
             .max()
-            .unwrap_or(0))
+            .unwrap_or(0);
+        let prepared = index
+            .prepared
+            .as_ref()
+            .and_then(|pending| index.get(pending.line.commit_id.as_ref()?));
+        let Some(prepared) = prepared else {
+            return Ok(committed_epoch);
+        };
+        let CommitClass::Recorded {
+            thread_owner_epoch, ..
+        } = prepared.header.commit_class
+        else {
+            return Ok(committed_epoch);
+        };
+        let epoch = thread_owner_epoch.get();
+        // A cut at the next takeover may outlive the sidecar that allocated it.
+        // Fence that epoch before replaying the prepare.
+        let previous_epoch = committed_epoch.max(1);
+        if epoch <= acquired_epoch
+            || (previous_epoch.checked_add(1) == Some(epoch)
+                && prepared.header.takeover_from_epoch
+                    == Some(ThreadOwnerEpoch::new(previous_epoch)))
+        {
+            Ok(committed_epoch.max(epoch))
+        } else {
+            Ok(committed_epoch)
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -4812,7 +5032,18 @@ impl JsonlSurfaceCommitLedger {
         impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
-        self.replay_index(false)
+        Ok(self
+            .replay_index(false, false)?
+            .map(|entry| entry.map(|entry| (entry.committed, entry.batch))))
+    }
+
+    pub(crate) fn replay_batches_with_offsets(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
+        self.replay_index(false, true)
     }
 
     pub(crate) fn replay_for_cold_open(
@@ -4821,19 +5052,22 @@ impl JsonlSurfaceCommitLedger {
         impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
-        self.replay_index(true)
+        Ok(self
+            .replay_index(true, false)?
+            .map(|entry| entry.map(|entry| (entry.committed, entry.batch))))
     }
 
     fn replay_index(
         &self,
         cold_open: bool,
+        load_tool_history: bool,
     ) -> Result<
-        impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
+        impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
         use crate::thread_store::SessionRecord;
         let index = self.commit_index.as_ref().map_err(Clone::clone)?;
-        let records = index
+        let mut records = index
             .snapshot
             .as_ref()
             .map(|snapshot| {
@@ -4846,7 +5080,12 @@ impl JsonlSurfaceCommitLedger {
             .transpose()?;
         let mut seen = BTreeSet::new();
         let mut previous_cursor_after = None;
-        Ok(records.into_iter().flatten().filter_map(move |record| {
+        let records = std::iter::from_fn(move || {
+            let records = records.as_mut()?;
+            let record = records.next()?;
+            Some((record, records.current_line_range()))
+        });
+        Ok(records.filter_map(move |(record, line)| {
             let record = match record {
                 Ok(record) => record,
                 Err(error) => return Some(Err(Self::io_error(error))),
@@ -4860,7 +5099,15 @@ impl JsonlSurfaceCommitLedger {
             // invalid last prepare for the cold owner to remove.
             let invalid =
                 || (!cold_open).then_some(Err(SurfaceLedgerError::CommitIdentityConflict));
-            let Some(batch) = batch.and_then(|batch| batch.into_live().ok()) else {
+            let Some(mut stored) = batch else {
+                return invalid();
+            };
+            let tool_history = if load_tool_history {
+                stored.take_external_tool_history()
+            } else {
+                Vec::new()
+            };
+            let Ok(batch) = stored.into_live() else {
                 return invalid();
             };
             let id = SurfaceCommitIndex::commit_id(&batch);
@@ -4884,7 +5131,12 @@ impl JsonlSurfaceCommitLedger {
                 };
             }
             previous_cursor_after = Some(batch.cursor_after.clone());
-            Some(Ok((indexed.committed, batch)))
+            Some(Ok(PositionedSurfaceBatch {
+                committed: indexed.committed,
+                batch,
+                line,
+                tool_history,
+            }))
         }))
     }
 
@@ -5018,18 +5270,32 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
             }));
         }
         let id = Self::id_string(&commit_id);
-        self.store
-            .append_surface_commit_prepared(
-                &self.path,
-                id,
-                batch.event_count,
-                batch.batch_digest.as_bytes().to_vec(),
-                batch.cursor_before.next_seq.get(),
-                batch.cursor_after.next_seq.get(),
-                durable_revision.get(),
-                StoredSurfaceCommitBatchV1::from_live(batch)?,
-            )
-            .map_err(Self::io_error)?;
+        let mut stored = StoredSurfaceCommitBatchV1::from_live(batch)?;
+        if let Some(history) = &self.prepared_tool_history
+            && history.commit_id == commit_id
+        {
+            stored.add_external_tool_history(&history.results);
+        }
+        if let Err(error) = self.store.append_surface_commit_prepared(
+            &self.path,
+            id,
+            batch.event_count,
+            batch.batch_digest.as_bytes().to_vec(),
+            batch.cursor_before.next_seq.get(),
+            batch.cursor_after.next_seq.get(),
+            durable_revision.get(),
+            stored,
+        ) {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::thread_store::CommitAppendRollbackError>())
+            {
+                // Only a new owner can recover an append with an uncertain tail.
+                self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+                tracing::warn!(%error, "Could not restore the transcript after a failed prepare");
+            }
+            return Err(Self::io_error(error));
+        }
         index.insert_prepared(batch);
         index.snapshot = Some(
             crate::thread_store::SessionRecordSnapshot::open(&self.path).map_err(Self::io_error),
@@ -5161,6 +5427,12 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         #[cfg(not(test))]
         let result = write_checkpoint();
         result.map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::thread_store::CommitAppendRollbackError>())
+            {
+                self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+            }
             self.checkpoint_write_error = Some(error);
             SurfaceLedgerError::CheckpointFailed
         })?;

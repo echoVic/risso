@@ -95,6 +95,24 @@ impl SessionScan {
 #[cfg(test)]
 static MANUAL_COMPACTION_SNAPSHOT_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
+static PREPARE_SYNC_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static PREPARE_ROLLBACK_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn fail_prepare_sync_and_rollback(path: PathBuf) {
+    PREPARE_SYNC_FAILURES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .insert(path.clone());
+    PREPARE_ROLLBACK_FAILURES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .insert(path);
+}
+#[cfg(test)]
 static MANUAL_COMPACTION_SNAPSHOT_POST_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> =
     OnceLock::new();
 
@@ -274,6 +292,24 @@ fn append_record(path: &Path, record: &SessionRecord) -> io::Result<bool> {
     Ok(true)
 }
 
+#[derive(Debug)]
+pub(crate) struct CommitAppendRollbackError {
+    write: io::Error,
+    rollback: io::Error,
+}
+
+impl std::fmt::Display for CommitAppendRollbackError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}. Could not roll back the commit append. {}",
+            self.write, self.rollback
+        )
+    }
+}
+
+impl std::error::Error for CommitAppendRollbackError {}
+
 pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -287,32 +323,59 @@ pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::R
         .truncate(false)
         .open(path)?;
     repair_incomplete_final_record(&mut file)?;
-    if matches!(record, SessionRecord::SurfaceCommitCommitted { .. }) {
+    let sync = |file: &mut File| {
+        file.flush()?;
+        #[cfg(test)]
+        if matches!(record, SessionRecord::SurfaceCommitPrepared { .. })
+            && PREPARE_SYNC_FAILURES
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .remove(path)
+        {
+            return Err(io::Error::other("injected prepare sync failure"));
+        }
+        file.sync_data()
+    };
+    if matches!(
+        record,
+        SessionRecord::SurfaceCommitPrepared { .. } | SessionRecord::SurfaceCommitCommitted { .. }
+    ) {
         let append_offset = file.stream_position()?;
-        if let Err(error) = append_and_sync(&mut file, &line) {
-            // A write can leave part of the receipt, and a failed sync can
-            // leave the whole receipt. Keep the prepared record retryable.
-            if let Err(rollback_error) = file.set_len(append_offset).and_then(|()| file.sync_data())
+        if let Err(error) = file.write_all(&line).and_then(|()| sync(&mut file)) {
+            // A failed sync can leave a whole record that the ledger never indexed.
+            let rollback = || file.set_len(append_offset).and_then(|()| file.sync_data());
+            #[cfg(test)]
+            let result = if PREPARE_ROLLBACK_FAILURES
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .remove(path)
             {
+                Err(io::Error::other("injected prepare rollback failure"))
+            } else {
+                rollback()
+            };
+            #[cfg(not(test))]
+            let result = rollback();
+            if let Err(rollback) = result {
                 return Err(io::Error::new(
                     error.kind(),
-                    format!("{error}. Could not roll back the checkpoint append. {rollback_error}"),
+                    CommitAppendRollbackError {
+                        write: error,
+                        rollback,
+                    },
                 ));
             }
             return Err(error);
         }
     } else {
-        append_and_sync(&mut file, &line)?;
+        file.write_all(&line)?;
+        sync(&mut file)?;
     }
     #[cfg(not(test))]
     let _ = session_index::touch_path(path);
     Ok(())
-}
-
-fn append_and_sync(file: &mut File, line: &[u8]) -> io::Result<()> {
-    file.write_all(line)?;
-    file.flush()?;
-    file.sync_data()
 }
 
 /// Remove a verified JSONL record while the caller holds the append lock.
@@ -2818,7 +2881,7 @@ impl SessionWriter {
             .any(|record| record.item_id.as_ref() == Some(item_id))
     }
 
-    pub(crate) fn append_recovered_conversation_message(
+    pub(crate) fn append_identified_message(
         &self,
         item_id: ConversationItemId,
         turn_id: TurnId,
@@ -2829,6 +2892,95 @@ impl SessionWriter {
             turn_id,
             StoredMessage::from(message),
         ))
+    }
+
+    /// Restore missing rows before the next saved message when one exists.
+    /// Byte offsets refer to the current plaintext transcript.
+    pub(crate) fn restore_conversation_messages(
+        &self,
+        restored: Vec<(u64, StoredConversationRecord)>,
+    ) -> io::Result<()> {
+        let mut insertions = Vec::new();
+        let mut restored = restored.into_iter().peekable();
+        let mut ledger = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut message_index = 0;
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut records = iter_records(&self.path, HydrateImages::NotToolMessages)?;
+        while restored.peek().is_some() {
+            let Some(record) = records.next().transpose()? else {
+                break;
+            };
+            let is_message = match &record {
+                SessionRecord::Message { .. } => true,
+                SessionRecord::SemanticEvent { event } => {
+                    conversation_record_from_semantic_event(event)?.is_some()
+                }
+                _ => false,
+            };
+            if !is_message
+                && !matches!(
+                    record,
+                    SessionRecord::SessionRewind(_)
+                        | SessionRecord::ContextCollapsed(_)
+                        | SessionRecord::ContextSummary(_)
+                        | SessionRecord::ManualCompactionSnapshot(_)
+                )
+            {
+                continue;
+            }
+            let offset = records.current_line_range().start;
+            while restored.peek().is_some_and(|(after, _)| *after <= offset) {
+                let (_, message) = restored.next().expect("peeked at restored message");
+                insertions.push((offset, message_index, message));
+            }
+            message_index += usize::from(is_message);
+        }
+        drop(records);
+        let inserted = !insertions.is_empty();
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        if inserted {
+            let end = file.stream_position()?;
+            insertions.extend(restored.map(|(_, record)| (end, ledger.len(), record)));
+            atomic_write_with(&self.path, AtomicWritePolicy::NoFollow, |temporary| {
+                file.seek(SeekFrom::Start(0))?;
+                let mut start = 0;
+                for (offset, _, record) in &insertions {
+                    let count = *offset - start;
+                    if io::copy(&mut (&mut file).take(count), temporary)? != count {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    temporary.write_all(&encode_record_line(
+                        &self.path,
+                        &record.as_session_record(),
+                    )?)?;
+                    start = *offset;
+                }
+                io::copy(&mut file, temporary)?;
+                drop(file);
+                Ok(())
+            })
+            .map_err(io::Error::other)?;
+            ledger.reserve(insertions.len());
+            for (added, (_, index, record)) in insertions.into_iter().enumerate() {
+                ledger.insert(index + added, record);
+            }
+        } else {
+            for (_, record) in restored {
+                file.write_all(&encode_record_line(
+                    &self.path,
+                    &record.as_session_record(),
+                )?)?;
+                ledger.push(record);
+            }
+            file.sync_data()?;
+        }
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        Ok(())
     }
 
     pub(crate) fn background_reply_context(
@@ -3702,6 +3854,32 @@ fn append_usage_baseline(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_prepare_sync_leaves_no_unindexed_record() {
+        let (_dir, path, _writer) = new_transcript();
+        let prefix = fs::read(&path).unwrap();
+        PREPARE_SYNC_FAILURES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .insert(path.clone());
+        let prepare = SessionRecord::SurfaceCommitPrepared {
+            commit_id: uuid::Uuid::now_v7().to_string(),
+            event_count: 1,
+            batch_digest: vec![0; 32],
+            cursor_before: 0,
+            cursor_after: 1,
+            durable_revision: 2,
+            batch: None,
+        };
+        let error = write_durable_record(&path, &prepare).unwrap_err();
+        assert_eq!(error.to_string(), "injected prepare sync failure");
+        assert!(
+            fs::read(&path).unwrap() == prefix,
+            "the failed prepare remained in the transcript"
+        );
+    }
     use crate::alarms::Alarm;
     use orca_core::approval_rules::PermissionRules;
     use orca_core::event_schema::{EVENT_SCHEMA_VERSION, EventType};

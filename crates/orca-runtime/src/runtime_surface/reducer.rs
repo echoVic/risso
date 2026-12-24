@@ -4001,7 +4001,7 @@ fn apply_pinned_context_patch(
     }
 }
 
-fn surface_item_id(item: &SurfaceItem) -> &SurfaceItemId {
+pub(crate) fn surface_item_id(item: &SurfaceItem) -> &SurfaceItemId {
     match item {
         SurfaceItem::UserMessage { id, .. }
         | SurfaceItem::SystemMessage { id, .. }

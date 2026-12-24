@@ -1467,13 +1467,16 @@ fn run_child_compaction_fixture(
     retry: bool,
     expire: bool,
 ) -> (io::Result<ChildAgentResult>, usize, u64, u64) {
-    use crate::budget_controller::BudgetController;
+    use crate::budget_controller::{BudgetClock, BudgetController};
     use orca_core::budget::BudgetSpec;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
+    const LEASE_LIMIT_MS: u64 = 1_000;
+    let clock = expire.then(BudgetClock::new);
+    let server_clock = clock.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -1547,10 +1550,22 @@ fn run_child_compaction_fixture(
                     "application/json",
                     r#"{"error":{"message":"prompt_too_long"}}"#.to_string(),
                 )
-            } else {
-                if expire && calls == if retry { 4 } else { 3 } {
-                    std::thread::sleep(Duration::from_millis(1_400));
+            } else if calls == replay_call
+                && let Some(clock) = &server_clock
+            {
+                // Expire only after the replay arrives, then hold its response
+                // until the deadline watcher cancels the in-flight request.
+                clock.advance(LEASE_LIMIT_MS + 1);
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                match socket.read(&mut [0]) {
+                    Ok(0) => {}
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    other => panic!("expired replay request stayed open: {other:?}"),
                 }
+                continue;
+            } else {
                 ("200 OK", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"short facts\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n".to_string())
             };
             let _ = write!(
@@ -1570,44 +1585,46 @@ fn run_child_compaction_fixture(
     }
     let request =
         ChildAgentRequest::new("inspect repo".into(), SubagentType::General, None, 4, false);
-    let mut lease = BudgetController::new(BudgetSpec::default())
-        .child_lease(BudgetSpec {
-            max_wall_time_ms: expire.then_some(1_000),
-            ..Default::default()
-        })
-        .unwrap();
-    let mut tracker = CostTracker::new(None);
-    let observer = ChildAgentActivityObserver::new_fallible(|activity| {
-        if !expire && matches!(activity, ChildAgentActivity::Usage(_)) {
-            return Err(io::Error::other("usage observer failed"));
-        }
-        Ok(())
-    });
-    let result = run_child_agent_loop_with_tool_executor_observed(
-        &config,
-        ChildAgentLoopContext {
-            request: &request,
-            cwd: std::env::temp_dir().as_path(),
-            instructions: &ProjectInstructions::default(),
-            memory: &MemoryBlock::default(),
-            hooks: &HookRunner::default(),
-            child_cost_tracker: &mut tracker,
-            lease: Some(&mut lease),
-        },
-        Some(&observer),
-        |_, _, request| ChildAgentToolExecution {
-            should_stop: false,
-            result: ToolResult::completed(request, "done".into(), false),
-            child_cost: None,
-        },
-    );
-    done.store(true, Ordering::Relaxed);
-    (
-        result,
-        server.join().unwrap(),
-        lease.usage().cost_usd_micros,
-        crate::cost::usd_to_micros(tracker.totals().estimated_cost_usd),
-    )
+    BudgetClock::run(clock, || {
+        let mut lease = BudgetController::new(BudgetSpec::default())
+            .child_lease(BudgetSpec {
+                max_wall_time_ms: expire.then_some(LEASE_LIMIT_MS),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut tracker = CostTracker::new(None);
+        let observer = ChildAgentActivityObserver::new_fallible(|activity| {
+            if !expire && matches!(activity, ChildAgentActivity::Usage(_)) {
+                return Err(io::Error::other("usage observer failed"));
+            }
+            Ok(())
+        });
+        let result = run_child_agent_loop_with_tool_executor_observed(
+            &config,
+            ChildAgentLoopContext {
+                request: &request,
+                cwd: std::env::temp_dir().as_path(),
+                instructions: &ProjectInstructions::default(),
+                memory: &MemoryBlock::default(),
+                hooks: &HookRunner::default(),
+                child_cost_tracker: &mut tracker,
+                lease: Some(&mut lease),
+            },
+            Some(&observer),
+            |_, _, request| ChildAgentToolExecution {
+                should_stop: false,
+                result: ToolResult::completed(request, "done".into(), false),
+                child_cost: None,
+            },
+        );
+        done.store(true, Ordering::Relaxed);
+        (
+            result,
+            server.join().unwrap(),
+            lease.usage().cost_usd_micros,
+            crate::cost::usd_to_micros(tracker.totals().estimated_cost_usd),
+        )
+    })
 }
 
 #[test]
@@ -1639,10 +1656,7 @@ fn child_compaction_stops_remote_requests_at_lease_deadline() {
             if retry { 4 } else { 3 },
             "no Flash fallback after replay expires, retry={retry}"
         );
-        assert_eq!(
-            spent, 0,
-            "the delayed response arrived after the lease expired"
-        );
+        assert_eq!(spent, 0, "the expired replay must not be billed");
         assert!(result.error.unwrap().contains("wall_time_budget"));
     }
 }
