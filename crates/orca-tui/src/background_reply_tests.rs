@@ -574,21 +574,24 @@ fn compact_keeps_the_rows_and_sends_the_compacted_background_reply() {
         answer_summary,
         |event| {
             if let TuiEvent::Compacted {
-                reason, strategy, ..
+                status_text,
+                strategy,
+                ..
             } = event
             {
                 summaries
                     .borrow_mut()
-                    .push((reason.clone(), strategy.clone()));
+                    .push((status_text.clone(), strategy.clone()));
             }
             matches!(event, TuiEvent::SessionCompleted { .. })
         },
     );
+    let summaries = summaries.into_inner();
     assert!(
-        summaries
-            .into_inner()
-            .iter()
-            .any(|(reason, strategy)| { reason == "manual" && strategy == "remote_summary" })
+        summaries.iter().any(|(status, strategy)| {
+            status == "compacted context manually" && strategy == "remote_summary"
+        }),
+        "{summaries:?}"
     );
     assert_eq!(reply_rows(&tui.state.transcript.messages), shown);
     assert_eq!(
@@ -833,11 +836,14 @@ fn a_background_reply_leaves_the_foreground_stream_together() {
     let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
     tui.send("Later question.");
     let mut later = model.next();
-    later.start_text("Later answer begins ");
+    tui.until("the later operation to reach the renderer", |state| {
+        state.foreground_operation_id().is_some()
+    });
+    later.start_text("Later answer begins.\n\n");
     tui.until("the open foreground reply", |state| {
         reply_rows(&state.transcript.messages)
             .iter()
-            .any(|text| text == "Later answer begins")
+            .any(|text| text == "Later answer begins.")
     });
     background.say(BACKGROUND_ANSWER, 150);
     tui.until(
@@ -851,15 +857,21 @@ fn a_background_reply_leaves_the_foreground_stream_together() {
             "Later question.",
             REPLY_RULE,
             BACKGROUND_ANSWER,
-            "Later answer begins"
+            "Later answer begins."
         ]
     );
-    finish_later_turn(&mut tui, later, "and ends.");
+    finish_later_turn(&mut tui, later, "Later answer ends.");
     let shown = reply_rows(&tui.state.transcript.messages);
-    assert_eq!(shown.last().unwrap(), "Later answer begins and ends.");
+    let end = shown
+        .iter()
+        .position(|row| row == "Later answer ends.")
+        .unwrap();
+    assert_eq!(shown[end - 1], "Later answer begins.");
+    let saved = reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui));
+    assert_eq!(&saved[..saved.len() - 1], &shown[..end - 1]);
     assert_eq!(
-        reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
-        shown
+        saved.last().unwrap(),
+        "Later answer begins.\n\nLater answer ends."
     );
 }
 
