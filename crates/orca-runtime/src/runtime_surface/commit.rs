@@ -1625,7 +1625,8 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                                 cause: super::SuspensionCause::RecoveryRequired { generation_id },
                             },
                             Some(generation),
-                        ) if generation.fence.generation_id == *generation_id
+                        ) if generation.attempt == super::GenerationAttempt::Initial
+                            && generation.fence.generation_id == *generation_id
                             && generation.stop_reason == Some(super::GenerationStopReason::NotStarted {
                                 reason: super::NotStartedReason::RuntimeRestart,
                             })

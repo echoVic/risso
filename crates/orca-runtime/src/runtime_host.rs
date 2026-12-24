@@ -8895,12 +8895,19 @@ fn reconcile_foreground_history_on_start(
     };
     let mut journaled_items = HashSet::new();
     let mut journaled_results = HashSet::new();
+    let mut journaled_prompt_turns = HashSet::new();
     for record in writer.conversation_records() {
         if let Some(id) = record.item_id {
             journaled_items.insert(id);
         }
-        if let Message::Tool { tool_call_id, .. } = Message::from(record.message) {
-            journaled_results.insert(tool_call_id);
+        match Message::from(record.message) {
+            Message::Tool { tool_call_id, .. } => {
+                journaled_results.insert(tool_call_id);
+            }
+            Message::User { .. } => {
+                journaled_prompt_turns.extend(record.turn_id);
+            }
+            _ => {}
         }
     }
     let mut calls = thread
@@ -8944,6 +8951,9 @@ fn reconcile_foreground_history_on_start(
                     else {
                         continue;
                     };
+                    if journaled_prompt_turns.contains(&generation.logical_turn_id) {
+                        continue;
+                    }
                     let surface::Replayability::Replayable {
                         request: Some(request),
                         request_digest: Some(saved_digest),
