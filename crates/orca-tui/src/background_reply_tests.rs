@@ -293,6 +293,57 @@ const LATER_ANSWER: &str = "Later answer.";
 const REPLY_RULE: &str = "── Reply to “Look at the files.” ──";
 const REPLY_CONTEXT: &str = "[The next message is your reply to an earlier message of the user: \"Look at the files.\". That turn ran in the background while the conversation went on.]";
 
+#[test]
+fn a_foreground_task_wait_observes_the_background_terminal() {
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let thread = tui.control().runtime_thread().unwrap();
+    let task = tui
+        .state
+        .workflow_tasks()
+        .iter()
+        .find(|task| task.task_type == TaskType::MainSession && task.is_backgrounded)
+        .unwrap()
+        .id
+        .clone();
+    tui.send("Wait for the earlier task.");
+    model.next().call(
+        "task_wait",
+        serde_json::json!({"task_ids": [task], "wait_ms": 5000}),
+        120,
+    );
+    background.say(BACKGROUND_ANSWER, 150);
+    let next = model.next();
+    let result = next.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    let result: serde_json::Value =
+        serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["return_reason"], "target_reached_terminal");
+    assert_eq!(result["tasks"][0]["status"], "completed");
+    assert_eq!(
+        thread
+            .task_registry()
+            .get(&task)
+            .unwrap()
+            .usage
+            .unwrap()
+            .input_tokens,
+        150
+    );
+    let transcript = orca_runtime::thread_store::load_session(thread.thread_id()).unwrap();
+    assert!(transcript.usage.unwrap().input_tokens >= 150);
+    assert!(
+        !transcript
+            .messages
+            .iter()
+            .any(|message| { message.content_str() == Some(BACKGROUND_ANSWER) })
+    );
+    finish_later_turn(&mut tui, next, LATER_ANSWER);
+}
+
 fn reply_rows(messages: &[crate::transcript_state::ChatMessage]) -> Vec<String> {
     use crate::transcript_state::ChatMessage;
     messages

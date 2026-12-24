@@ -441,6 +441,9 @@ impl ThreadActor {
             return;
         }
         while let Some(pending) = self.deferred_provider_replies.front_mut() {
+            if pending.retry_at > tokio::time::Instant::now() {
+                return;
+            }
             let state = self.state.as_mut().expect("history has its conversation");
             if let Err(error) = journal_background_provider_reply(
                 &mut state.thread,
@@ -452,16 +455,29 @@ impl ThreadActor {
                 if let Some(writer) = state.thread.session_mut().writer_mut() {
                     writer.mark_degraded();
                 }
-                if pending.retry_at <= tokio::time::Instant::now() {
-                    tracing::warn!(%error, "Background reply history write failed; keeping it for retry");
-                    pending.retry_at =
-                        tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
-                }
+                tracing::warn!(%error, "Background reply history write failed; keeping it for retry");
+                pending.retry_at =
+                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
                 return;
             }
             Self::clear_mirrored_provider_outcome(&pending.typed);
             self.deferred_provider_replies.pop_front();
         }
+    }
+
+    pub(super) fn pending_background_reply_operations(
+        &self,
+    ) -> impl Iterator<Item = &surface::SurfaceOperationId> {
+        self.deferred_provider_replies
+            .iter()
+            .map(|pending| &pending.typed.fence.operation_fence.operation_id)
+    }
+
+    pub(super) fn next_background_reply_retry_at(&self) -> Option<tokio::time::Instant> {
+        self.state.as_ref()?;
+        self.deferred_provider_replies
+            .front()
+            .map(|reply| reply.retry_at)
     }
 
     pub(super) fn flush_provider_replies_before_continuation(
@@ -1099,12 +1115,6 @@ impl ThreadActor {
             .map_err(|error| RuntimeHostError::ThreadStartFailed {
                 message: format!("failed to commit typed provider terminal: {error:?}"),
             })?;
-        self.cache_surface_terminal(
-            pending
-                .terminal_value
-                .clone()
-                .expect("typed provider terminal owns its public value"),
-        );
         self.mirror_typed_provider_outcome_after_terminal(
             &pending.typed,
             pending.shutdown_reason.as_ref(),
@@ -1112,6 +1122,12 @@ impl ThreadActor {
                 pending.terminal,
                 surface::OperationTerminal::Cancelled { .. }
             ),
+        );
+        self.cache_surface_terminal(
+            pending
+                .terminal_value
+                .clone()
+                .expect("typed provider terminal owns its public value"),
         );
         if let Some(reply) = pending.reply.take() {
             self.deferred_provider_replies
@@ -1237,11 +1253,7 @@ impl ThreadActor {
                     typed.task_id.as_str()
                 );
             }
-            if let Some(writer) = self
-                .state
-                .as_mut()
-                .and_then(|state| state.thread.session_mut().writer_mut())
-            {
+            if let Some(mut writer) = typed.history_writer.clone() {
                 let _ = writer.append_background_task_provider_response(
                     typed.task_id.as_str(),
                     outcome.status.as_str(),

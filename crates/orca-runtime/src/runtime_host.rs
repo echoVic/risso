@@ -9216,6 +9216,13 @@ fn background_reply_context(
     response: &crate::model_response::RuntimeModelResponse,
 ) -> Option<String> {
     let turn = &response.identity.turn_id;
+    let ids = &response.identity.item_ids;
+    let reply_at = snapshot.items.iter().position(|item| match item {
+        surface::SurfaceItem::AssistantMessage { id, .. } => id == ids.agent_message_item_id(),
+        surface::SurfaceItem::AssistantReasoning { id, .. } => id == &ids.reasoning_item_id,
+        surface::SurfaceItem::AssistantPlan { id, .. } => id == &ids.plan_item_id,
+        _ => false,
+    });
     let own_turn = snapshot
         .operation_history
         .iter()
@@ -9264,8 +9271,18 @@ fn background_reply_context(
         snapshot
             .items
             .iter()
+            .enumerate()
             .skip(own_prompt.map_or(0, |(index, _, _)| index + 1))
-            .map(crate::background_turn::reply_context_item),
+            .filter(|(index, item)| {
+                // Later background replies are still queued behind this one.
+                reply_at.is_none_or(|reply_at| *index < reply_at)
+                    || !matches!(item,
+                        surface::SurfaceItem::AssistantMessage { id, .. }
+                        | surface::SurfaceItem::AssistantReasoning { id, .. }
+                        | surface::SurfaceItem::AssistantPlan { id, .. }
+                        if snapshot.background_reply_items.contains(id))
+            })
+            .map(|(_, item)| crate::background_turn::reply_context_item(item)),
     );
     separated.then(|| {
         let prompt = own_prompt
@@ -16918,6 +16935,7 @@ struct TypedProviderBackground {
     fence: surface::SurfaceBackgroundFence,
     task_id: surface::SurfaceTaskId,
     task_registry: TaskRegistry,
+    history_writer: Option<crate::history::SessionWriter>,
     external_tools: Vec<orca_core::external_config::ExternalToolConfig>,
     apply_patch: bool,
     alarms: orca_core::config::AlarmsConfig,
@@ -20412,6 +20430,7 @@ impl ThreadActor {
             }
             let Some(mut active) = self.active.take() else {
                 let surface_retry_at = self.next_surface_transition_retry_at();
+                let background_reply_retry_at = self.next_background_reply_retry_at();
                 let reservation_expiry_at = self.next_ephemeral_reservation_expiry_at();
                 let goal_blocking_in_flight = self.goal_controller.is_blocking();
                 let has_background_tasks = !self.background_controller.is_empty();
@@ -20436,6 +20455,7 @@ impl ThreadActor {
                     _ = wait_for_surface_transition_retry(surface_retry_at) => {
                         self.retry_pending_surface_transition(None);
                     }
+                    _ = wait_for_surface_transition_retry(background_reply_retry_at) => {}
                     _ = wait_for_surface_transition_retry(reservation_expiry_at) => {
                         self.expire_ephemeral_reservation();
                     }
@@ -21665,6 +21685,7 @@ impl ThreadActor {
             .and_then(|state| state.thread.session().writer_path());
         match crate::rewind_background::cuts_a_background_turn(
             resident.coordinator.state().snapshot(),
+            self.pending_background_reply_operations(),
             saved,
             target,
             mode,
@@ -24809,6 +24830,7 @@ impl ThreadActor {
             );
         }
         self.usage_ledger.add(pending.usage_delta);
+        let history_writer = pending.state.thread.session_mut().writer_mut().cloned();
         self.spawn_provider_background_task(
             &pending.active,
             &mut pending.state,
@@ -24817,6 +24839,7 @@ impl ThreadActor {
                 fence: pending.background_fence.clone(),
                 task_id: pending.surface_task_id,
                 task_registry: pending.task_registry.clone(),
+                history_writer,
                 external_tools: pending.active.config.external_tools.clone(),
                 apply_patch: pending.active.config.tools.apply_patch,
                 alarms: pending.active.config.alarms,

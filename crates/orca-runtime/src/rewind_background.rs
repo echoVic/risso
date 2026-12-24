@@ -41,8 +41,9 @@ pub(crate) enum RewindTarget<'a> {
 /// Whether the rewind would take back, or cut before, a message of a turn
 /// that runs in the background. `saved` is the conversation's file, if it
 /// is recorded.
-pub(crate) fn cuts_a_background_turn(
-    snapshot: &surface::SurfaceSnapshot,
+pub(crate) fn cuts_a_background_turn<'a>(
+    snapshot: &'a surface::SurfaceSnapshot,
+    replies_waiting_for_history: impl Iterator<Item = &'a surface::SurfaceOperationId>,
     saved: Option<&Path>,
     target: RewindTarget<'_>,
     mode: RewindMode,
@@ -50,7 +51,7 @@ pub(crate) fn cuts_a_background_turn(
     if !mode.includes_conversation() {
         return Ok(false);
     }
-    let turns = background_turns(snapshot);
+    let turns = background_turns(snapshot, replies_waiting_for_history);
     if turns.is_empty() {
         return Ok(false);
     }
@@ -73,15 +74,20 @@ pub(crate) fn cuts_without_a_surface(runs_in_background: bool, mode: RewindMode)
 
 /// The turns of the operations that run in the background and have a
 /// prompt of their own in this conversation.
-fn background_turns(snapshot: &surface::SurfaceSnapshot) -> Vec<HashSet<TurnId>> {
+fn background_turns<'a>(
+    snapshot: &'a surface::SurfaceSnapshot,
+    replies_waiting_for_history: impl Iterator<Item = &'a surface::SurfaceOperationId>,
+) -> Vec<HashSet<TurnId>> {
     snapshot
         .background_operations
         .iter()
-        .filter_map(|background| {
+        .map(|background| &background.operation_id)
+        .chain(replies_waiting_for_history)
+        .filter_map(|id| {
             snapshot
                 .operation_history
                 .iter()
-                .find(|operation| operation.operation_id == background.operation_id)
+                .find(|operation| &operation.operation_id == id)
         })
         .filter(|operation| has_a_prompt_here(&operation.intent.kind))
         .map(|operation| {

@@ -9327,14 +9327,25 @@ fn a_background_history_write_failure_allows_the_next_turn() {
         attachment.client.wait_operation_terminal(surface_request_id(), operation).unwrap(),
         surface::WaitOperationTerminalResult::Terminal { .. },
     ));
+    assert!(matches!(thread.backtrack_last_user(), Err(RuntimeHostError::RewindFailed { .. })),
+        "Esc must preserve the prompt of a reply still waiting for history");
     // A legacy StartTurn entered the global terminal recovery guard.
     let next = thread.start_turn(HostedTurnRequest::new("Next question."), io::sink());
     crate::thread_store::SessionWriter::fail_background_reply_writes(&path, false);
     next.expect("the next message must start while a background history write is failing").wait();
-    let snapshot = thread.snapshot().unwrap();
-    assert_eq!(snapshot.messages().iter().filter(|message| {
-        message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
-    }).count(), 1, "the retried reply must appear in memory exactly once");
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let snapshot = thread.snapshot().unwrap();
+        let replies = snapshot.messages().iter().filter(|message| {
+            message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
+        }).count();
+        if replies != 0 {
+            assert_eq!(replies, 1, "the retried reply must appear in memory exactly once");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the background history retry did not land");
+        std::thread::yield_now();
+    }
     host.shutdown().unwrap();
 }
 
@@ -9613,6 +9624,10 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         if mode == "completed-terminal" {
             assert_eq!(thread.task_registry().get(task_id.as_str()).unwrap().status, TaskStatus::Completed);
             assert!(thread.task_registry().typed_provider_outcome(task_id.as_str()).is_some(), "durable reply must survive the terminal until history has it");
+            assert!(matches!(
+                attachment.client.manual_compact(surface_request_id(), attachment.baseline.snapshot.context.revision),
+                Err(surface::SurfaceClientCommandError::RuntimeUnavailable),
+            ));
         }
         let checkpoint = crate::saved_view::read_saved_messages(&transcript.path)
             .unwrap()
