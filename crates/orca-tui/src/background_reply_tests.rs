@@ -832,6 +832,42 @@ fn the_queued_turn_reads_the_background_reply_after_the_running_turn() {
 }
 
 #[test]
+fn the_alarm_wake_reads_the_background_reply_after_the_running_turn() {
+    use std::sync::Arc;
+
+    let (_home, model, background, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, |config| {
+            config.alarms.interactive = true;
+        });
+    tui.send("Later question.");
+    let foreground = model.next();
+    let alarms = tui.control().runtime_thread().unwrap().alarms().unwrap();
+    alarms.set_clock(Arc::new(|| 0));
+    let alarm = alarms.set(60_000, "Check the build").unwrap();
+    alarms.set_clock(Arc::new(move || alarm.due_at_ms));
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until(
+        "the background reply while the later request is held",
+        background_answer_is_visible,
+    );
+    finish_later_turn(&mut tui, foreground, LATER_ANSWER);
+
+    let wake = model.next();
+    let messages = wake.body["messages"].as_array().unwrap();
+    assert!(messages.windows(3).any(|messages| {
+        messages[0]["content"] == LATER_ANSWER
+            && messages[1]["content"] == REPLY_CONTEXT
+            && messages[2]["content"] == BACKGROUND_ANSWER
+    }));
+    assert!(messages.iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("Check the build"))
+    }));
+    finish_later_turn(&mut tui, wake, "Alarm answer.");
+}
+
+#[test]
 fn a_background_reply_leaves_the_foreground_stream_together() {
     let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
     tui.send("Later question.");
