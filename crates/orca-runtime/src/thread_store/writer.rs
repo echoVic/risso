@@ -3771,10 +3771,16 @@ impl SessionWriter {
         if retry {
             // The prior write can be present after an unsuccessful sync.
             let mut previous = None;
+            let mut insert_at = 0;
             for record in iter_records(&self.path, HydrateImages::None)? {
                 let record = record?;
-                if let SessionRecord::SemanticEvent { event } = &record
-                    && let Some(existing) = conversation_record_from_semantic_event(event)?
+                let semantic_message = match &record {
+                    SessionRecord::SemanticEvent { event } => {
+                        conversation_record_from_semantic_event(event)?
+                    }
+                    _ => None,
+                };
+                if let Some(existing) = &semantic_message
                     && existing.item_id == reply.item_id
                 {
                     file.sync_all()?;
@@ -3791,12 +3797,28 @@ impl SessionWriter {
                             message,
                             completed_model_items: None,
                         };
-                        if background_reply_note(&preceding, &existing).is_some() {
-                            records.push(preceding);
+                        if background_reply_note(&preceding, existing).is_some()
+                            && !records
+                                .iter()
+                                .any(|entry| entry.item_id == preceding.item_id)
+                        {
+                            records.insert(insert_at, preceding);
+                            insert_at += 1;
                         }
                     }
-                    records.push(existing);
+                    records.insert(insert_at, semantic_message.expect("matching reply"));
                     return Ok(());
+                }
+                let id = match &record {
+                    SessionRecord::Message { id, .. } => Some(id),
+                    _ => semantic_message.as_ref().map(|entry| &entry.item_id),
+                };
+                if let Some(id) = id
+                    && records
+                        .get(insert_at)
+                        .is_some_and(|entry| &entry.item_id == id)
+                {
+                    insert_at += 1;
                 }
                 previous = Some(record);
             }
@@ -4885,6 +4907,54 @@ mod tests {
         writer
             .append_background_reply(&background_reply_event(TurnId::new()), None, false)
             .expect("first background append must not parse prior records");
+    }
+
+    #[test]
+    fn a_background_reply_retry_restores_the_ledger_in_file_order() {
+        for separated in [false, true] {
+            let (_directory, path, mut writer) = new_transcript();
+            let turn = TurnId::new();
+            writer.enter_turn(turn.clone());
+            writer
+                .append_message(&Message::user("First question.".into()))
+                .unwrap();
+            let event = background_reply_event(turn);
+            let note =
+                separated.then(|| Message::background_reply_context(Some("First question.")));
+            SessionWriter::fail_background_reply_after_write_once(&path);
+            assert!(
+                writer
+                    .append_background_reply(&event, note.as_deref(), false)
+                    .is_err()
+            );
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user("Later question.".into()))
+                .unwrap();
+            let later = writer.last_committed_message_id();
+
+            writer
+                .append_background_reply(&event, note.as_deref(), true)
+                .unwrap();
+            assert_eq!(
+                writer.last_committed_message_id(),
+                later,
+                "the later prompt is still the resume boundary"
+            );
+            let live = writer.conversation_records();
+            let reopened = SessionWriter::append_to_existing(path)
+                .unwrap()
+                .conversation_records();
+            assert_eq!(
+                live.iter()
+                    .map(|record| &record.item_id)
+                    .collect::<Vec<_>>(),
+                reopened
+                    .iter()
+                    .map(|record| &record.item_id)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
