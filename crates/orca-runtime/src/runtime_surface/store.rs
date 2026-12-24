@@ -3295,10 +3295,10 @@ impl SurfaceCommitIndex {
                 } => {
                     let id = serde_json::from_value(serde_json::Value::String(commit_id))
                         .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)?;
-                    if let Some(prepared) = pending.take() {
-                        if prepared.commit_id.as_ref() != Some(&id) {
-                            return Err(SurfaceLedgerError::CommitIdentityConflict);
-                        }
+                    if let Some(prepared) = pending.take()
+                        && prepared.commit_id.as_ref() != Some(&id)
+                    {
+                        return Err(SurfaceLedgerError::CommitIdentityConflict);
                     }
                     let entry = index
                         .get_mut(&id)

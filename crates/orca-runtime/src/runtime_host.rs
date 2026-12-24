@@ -12267,7 +12267,14 @@ fn bootstrap_recorded_surface(
         owner_lease,
     )
     .map_err(|error| RuntimeHostError::ThreadStartFailed {
-        message: format!("failed to recover typed runtime surface: {error:?}"),
+        message: match error {
+            surface::SurfaceCommitError::Ledger(surface::SurfaceLedgerError::CheckpointIo(
+                cause,
+            )) => {
+                format!("failed to write the conversation commit checkpoint: {cause}")
+            }
+            _ => format!("failed to recover typed runtime surface: {error:?}"),
+        },
     })?;
     thread
         .session_mut()
