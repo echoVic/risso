@@ -9,7 +9,7 @@ use orca_core::provider_types::{ProviderResponse, ProviderStep};
 use orca_core::subagent_config::SubagentConfig;
 use orca_core::tool_types::{ToolName, ToolRequest, ToolResult};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -1464,6 +1464,576 @@ fn surface_turn_succeeds(attachment: &surface::FreshSurfaceAttachment, prompt: &
         }
         _ => false,
     }
+}
+
+fn open_cut_transcript(
+    cwd: &Path,
+    mode: HistoryMode,
+) -> Result<(RuntimeHost, RuntimeThreadHandle), RuntimeHostError> {
+    let host = RuntimeHost::start()?;
+    let thread = host.start_thread(surface_test_config(cwd.to_path_buf(), mode), "crash recovery")?;
+    Ok((host, thread))
+}
+
+fn cut_transcript_turn(thread: &RuntimeThreadHandle, prompt: &str) -> Result<(), String> {
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let reserved = attachment.client.reserve_operation(
+        surface_request_id(),
+        surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
+    ).map_err(|error| format!("reserve: {error:?}"))?;
+    let surface::MutationReply::Committed { value: reserved, .. } = reserved else {
+        return Err("reservation did not commit".to_string());
+    };
+    let admitted = attachment.client.admit_reserved(
+        surface_request_id(), reserved.operation_id.clone(), reserved.lease.lease_id,
+    ).map_err(|error| format!("admit: {error:?}"))?;
+    if !matches!(admitted, surface::MutationReply::Committed { .. }) {
+        return Err("admission did not commit".to_string());
+    }
+    let mut events = thread.surface().claim_subscription(&attachment.subscription).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = fresh_surface_attachment(&thread.surface());
+        if let Some(terminal) = view.baseline.snapshot.operation_history.iter()
+            .find(|operation| operation.operation_id == reserved.operation_id)
+            .and_then(|operation| operation.terminal.as_ref())
+        {
+            return match &terminal.terminal {
+                surface::OperationTerminal::Succeeded { .. } => Ok(()),
+                other => Err(format!("turn ended: {other:?}")),
+            };
+        }
+        if events.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_none() {
+            return Err(format!("turn did not end; foreground: {:?}",
+                view.baseline.snapshot.foreground_operation.as_ref().map(|op| &op.phase)));
+        }
+    }
+}
+
+fn crash_record_lines(bytes: &[u8]) -> impl Iterator<Item = (usize, &[u8], serde_json::Value)> {
+    let mut offset = 0;
+    bytes.split_inclusive(|byte| *byte == b'\n').map(move |line| {
+        let start = offset;
+        offset += line.len();
+        (start, line, serde_json::from_slice(line).expect("whole JSONL record"))
+    })
+}
+
+fn assert_cut_transcript_gets_two_turns(
+    cwd: &Path,
+    path: &Path,
+    thread_id: &str,
+    prefix: &[u8],
+) -> Result<(), String> {
+    fs::write(path, prefix).unwrap();
+    for prompt in ["after the cut", "opened once more"] {
+        let (host, thread) = open_cut_transcript(cwd, HistoryMode::Resume(thread_id.to_string()))
+            .map_err(|error| format!("open for {prompt:?}: {error}"))?;
+        let turn = cut_transcript_turn(&thread, prompt);
+        let shutdown = host.shutdown();
+        turn?;
+        shutdown.map_err(|error| format!("shutdown: {error}"))?;
+        let recovered = fs::read(path).unwrap();
+        assert!(recovered.ends_with(b"\n"));
+        for _ in crash_record_lines(&recovered) {}
+    }
+    Ok(())
+}
+
+fn recorded_turn_and_idle_esc() -> (tempfile::TempDir, PathBuf, String) {
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    cut_transcript_turn(&thread, "first café").unwrap();
+    cut_transcript_turn(&thread, "second").unwrap();
+    assert_eq!(thread.backtrack_last_user().unwrap().unwrap().text, "second");
+    host.shutdown().unwrap();
+    (cwd, path, thread_id)
+}
+
+#[test]
+fn recorded_turn_and_idle_esc_open_after_every_prepared_line() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let (cwd, path, thread_id) = recorded_turn_and_idle_esc();
+
+    assert_prepared_transcript_cuts(cwd.path(), &path, &thread_id);
+}
+
+fn assert_prepared_transcript_cuts(cwd: &Path, path: &Path, thread_id: &str) {
+    let whole = fs::read(path).unwrap();
+    let mut cuts = 0;
+    let mut failures = Vec::new();
+    for (index, (offset, line, record)) in crash_record_lines(&whole).enumerate() {
+        if record["type"] != "runtime.surface_commit.prepared" {
+            continue;
+        }
+        cuts += 1;
+        if let Err(error) = assert_cut_transcript_gets_two_turns(
+            cwd, path, thread_id, &whole[..offset + line.len()],
+        ) {
+            let events = record["batch"]["events"].as_array().unwrap().iter()
+                .map(|event| {
+                    let (family, patch) = event["event"].as_object().unwrap().iter().next().unwrap();
+                    patch.as_object().and_then(|patch| patch.keys().next())
+                        .map_or_else(|| family.clone(), |patch| format!("{family}.{patch}"))
+                })
+                .collect::<Vec<_>>().join(", ");
+            failures.push(format!("prepared line {} ({events}): {error}", index + 1));
+        }
+    }
+    assert!(cuts > 0);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_prepared_stop_with_an_invented_settlement_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let (cwd, path, thread_id) = recorded_turn_and_idle_esc();
+    let whole = fs::read(&path).unwrap();
+    let (offset, _, record) = crash_record_lines(&whole).find(|(_, _, record)| {
+        record["type"] == "runtime.surface_commit.prepared"
+            && record["batch"]["events"].as_array().unwrap().iter().any(|event| {
+                !event["event"]["Operation"]["GenerationStopped"].is_null()
+            })
+    }).expect("runtime left a stop batch");
+    let stored: surface::StoredSurfaceCommitBatchV1 = serde_json::from_value(record["batch"].clone()).unwrap();
+    let mut batch = stored.into_live().unwrap();
+    let mut events = batch.events.as_slice().to_vec();
+    let surface::SurfaceEvent::Operation(surface::OperationPatch::FinalizationStarted {
+        expected_settlements, ..
+    }) = &mut events.last_mut().unwrap().event else {
+        panic!("expected stop and finalization in the same batch");
+    };
+    expected_settlements.push(surface::SurfaceSettlementId::try_from_bytes(
+        *uuid::Uuid::now_v7().as_bytes(),
+    ).unwrap());
+    batch.events = surface::NonEmptyVec::try_new(events).unwrap();
+    batch.batch_digest = surface::canonical_batch_digest(&batch);
+    let mut edited = record;
+    edited["batch_digest"] = serde_json::json!(batch.batch_digest.as_bytes());
+    edited["batch"] = serde_json::to_value(surface::StoredSurfaceCommitBatchV1::from_live(&batch).unwrap()).unwrap();
+    let mut cut = whole[..offset].to_vec();
+    serde_json::to_writer(&mut cut, &edited).unwrap();
+    cut.push(b'\n');
+    fs::write(&path, cut).unwrap();
+
+    let error = match open_cut_transcript(cwd.path(), HistoryMode::Resume(thread_id)) {
+        Ok((host, _)) => {
+            host.shutdown().ok();
+            panic!("recovery accepted a settlement the live stop would never request");
+        }
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("StalePublisherPermit"), "{error:?}");
+}
+
+#[test]
+fn reasoning_plan_tools_and_settings_open_after_every_prepared_line() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    for prompt in ["mock_usage", "mock_proposed_plan", "read fixture.txt"] {
+        cut_transcript_turn(&thread, prompt).unwrap();
+    }
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let snapshot = &attachment.baseline.snapshot;
+    assert!(snapshot.items.iter().any(|item| matches!(item, surface::SurfaceItem::AssistantPlan { .. })));
+    assert!(snapshot.items.iter().any(|item| matches!(item, surface::SurfaceItem::AssistantReasoning { .. })));
+    assert!(snapshot.tools.iter().any(|tool| tool.result.is_some()));
+    committed_surface_value(attachment.client.update_settings(
+        surface_request_id(),
+        snapshot.settings.thread_revision,
+        surface::NonEmptyVec::try_new(vec![
+            surface::RuntimeSettingsPatch::SetModel {
+                model: surface::NonEmptyText::try_new(orca_core::model::FLASH_MODEL).unwrap(),
+            },
+            surface::RuntimeSettingsPatch::SetApprovalMode { mode: surface::SurfaceApprovalMode::AutoEdit },
+        ]).unwrap(),
+    ).unwrap());
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    host.shutdown().unwrap();
+    assert_prepared_transcript_cuts(cwd.path(), &path, &thread_id);
+}
+
+#[test]
+fn a_cut_between_surface_and_history_keeps_the_foreground_response_and_result() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    cut_transcript_turn(&thread, "read fixture.txt").unwrap();
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    host.shutdown().unwrap();
+    let whole = fs::read(&path).unwrap();
+    let mut tested = 0;
+    let mut failures = Vec::new();
+    for (offset, line, record) in crash_record_lines(&whole) {
+        if record["type"] != "runtime.surface_commit.prepared" {
+            continue;
+        }
+        let events = record["batch"]["events"].as_array().unwrap();
+        let requested = events.iter().any(|event| !event["event"]["Tool"]["Requested"].is_null());
+        let completed = events.iter().any(|event| !event["event"]["Tool"]["Completed"].is_null());
+        let input_resolved = events.iter().any(|event| !event["event"]["Item"]["InputResolved"].is_null());
+        if !requested && !completed && !input_resolved {
+            continue;
+        }
+        tested += 1;
+        fs::write(&path, &whole[..offset + line.len()]).unwrap();
+        for reopen in 1..=2 {
+            let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(thread_id.clone())).unwrap();
+            let view = fresh_surface_attachment(&thread.surface());
+            assert_eq!(view.baseline.snapshot.tools.len(), usize::from(!input_resolved));
+            let model = thread.snapshot().unwrap();
+            let prompts = model.messages().iter().filter(|message| {
+                matches!(message, Message::User { content, .. } if content == "read fixture.txt")
+            }).count();
+            let calls = model.messages().iter().filter_map(|message| match message {
+                Message::Assistant { tool_calls, .. } => Some(tool_calls.as_slice()),
+                _ => None,
+            }).flatten().count();
+            let results = model.messages().iter().filter_map(|message| match message {
+                Message::Tool { content, .. } => Some(content.as_str()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let correct_output = results.first().is_some_and(|text| text.contains("saved tool output"));
+            if prompts != 1 || calls != usize::from(!input_resolved)
+                || results.len() != calls || correct_output != completed
+            {
+                failures.push(format!(
+                    "cut after {} on open {reopen}: {prompts} prompts, {calls} calls, {results:?}",
+                    if input_resolved { "input resolution" }
+                    else if completed { "tool completion" }
+                    else { "provider response" },
+                ));
+            }
+            host.shutdown().unwrap();
+        }
+    }
+    assert_eq!(tested, 3);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn cut_background_transcript(decision: Option<surface::SurfaceAllowDeny>, text_only: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    let handle = thread.surface();
+    let origin = fresh_surface_attachment(&handle);
+    let release = ReleaseMarker(cwd.path().join("background-release"));
+    let prompt = if text_only {
+        format!("mock_stream_release_marker {}", release.0.display())
+    } else {
+        let tool = serde_json::json!({"marker": release.0, "toolPrompt": "task_list"});
+        format!("mock_stream_tool_release_marker {tool}")
+    };
+    let (operation, fence) = admit_surface_turn(&handle, &origin, &prompt);
+    committed_surface_value(origin.client.transfer_background(
+        surface_request_id(), surface::BackgroundTarget::ActiveGeneration { fence },
+    ).unwrap());
+    release.release();
+    if !text_only {
+        let interaction = wait_for_kept_surface_effect(&thread, |snapshot| {
+            snapshot.interactions.iter().find(|interaction| {
+                interaction.fence.operation_id == operation
+                    && interaction.kind == surface::SurfaceInteractionKind::BackgroundApproval
+                    && interaction.lifecycle == surface::SurfaceInteractionLifecycle::Requested
+            }).map(|interaction| interaction.interaction_id.clone())
+        });
+        if let Some(decision) = decision {
+            detach_surface_attachment(&handle, &origin);
+            let responder = fresh_background_approval_attachment(&handle);
+            let _ = responder.client.respond_interaction_by_id(
+                surface_request_id(), interaction.clone(),
+                surface::SurfaceClientInteractionAnswer::UserInput {
+                    decision: surface::SurfaceUserInputDecision::Cancel,
+                },
+            ).unwrap();
+            foreground_background_approval_task(&responder, &interaction);
+            committed_surface_value(responder.client.respond_interaction_by_id(
+                surface_request_id(), interaction,
+                surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+                    decision, confirmed_mcp_definition_digest: None,
+                },
+            ).unwrap());
+        }
+    }
+    if text_only || decision.is_some() {
+        let terminal = wait_for_kept_surface_effect(&thread, |snapshot| {
+            snapshot.operation_history.iter().find(|record| record.operation_id == operation)
+                .and_then(|record| record.terminal.as_ref())
+                .map(|record| record.terminal.clone())
+        });
+        assert!(match decision {
+            Some(surface::SurfaceAllowDeny::Deny) => matches!(terminal, surface::OperationTerminal::Cancelled { .. }),
+            _ => matches!(terminal, surface::OperationTerminal::Succeeded { .. }),
+        }, "unexpected background terminal: {terminal:?}");
+    }
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    let whole = fs::read(&path).unwrap();
+    host.shutdown().unwrap();
+    let mut refused_resolution = false;
+    let mut failures = Vec::new();
+    for (index, (offset, line, record)) in crash_record_lines(&whole).enumerate() {
+        if record["type"] != "runtime.surface_commit.prepared" {
+            continue;
+        }
+        let prefix = &whole[..offset + line.len()];
+        let resolution = record["batch"]["events"].as_array().unwrap().iter()
+            .any(|event| !event["event"]["Interaction"]["Resolved"].is_null());
+        let result = assert_cut_transcript_gets_two_turns(cwd.path(), &path, &thread_id, prefix);
+        if resolution {
+            refused_resolution = true;
+            assert!(matches!(result, Err(ref error) if error.contains("StalePublisherPermit")), "{result:?}");
+        } else if let Err(error) = result {
+            failures.push(format!("prepared line {}: {error}", index + 1));
+        }
+    }
+    assert_eq!(refused_resolution, decision.is_some());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn background_text_opens_after_every_prepared_line() {
+    cut_background_transcript(None, true);
+}
+
+#[test]
+fn background_waiting_opens_after_every_prepared_line() {
+    cut_background_transcript(None, false);
+}
+
+#[test]
+fn background_allow_cuts_refuse_only_the_unwitnessed_resolution() {
+    cut_background_transcript(Some(surface::SurfaceAllowDeny::Allow), false);
+}
+
+#[test]
+fn background_deny_cuts_refuse_only_the_unwitnessed_resolution() {
+    cut_background_transcript(Some(surface::SurfaceAllowDeny::Deny), false);
+}
+
+#[test]
+fn approval_and_interrupt_open_after_every_prepared_line() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = test_support::FakeComputerExecutor::new(
+        orca_computer_use::fake::FakeDesktop::with_textedit(),
+    );
+    let host = RuntimeHost::start_with_executor(Arc::new(executor)).unwrap();
+    let mut config = surface_test_config(cwd.path().to_owned(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::AutoEdit;
+    config.computer_use.interactive = true;
+    let thread = host.start_thread(config, "record approval cuts").unwrap();
+    let handle = thread.surface();
+    for decision in [Some(surface::SurfaceAllowDeny::Allow), Some(surface::SurfaceAllowDeny::Deny), None] {
+        let attachment = fresh_surface_goal_approval_attachment(&handle);
+        let (operation, _) = admit_surface_turn(
+            &handle, &attachment, r#"computer {"action":"observe","app":"TextEdit"}"#,
+        );
+        let approval = wait_for_kept_surface_effect(&thread, |snapshot| {
+            snapshot.interactions.iter().find(|interaction| {
+                interaction.fence.operation_id == operation
+                    && interaction.kind == surface::SurfaceInteractionKind::ToolApproval
+                    && interaction.lifecycle == surface::SurfaceInteractionLifecycle::Requested
+            }).map(|interaction| interaction.interaction_id.clone())
+        });
+        if let Some(decision) = decision {
+            committed_surface_value(attachment.client.respond_interaction_by_id(
+                surface_request_id(), approval, surface::SurfaceClientInteractionAnswer::ToolApproval { decision },
+            ).unwrap());
+        } else {
+            interrupt_parent_turn(&attachment, &operation);
+        }
+        let terminal = wait_for_kept_surface_effect(&thread, |snapshot| {
+            snapshot.operation_history.iter().find(|record| record.operation_id == operation)
+                .and_then(|record| record.terminal.as_ref())
+                .map(|record| record.terminal.clone())
+        });
+        if let Some(decision) = decision {
+            let view = fresh_surface_attachment(&handle);
+            assert!(view.baseline.snapshot.interactions.iter().any(|interaction| {
+                interaction.fence.operation_id == operation && matches!(
+                    &interaction.lifecycle,
+                    surface::SurfaceInteractionLifecycle::Resolved { receipt }
+                        if receipt.safe_projection == interaction_safe_projection(
+                            &surface::SurfaceClientInteractionAnswer::ToolApproval { decision },
+                        ),
+                )
+            }));
+        } else {
+            assert!(matches!(terminal, surface::OperationTerminal::Cancelled { .. }), "{terminal:?}");
+        }
+    }
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    host.shutdown().unwrap();
+    assert_prepared_transcript_cuts(cwd.path(), &path, &thread_id);
+}
+
+#[test]
+fn compaction_and_fork_open_after_every_prepared_line() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    cut_transcript_turn(&thread, "parent conversation").unwrap();
+    let parent = thread.thread_id().to_string();
+    host.shutdown().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Fork(parent)).unwrap();
+    cut_transcript_turn(&thread, "child conversation").unwrap();
+    let handle = thread.surface();
+    let attachment = fresh_surface_attachment(&handle);
+    let output = committed_surface_value(attachment.client.manual_compact(
+        surface_request_id(), attachment.baseline.snapshot.context.revision,
+    ).unwrap());
+    assert!(matches!(attachment.client.wait_operation_terminal(surface_request_id(), output.operation_id).unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })));
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    host.shutdown().unwrap();
+    assert_prepared_transcript_cuts(cwd.path(), &path, &thread_id);
+}
+
+#[test]
+fn queued_and_steered_turns_open_after_every_prepared_line() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    let release = ReleaseMarker(cwd.path().join("release"));
+    let turn = thread.start_turn(
+        HostedTurnRequest::new(format!("mock_stream_release_marker {}", release.0.display())),
+        io::sink(),
+    ).unwrap();
+    assert!(matches!(turn.steer("one more thing").unwrap(), SteerOperationResult::Accepted { .. }));
+    let (events_tx, events_rx) = mpsc::channel();
+    thread.set_prompt_queue_event_observer(Arc::new(move |event: &orca_core::event_schema::EventEnvelope| {
+        let _ = events_tx.send(event.clone());
+        Ok(())
+    }));
+    thread.prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+        input: crate::prompt_queue::PromptQueueInput::text("queued message"),
+    }).unwrap();
+    release.release();
+    assert_eq!(turn.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap().outcome(),
+        &OperationOutcome::Completed(RunStatus::Success));
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let event: orca_core::event_schema::EventEnvelope = events_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if event.event_type == orca_core::event_schema::EventType::SessionCompleted {
+            break;
+        }
+    }
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    host.shutdown().unwrap();
+    assert_prepared_transcript_cuts(cwd.path(), &path, &thread_id);
+}
+
+#[test]
+fn conversation_rewind_opens_after_every_prepared_line() {
+    cut_rewound_transcript(orca_core::rewind::RewindMode::Conversation);
+}
+
+#[test]
+fn summarize_from_rewind_opens_after_every_prepared_line() {
+    cut_rewound_transcript(orca_core::rewind::RewindMode::SummarizeFrom);
+}
+
+#[test]
+fn summarize_up_to_rewind_opens_after_every_prepared_line() {
+    cut_rewound_transcript(orca_core::rewind::RewindMode::SummarizeUpTo);
+}
+
+fn cut_rewound_transcript(mode: orca_core::rewind::RewindMode) {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    cut_transcript_turn(&thread, "keep this").unwrap();
+    cut_transcript_turn(&thread, "rewind this").unwrap();
+    let checkpoint = thread.list_rewind_checkpoints().unwrap().into_iter()
+        .find(|checkpoint| checkpoint.prompt_preview == "rewind this").unwrap();
+    thread.rewind_checkpoint(&checkpoint.message_id, mode, false).unwrap();
+    let thread_id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&thread_id).unwrap().path;
+    host.shutdown().unwrap();
+    assert_prepared_transcript_cuts(cwd.path(), &path, &thread_id);
+}
+
+#[test]
+fn recorded_turn_and_idle_esc_open_after_partial_records() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let (cwd, path, thread_id) = recorded_turn_and_idle_esc();
+    let whole = fs::read(&path).unwrap();
+    let mut failures = Vec::new();
+    let mut utf8_cuts = 0;
+    for (index, (offset, line, _)) in crash_record_lines(&whole).enumerate().skip(1) {
+        let mut ends = vec![line.len() / 2];
+        if let Some(start) = line.windows(2).position(|bytes| bytes == "é".as_bytes()) {
+            ends.push(start + 1);
+            utf8_cuts += 1;
+        }
+        for end in ends {
+            if let Err(error) = assert_cut_transcript_gets_two_turns(
+                cwd.path(), &path, &thread_id, &whole[..offset + end],
+            ) {
+                failures.push(format!("line {} at byte {end}: {error}", index + 1));
+            }
+        }
+    }
+    assert!(utf8_cuts > 0);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn recorded_turn_opens_after_each_prepared_line_written_by_recovery() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let (cwd, path, thread_id) = recorded_turn_and_idle_esc();
+    let whole = fs::read(&path).unwrap();
+    let mut recovery_cuts = 0;
+    let mut failures = Vec::new();
+    for (index, (offset, line, record)) in crash_record_lines(&whole).enumerate() {
+        if record["type"] != "runtime.surface_commit.prepared" {
+            continue;
+        }
+        let first_cut = offset + line.len();
+        fs::write(&path, &whole[..first_cut]).unwrap();
+        let (host, _) = open_cut_transcript(cwd.path(), HistoryMode::Resume(thread_id.clone()))
+            .unwrap_or_else(|error| panic!("initial cut at line {}: {error}", index + 1));
+        let recovered = fs::read(&path).unwrap();
+        host.shutdown().unwrap();
+        for (recovery_line, (offset, line, record)) in crash_record_lines(&recovered).enumerate() {
+            if offset < first_cut || record["type"] != "runtime.surface_commit.prepared" {
+                continue;
+            }
+            recovery_cuts += 1;
+            if let Err(error) = assert_cut_transcript_gets_two_turns(
+                cwd.path(), &path, &thread_id, &recovered[..offset + line.len()],
+            ) {
+                failures.push(format!("original line {}, recovery line {}: {error}",
+                    index + 1, recovery_line + 1));
+            }
+        }
+    }
+    assert!(recovery_cuts > 0);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Runs one turn on the surface as soon as it takes one, and tells whether
