@@ -2861,7 +2861,7 @@ impl RuntimeThreadStartRequest {
         self
     }
 
-    fn start(self) -> io::Result<RuntimeThread> {
+    fn start(self, defer_resume_writes: bool) -> io::Result<RuntimeThread> {
         let inherited_conversation = self.inherited_conversation;
         // The servers connect in the background. A turn waits, before its
         // first model request, only for those still connecting.
@@ -2878,6 +2878,7 @@ impl RuntimeThreadStartRequest {
             mcp_registry,
             self.prepared_record_meta,
             self.prepared_runtime_thread_id,
+            defer_resume_writes,
         )?;
         if let Some(mut conversation) = inherited_conversation {
             // Preserve the inherited provider-cache prefix unless it advertises
@@ -2957,7 +2958,6 @@ impl RuntimeThreadStartRequest {
                     owner_lease,
                     persistence: PreparedSurfacePersistence::EphemeralAttached,
                 }),
-                resume_scope_replacement: None,
             });
         }
         if let Some(close_after) = self.ephemeral_one_shot {
@@ -2993,7 +2993,6 @@ impl RuntimeThreadStartRequest {
                         close_after,
                     },
                 }),
-                resume_scope_replacement: None,
             });
         }
         let (thread_id, path) = match self.config.history_mode.clone() {
@@ -3109,7 +3108,6 @@ impl RuntimeThreadStartRequest {
                 return Ok(PreparedRuntimeThreadStart {
                     request: self,
                     surface_owner: None,
-                    resume_scope_replacement: None,
                 });
             }
         };
@@ -3117,7 +3115,6 @@ impl RuntimeThreadStartRequest {
             return Ok(PreparedRuntimeThreadStart {
                 request: self,
                 surface_owner: None,
-                resume_scope_replacement: None,
             });
         };
         let surface_thread_id = surface::SurfaceThreadId::try_from_bytes(*raw_thread_id.as_bytes())
@@ -3152,9 +3149,11 @@ impl RuntimeThreadStartRequest {
                 thread_id,
                 surface_thread_id,
                 owner_lease,
-                persistence: PreparedSurfacePersistence::Recorded { path },
+                persistence: PreparedSurfacePersistence::Recorded {
+                    path,
+                    resume_scope_replacement,
+                },
             }),
-            resume_scope_replacement,
         })
     }
 }
@@ -3162,7 +3161,6 @@ impl RuntimeThreadStartRequest {
 struct PreparedRuntimeThreadStart {
     request: RuntimeThreadStartRequest,
     surface_owner: Option<PreparedSurfaceOwner>,
-    resume_scope_replacement: Option<ResumeScopeReplacement>,
 }
 
 struct ResumeScopeReplacement {
@@ -3180,6 +3178,7 @@ struct PreparedSurfaceOwner {
 enum PreparedSurfacePersistence {
     Recorded {
         path: std::path::PathBuf,
+        resume_scope_replacement: Option<ResumeScopeReplacement>,
     },
     EphemeralNonCataloguedOneShot {
         close_after: surface::FirstOperationCompletionPolicy,
@@ -6511,7 +6510,6 @@ fn prepare_and_start_runtime_thread(
     let PreparedRuntimeThreadStart {
         request,
         surface_owner,
-        resume_scope_replacement,
     } = request.prepare()?;
     let actor_title = request.title.clone();
     let parent_thread_id = request.parent_thread_id.clone();
@@ -6523,11 +6521,16 @@ fn prepare_and_start_runtime_thread(
     let actor_config = request.config.clone();
     let mcp_registry_owned = request.mcp_registry.is_none();
     let scheduled_run = request.scheduled_run.clone();
-    let thread = request
-        .start()
-        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+    let defer_resume_writes = surface_owner.is_some()
+        && matches!(
+            actor_config.history_mode,
+            HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. }
+        );
+    let thread = request.start(defer_resume_writes).map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
             message: error.to_string(),
-        })?;
+        }
+    })?;
     if let Some(run) = scheduled_run {
         thread.thread_extensions().insert(run);
     }
@@ -6547,27 +6550,6 @@ fn prepare_and_start_runtime_thread(
             })
     }) {
         thread.session().mcp_registry().wait_for_startup(&|| false);
-    }
-    if let Some(replacement) = resume_scope_replacement {
-        let owner = surface_owner
-            .as_ref()
-            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
-                message: "replacement runtime scope requires a durable surface owner".to_string(),
-            })?;
-        SessionStore::new()
-            .update_thread_metadata(
-                &owner.thread_id,
-                ThreadMetadataPatch {
-                    runtime_workspace_roots: Some(replacement.runtime_workspace_roots),
-                    additional_working_directories: Some(
-                        replacement.additional_working_directories,
-                    ),
-                    ..ThreadMetadataPatch::default()
-                },
-            )
-            .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                message: format!("failed to persist replacement runtime scope: {error}"),
-            })?;
     }
     Ok(PreparedStartedRuntimeThread {
         thread,
@@ -8877,6 +8859,321 @@ fn interrupted_background_provider_reply(
         &response.identity,
         orca_core::conversation::CutShort::Interrupted,
     )
+}
+
+fn reconcile_foreground_history_on_start(
+    thread: &mut RuntimeThread,
+    coordinator: &surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+) -> Result<(), RuntimeHostError> {
+    let snapshot = coordinator.state().snapshot();
+    let Some(operation) = snapshot.foreground_operation.as_ref() else {
+        return Ok(());
+    };
+    let Some((_, writer)) = thread.session().event_publication_store() else {
+        return Ok(());
+    };
+    let startup_error = |error: &dyn fmt::Debug| RuntimeHostError::ThreadStartFailed {
+        message: format!("failed to restore foreground conversation history: {error:?}"),
+    };
+    let mut journaled_items = HashSet::new();
+    let mut journaled_results = HashSet::new();
+    let mut journaled_prompt_turns = HashSet::new();
+    for record in writer.conversation_records() {
+        if let Some(id) = record.item_id {
+            journaled_items.insert(id);
+        }
+        match Message::from(record.message) {
+            Message::Tool { tool_call_id, .. } => {
+                journaled_results.insert(tool_call_id);
+            }
+            Message::User { .. } => {
+                journaled_prompt_turns.extend(record.turn_id);
+            }
+            _ => {}
+        }
+    }
+    let mut calls = thread
+        .session()
+        .conversation()
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant { tool_calls, .. } => Some(tool_calls),
+            _ => None,
+        })
+        .flatten()
+        .map(|call| call.id.clone())
+        .collect::<HashSet<_>>();
+    let replay = coordinator
+        .ledger()
+        .replay_batches()
+        .map_err(|error| startup_error(&error))?;
+    let mut restored = Vec::new();
+    for entry in replay {
+        let (committed, batch) = entry.map_err(|error| startup_error(&error))?;
+        if !committed {
+            continue;
+        }
+        for event in batch.events.as_slice() {
+            let surface::SurfaceScope::Generation { fence } = &event.scope else {
+                continue;
+            };
+            if fence.operation_id != operation.operation_id {
+                continue;
+            }
+            match &event.event {
+                surface::SurfaceEvent::Item(surface::ItemPatch::InputResolved {
+                    item_id,
+                    fact: surface::SurfaceResolvedInputFact::Replayable { request_digest, .. },
+                }) if !journaled_items.contains(item_id) => {
+                    let Some(generation) = operation
+                        .generations
+                        .iter()
+                        .find(|entry| &entry.fence == fence)
+                    else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    if journaled_prompt_turns.contains(&generation.logical_turn_id) {
+                        continue;
+                    }
+                    let surface::Replayability::Replayable {
+                        request: Some(request),
+                        request_digest: Some(saved_digest),
+                        ..
+                    } = &generation.replayability
+                    else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    if saved_digest != request_digest {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    }
+                    let Some(images) = surface_request_images(request) else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    let (content, typed) = surface_request_prompt(request);
+                    let Some(surface::SurfaceItem::UserMessage { pinned, origin, .. }) =
+                        snapshot.items.iter().find(|item| {
+                            matches!(
+                                item, surface::SurfaceItem::UserMessage { id, .. } if id == item_id
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    let origin = if *origin == surface::SurfaceItemOrigin::UserInput
+                        && !written_by_risso(&content)
+                    {
+                        orca_core::conversation::UserOrigin::Prompt
+                    } else {
+                        orca_core::conversation::UserOrigin::Risso
+                    };
+                    journaled_items.insert(item_id.clone());
+                    journaled_prompt_turns.insert(generation.logical_turn_id.clone());
+                    restored.push((
+                        item_id.clone(),
+                        generation.logical_turn_id.clone(),
+                        Message::User {
+                            content,
+                            images,
+                            pinned: *pinned,
+                            origin,
+                            typed,
+                        },
+                    ));
+                }
+                surface::SurfaceEvent::Assistant(
+                    surface::AssistantPatch::ResponseCompleted { response }
+                    | surface::AssistantPatch::ResponseKept { response, .. },
+                ) => {
+                    let id = surface::SurfaceItemId::parse(format!(
+                        "item_{}",
+                        uuid::Uuid::from_bytes(*response.response_id.as_bytes()),
+                    ))
+                    .expect("response identity is UUIDv7-backed");
+                    if !journaled_items.insert(id.clone()) {
+                        continue;
+                    }
+                    let cut_short = match &event.event {
+                        surface::SurfaceEvent::Assistant(
+                            surface::AssistantPatch::ResponseKept { reason, .. },
+                        ) => Some(*reason),
+                        _ => None,
+                    };
+                    let message = foreground_surface_response_message(response, cut_short);
+                    calls.extend(
+                        response
+                            .tool_calls
+                            .iter()
+                            .map(|call| call.id.as_str().to_owned()),
+                    );
+                    restored.push((id, response.turn_id.clone(), message));
+                }
+                surface::SurfaceEvent::Item(surface::ItemPatch::Added {
+                    item:
+                        surface::SurfaceItem::ToolResultMessage {
+                            id,
+                            turn_id,
+                            tool_call_id,
+                            content,
+                            pinned,
+                            ..
+                        },
+                }) if calls.contains(tool_call_id.as_str())
+                    && journaled_results.insert(tool_call_id.as_str().to_owned()) =>
+                {
+                    let result = snapshot
+                        .tools
+                        .iter()
+                        .find(|tool| &tool.request.tool_call_id == tool_call_id)
+                        .and_then(|tool| tool.result.as_ref());
+                    let Some(terminal) =
+                        result.and_then(|result| foreground_surface_tool_terminal(result).ok())
+                    else {
+                        tracing::warn!(
+                            kind = "tool_result",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    restored.push((
+                        id.clone(),
+                        turn_id.clone(),
+                        Message::Tool {
+                            tool_call_id: tool_call_id.as_str().to_owned(),
+                            content: content.as_str().to_owned(),
+                            images: Vec::new(),
+                            terminal: Some(terminal),
+                            pinned: *pinned,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    if restored.is_empty() {
+        return Ok(());
+    }
+    let messages = &mut thread.session_mut().conversation_mut().messages;
+    for (id, turn_id, message) in restored {
+        writer
+            .append_recovered_conversation_message(id, turn_id, &message)
+            .map_err(|error| startup_error(&error))?;
+        if let Message::Tool {
+            tool_call_id: restored_id,
+            ..
+        } = &message
+            && let Some(existing) = messages.iter_mut().find(|existing| {
+                matches!(existing, Message::Tool { tool_call_id, .. } if tool_call_id == restored_id)
+            })
+        {
+            *existing = message;
+        } else {
+            messages.push(message);
+        }
+    }
+    orca_core::conversation::normalize_tool_boundaries(messages);
+    Ok(())
+}
+
+fn foreground_surface_response_message(
+    response: &surface::SurfaceCompletedModelResponse,
+    cut_short: Option<orca_core::conversation::CutShort>,
+) -> Message {
+    use orca_core::proposed_plan::{PROPOSED_PLAN_CLOSE, PROPOSED_PLAN_OPEN};
+
+    let mut content = response
+        .message_item
+        .as_ref()
+        .map(|item| item.text.as_str().to_owned());
+    if let Some(plan) = response.plan_item.as_ref() {
+        let content = content.get_or_insert_with(String::new);
+        let offset = plan
+            .message_offset
+            .and_then(|offset| usize::try_from(offset.get()).ok())
+            .filter(|offset| content.is_char_boundary(*offset))
+            .unwrap_or(content.len());
+        content.insert_str(
+            offset,
+            &format!(
+                "{PROPOSED_PLAN_OPEN}\n{}{PROPOSED_PLAN_CLOSE}",
+                plan.text.as_str()
+            ),
+        );
+    }
+    Message::Assistant {
+        content,
+        reasoning_content: response
+            .reasoning_item
+            .as_ref()
+            .map(|item| item.content.as_str().to_owned()),
+        tool_calls: response
+            .tool_calls
+            .iter()
+            .map(|call| orca_core::conversation::RawToolCall {
+                id: call.id.as_str().to_owned(),
+                function_name: call.name.as_str().to_owned(),
+                arguments: call.raw_arguments.as_str().to_owned(),
+            })
+            .collect(),
+        cut_short,
+        pinned: false,
+    }
+}
+
+fn foreground_surface_tool_terminal(
+    result: &surface::SurfaceToolResult,
+) -> Result<orca_core::tool_types::ToolTerminal, RuntimeHostError> {
+    use orca_core::tool_types::{
+        ToolInvocationStarted, ToolResultKind, ToolTerminal, ToolTerminalSource,
+    };
+    use surface::SurfaceToolResultKind as Kind;
+
+    let kind = match result.terminal.kind {
+        Kind::Success => ToolResultKind::Success,
+        Kind::Denied => ToolResultKind::PermissionDenied,
+        Kind::Cancelled => ToolResultKind::Cancelled,
+        Kind::InvalidArguments => ToolResultKind::InvalidInput,
+        Kind::Failed | Kind::TimedOut => ToolResultKind::RuntimeError,
+        Kind::ExternalEffectAmbiguous | Kind::ObservationUnavailable | Kind::CleanupAmbiguous => {
+            ToolResultKind::Indeterminate
+        }
+    };
+    let source = match result.terminal.source {
+        surface::ToolTerminalSource::Observed => ToolTerminalSource::Observed,
+        surface::ToolTerminalSource::CompatibilityRepair => ToolTerminalSource::CompatibilityRepair,
+    };
+    let started = match result.terminal.invocation_started {
+        surface::ToolInvocationStarted::Yes => ToolInvocationStarted::Yes,
+        surface::ToolInvocationStarted::No => ToolInvocationStarted::No,
+        surface::ToolInvocationStarted::Unknown => ToolInvocationStarted::Unknown,
+    };
+    ToolTerminal::try_from_parts(
+        kind.status(),
+        result.error.as_ref().map(|error| error.as_str().to_owned()),
+        result.exit_code,
+        result.truncated,
+        Some(kind),
+        source,
+        started,
+    )
+    .map_err(|message| RuntimeHostError::ThreadStartFailed { message })
 }
 
 fn journal_kept_background_provider_reply(
@@ -11900,7 +12197,11 @@ fn bootstrap_recorded_surface(
     surface_owner: PreparedSurfaceOwner,
     surface_hub_config: surface::SurfaceHubConfig,
 ) -> Result<(surface::RuntimeSurfaceHandle, ResidentSurfaceState), RuntimeHostError> {
-    let PreparedSurfacePersistence::Recorded { path } = surface_owner.persistence else {
+    let PreparedSurfacePersistence::Recorded {
+        path,
+        resume_scope_replacement,
+    } = surface_owner.persistence
+    else {
         unreachable!("recorded surface bootstrap received ephemeral persistence")
     };
     let materialized_path = thread.session().surface_commit_path().ok_or_else(|| {
@@ -11947,11 +12248,11 @@ fn bootstrap_recorded_surface(
     let ledger = surface::JsonlSurfaceCommitLedger::new(path, snapshot.cursor.clone());
     // Archive moves and older compressed resumes can leave the epoch sidecar
     // behind. Keep the acquired lock and fence the epochs in the transcript.
-    let recorded_epoch = ledger.latest_recorded_owner_epoch().map_err(|error| {
-        RuntimeHostError::ThreadStartFailed {
+    let recorded_epoch = ledger
+        .latest_recorded_owner_epoch(owner_lease.owner_epoch())
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: format!("failed to recover typed runtime surface: {error:?}"),
-        }
-    })?;
+        })?;
     owner_lease
         .advance_past_recorded_epoch(recorded_epoch)
         .map_err(|error| RuntimeHostError::ThreadStartFailed {
@@ -11966,8 +12267,38 @@ fn bootstrap_recorded_surface(
         owner_lease,
     )
     .map_err(|error| RuntimeHostError::ThreadStartFailed {
-        message: format!("failed to recover typed runtime surface: {error:?}"),
+        message: match error {
+            surface::SurfaceCommitError::Ledger(surface::SurfaceLedgerError::CheckpointIo(
+                cause,
+            )) => {
+                format!("failed to write the conversation commit checkpoint: {cause}")
+            }
+            _ => format!("failed to recover typed runtime surface: {error:?}"),
+        },
     })?;
+    thread
+        .session_mut()
+        .finish_runtime_resume()
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to reopen history: {error}"),
+        })?;
+    if let Some(replacement) = resume_scope_replacement {
+        SessionStore::new()
+            .update_thread_metadata(
+                &surface_owner.thread_id,
+                ThreadMetadataPatch {
+                    runtime_workspace_roots: Some(replacement.runtime_workspace_roots),
+                    additional_working_directories: Some(
+                        replacement.additional_working_directories,
+                    ),
+                    ..ThreadMetadataPatch::default()
+                },
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to persist replacement runtime scope: {error}"),
+            })?;
+    }
+    reconcile_foreground_history_on_start(thread, &coordinator)?;
     let mut cold_recovery_owners = HashMap::new();
     let mut cold_recovery_permission_owners = HashMap::new();
     let mut continuation_turn_owners = HashMap::new();

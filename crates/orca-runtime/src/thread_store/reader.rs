@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,6 +60,35 @@ impl SessionRecordSnapshot {
     pub fn records(&self, images: HydrateImages) -> io::Result<SessionRecords> {
         SessionRecords::from_snapshot(self, None, images)
     }
+
+    fn is_compressed(&self) -> bool {
+        super::retention::original_path(&self.path)
+            .as_deref()
+            .unwrap_or(&self.path)
+            .extension()
+            .and_then(|value| value.to_str())
+            == Some("zst")
+    }
+
+    pub(crate) fn read_range(&self, range: Range<u64>) -> io::Result<Vec<u8>> {
+        let compressed = self.is_compressed();
+        let offset = if compressed { 0 } else { range.start };
+        let reader = SnapshotReader {
+            file: Arc::clone(&self.file),
+            offset,
+        }
+        .take(self.encoded_bytes.saturating_sub(offset));
+        let mut bytes = vec![0; (range.end - range.start) as usize];
+        if compressed {
+            let mut decoder = zstd::stream::read::Decoder::new(reader)?;
+            io::copy(&mut (&mut decoder).take(range.start), &mut io::sink())?;
+            decoder.read_exact(&mut bytes)?;
+        } else {
+            let mut reader = reader;
+            reader.read_exact(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
 }
 
 struct SnapshotReader {
@@ -104,29 +134,39 @@ pub(crate) fn iter_records(path: &Path, images: HydrateImages) -> io::Result<Ses
 }
 
 fn has_repeated_key(text: &str) -> bool {
+    repeated_keys(text).is_some()
+}
+
+fn repeated_keys(text: &str) -> Option<bool> {
     struct RepeatedKey;
 
     impl<'de> Visitor<'de> for RepeatedKey {
-        type Value = bool;
+        type Value = (bool, bool);
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a session record object")
         }
 
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut keys = HashSet::new();
             let mut repeated = false;
+            let mut repeated_type = false;
             while let Some(key) = map.next_key::<String>()? {
-                repeated |= !keys.insert(key);
+                let is_type = key == "type";
+                if !keys.insert(key) {
+                    repeated = true;
+                    repeated_type |= is_type;
+                }
                 map.next_value::<IgnoredAny>()?;
             }
-            Ok(repeated)
+            Ok((repeated, repeated_type))
         }
     }
 
     serde_json::Deserializer::from_str(text)
         .deserialize_map(RepeatedKey)
-        .unwrap_or(false)
+        .ok()
+        .and_then(|(repeated, repeated_type)| repeated.then_some(repeated_type))
 }
 
 /// Raw search matches have not passed through the transcript iterator.
@@ -196,12 +236,7 @@ impl SessionRecords {
             offset: 0,
         }
         .take(snapshot.encoded_bytes);
-        let compressed = super::retention::original_path(path)
-            .as_deref()
-            .unwrap_or(path)
-            .extension()
-            .and_then(|s| s.to_str())
-            == Some("zst");
+        let compressed = snapshot.is_compressed();
         let reader: Box<dyn BufRead> = if compressed {
             let decoder = zstd::stream::read::Decoder::new(file)?;
             Box::new(BufReader::new(decoder))
@@ -240,6 +275,14 @@ impl SessionRecords {
         std::str::from_utf8(&self.line)
             .unwrap_or("")
             .trim_end_matches(['\r', '\n'])
+    }
+
+    pub(crate) fn current_line_range(&self) -> Range<u64> {
+        self.line_range(self.line.len())
+    }
+
+    pub(crate) fn line_range(&self, length: usize) -> Range<u64> {
+        self.offset - length as u64..self.offset
     }
 
     fn stop(&mut self, health: StoredSessionHealth, code: &str, offset: u64) {
@@ -300,6 +343,11 @@ impl SessionRecords {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(self.text()) else {
             return self.fail(code, offset);
         };
+        if value["type"] == "runtime.surface_commit.prepared" {
+            return Some(Ok(SessionRecord::MalformedSurfacePrepare(std::mem::take(
+                &mut self.line,
+            ))));
+        }
         if assets::is_asset_record(&value) {
             let record = assets::hydrate(&self.path, value, self.images)
                 .map_err(|_| "invalid_image_asset")
@@ -449,9 +497,22 @@ impl Iterator for SessionRecords {
             }
             let text = match std::str::from_utf8(&self.line) {
                 Ok(text) => text.trim_end_matches(['\r', '\n']),
+                Err(_)
+                    if !terminated && !self.compressed && incomplete_utf8_json_tail(&self.line) =>
+                {
+                    return self.handle_parse_error("incomplete_record", start, false);
+                }
                 Err(_) => return self.fail("invalid_utf8", start),
             };
-            if has_repeated_key(text) {
+            if let Some(repeated_type) = repeated_keys(text) {
+                if !repeated_type
+                    && serde_json::from_str::<serde_json::Value>(text)
+                        .is_ok_and(|record| record["type"] == "runtime.surface_commit.prepared")
+                {
+                    return Some(Ok(SessionRecord::MalformedSurfacePrepare(std::mem::take(
+                        &mut self.line,
+                    ))));
+                }
                 return self.fail("malformed_record", start);
             }
             return match parse_session_record(text) {
@@ -461,6 +522,17 @@ impl Iterator for SessionRecords {
         }
         None
     }
+}
+
+/// A cut through a character is recoverable only at the end of an otherwise
+/// valid JSON prefix. A malformed character or earlier syntax error is corruption.
+pub(super) fn incomplete_utf8_json_tail(bytes: &[u8]) -> bool {
+    let Err(error) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    error.error_len().is_none()
+        && serde_json::from_slice::<serde_json::Value>(&bytes[..error.valid_up_to()])
+            .is_err_and(|error| error.is_eof())
 }
 
 #[cfg(test)]

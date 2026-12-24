@@ -3,6 +3,7 @@ use crate::schedules::delivery::{DeliveryKind, PresentedDelivery, report_body};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -246,7 +247,13 @@ fn append_record(path: &Path, record: &SessionRecord) -> io::Result<bool> {
         }
     }
     let line = encode_record_line(path, record)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    repair_incomplete_final_record(&mut file)?;
     file.write_all(&line)?;
     file.flush()?;
     #[cfg(not(test))]
@@ -276,11 +283,58 @@ pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::R
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
         .open(path)?;
     repair_incomplete_final_record(&mut file)?;
-    file.write_all(&line)?;
+    if matches!(record, SessionRecord::SurfaceCommitCommitted { .. }) {
+        let append_offset = file.stream_position()?;
+        if let Err(error) = append_and_sync(&mut file, &line) {
+            // A write can leave part of the receipt, and a failed sync can
+            // leave the whole receipt. Keep the prepared record retryable.
+            if let Err(rollback_error) = file.set_len(append_offset).and_then(|()| file.sync_data())
+            {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}. Could not roll back the checkpoint append. {rollback_error}"),
+                ));
+            }
+            return Err(error);
+        }
+    } else {
+        append_and_sync(&mut file, &line)?;
+    }
+    #[cfg(not(test))]
+    let _ = session_index::touch_path(path);
+    Ok(())
+}
+
+fn append_and_sync(file: &mut File, line: &[u8]) -> io::Result<()> {
+    file.write_all(line)?;
     file.flush()?;
-    file.sync_data()?;
+    file.sync_data()
+}
+
+/// Remove a verified JSONL record while the caller holds the append lock.
+pub(crate) fn remove_record_unlocked(path: &Path, bytes: Range<u64>) -> io::Result<()> {
+    let mut source = open_regular_history_file(path)?;
+    if bytes.end == source.metadata()?.len() {
+        drop(source);
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(bytes.start)?;
+        file.sync_all()?;
+    } else {
+        atomic_write_with(path, AtomicWritePolicy::NoFollow, |temporary| {
+            let copied = io::copy(&mut (&mut source).take(bytes.start), temporary)?;
+            if copied != bytes.start {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            source.seek(SeekFrom::Start(bytes.end))?;
+            io::copy(&mut source, temporary)?;
+            drop(source);
+            Ok(())
+        })
+        .map_err(io::Error::other)?;
+    }
     #[cfg(not(test))]
     let _ = session_index::touch_path(path);
     Ok(())
@@ -338,7 +392,7 @@ fn repair_incomplete_final_record(file: &mut File) -> io::Result<()> {
             file.seek(SeekFrom::End(0))?;
             file.write_all(b"\n")?;
         }
-        Err(error) if error.classify() == serde_json::error::Category::Eof => {
+        Err(error) if error.is_eof() || super::reader::incomplete_utf8_json_tail(&line) => {
             file.set_len(line_start)?;
             file.seek(SeekFrom::End(0))?;
         }
@@ -353,7 +407,8 @@ fn repair_incomplete_final_record(file: &mut File) -> io::Result<()> {
 }
 
 pub(crate) fn write_record_line(mut writer: impl Write, record: &SessionRecord) -> io::Result<()> {
-    if let SessionRecord::Ignorable(bytes) = record {
+    if let SessionRecord::Ignorable(bytes) | SessionRecord::MalformedSurfacePrepare(bytes) = record
+    {
         return writer.write_all(bytes);
     }
     let redacted = redact_session_record(record);
@@ -481,7 +536,9 @@ fn write_records_to(
     records: impl IntoIterator<Item = io::Result<SessionRecord>>,
 ) -> io::Result<()> {
     let lines = records.into_iter().map(|record| match record? {
-        SessionRecord::Ignorable(bytes) => Ok(bytes),
+        SessionRecord::Ignorable(bytes) | SessionRecord::MalformedSurfacePrepare(bytes) => {
+            Ok(bytes)
+        }
         record => encode_record_line(target_path, &record),
     });
     if target_path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
@@ -535,7 +592,10 @@ fn scan_session_inner(path: &Path, collect_lines: bool) -> io::Result<SessionSca
         let Ok(record) = record else {
             break;
         };
-        let skipped = matches!(record, SessionRecord::Ignorable(_));
+        let skipped = matches!(
+            record,
+            SessionRecord::Ignorable(_) | SessionRecord::MalformedSurfacePrepare(_)
+        );
         if collect_lines {
             let line_number = reader.line_number as usize;
             scan.lines
@@ -1845,6 +1905,7 @@ fn fold_transcript(
                 semantic_events.push(event);
             }
             SessionRecord::SurfaceCommitPrepared { .. }
+            | SessionRecord::MalformedSurfacePrepare(_)
             | SessionRecord::SurfaceCommitCommitted { .. }
             | SessionRecord::SurfaceOwnerEpoch { .. }
             | SessionRecord::SurfaceFinalizeIntent { .. }
@@ -2176,7 +2237,9 @@ fn redact_session_record(record: &SessionRecord) -> SessionRecord {
         SessionRecord::SnapshotRetention(record) => {
             redact_string_in_place(&mut record.session_id);
         }
-        SessionRecord::Ignorable(_) | SessionRecord::Unrecognized => {}
+        SessionRecord::Ignorable(_)
+        | SessionRecord::MalformedSurfacePrepare(_)
+        | SessionRecord::Unrecognized => {}
     }
     redacted
 }
@@ -2642,6 +2705,14 @@ impl SessionWriter {
     }
 
     pub fn append_to_existing(path: PathBuf) -> io::Result<Self> {
+        Self::open_existing(path, true)
+    }
+
+    pub(crate) fn open_for_runtime_resume(path: PathBuf) -> io::Result<Self> {
+        Self::open_existing(path, false)
+    }
+
+    fn open_existing(path: PathBuf, append_baseline: bool) -> io::Result<Self> {
         if !path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -2657,13 +2728,18 @@ impl SessionWriter {
             let archived = path.starts_with(super::local::archive_dir());
             let _ = session_index::upsert_meta(&path, &meta, archived);
         }
-        append_usage_baseline(&path)?;
-        let event_sequence_cursor = read_transcript(&path)?.next_event_seq;
+        if append_baseline {
+            append_usage_baseline(&path)?;
+        }
+        let mut event_sequence_cursor = 0;
         let mut conversation_records = Vec::new();
         let mut session_id = None;
         for record in iter_records(&path, HydrateImages::NotToolMessages)? {
             match record? {
                 SessionRecord::Meta(meta) => session_id = Some(meta.session_id),
+                SessionRecord::EventSequenceReserved { next_seq } => {
+                    event_sequence_cursor = event_sequence_cursor.max(next_seq);
+                }
                 SessionRecord::Message {
                     id,
                     turn_id,
@@ -2692,6 +2768,10 @@ impl SessionWriter {
         })
     }
 
+    pub(crate) fn append_usage_baseline(&self) -> io::Result<()> {
+        append_usage_baseline(&self.path)
+    }
+
     pub fn enter_turn(&mut self, turn_id: TurnId) {
         self.turn_id = Some(turn_id);
     }
@@ -2709,6 +2789,19 @@ impl SessionWriter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .any(|record| record.item_id.as_ref() == Some(item_id))
+    }
+
+    pub(crate) fn append_recovered_conversation_message(
+        &self,
+        item_id: ConversationItemId,
+        turn_id: TurnId,
+        message: &Message,
+    ) -> io::Result<()> {
+        self.append_conversation_record(StoredConversationRecord::identified(
+            item_id,
+            turn_id,
+            StoredMessage::from(message),
+        ))
     }
 
     pub(crate) fn next_event_seq(&self) -> u64 {
@@ -3040,7 +3133,7 @@ impl SessionWriter {
         ))
     }
 
-    fn append_conversation_record(&mut self, record: StoredConversationRecord) -> io::Result<()> {
+    fn append_conversation_record(&self, record: StoredConversationRecord) -> io::Result<()> {
         let mut records = self
             .conversation_records
             .lock()
@@ -3371,7 +3464,8 @@ impl SessionWriter {
                 ),
             ));
         }
-        let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
         write_record_line(
             &mut file,
             &SessionRecord::EventSequenceReserved { next_seq },
