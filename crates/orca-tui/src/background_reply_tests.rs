@@ -539,8 +539,57 @@ fn compact_keeps_the_rows_and_sends_the_compacted_background_reply() {
     let shown = reply_rows(&tui.state.transcript.messages);
     tui.command("/compact");
     let summary = model.next();
-    assert!(summary.body["messages"].to_string().contains(LATER_ANSWER));
-    finish_later_turn(&mut tui, summary, "An earlier question was discussed.");
+    let messages = summary.body["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|text| text.contains(LATER_ANSWER))
+    }));
+    let checkpoint = "## Primary request and intent\nAn earlier question was discussed.\n\
+        ## Key technical concepts\n(none)\n## Files and code\n(none)\n\
+        ## Errors and fixes\n(none)\n## Pending work\n(none)\n\
+        ## Current work\n(none)\n## Next step\n(none)\n## Critical context\n(none)";
+    // The replay route expects a structured checkpoint. The fallback
+    // summarizes chunks of the same evidence with ordinary text.
+    let replay = |body: &serde_json::Value| {
+        body["messages"].as_array().unwrap().iter().any(|message| {
+            message["content"].as_str().is_some_and(|text| {
+                text.starts_with("Write a checkpoint of the conversation above")
+            })
+        })
+    };
+    let answer_summary = |request: HeldRequest| {
+        let answer = if replay(&request.body) {
+            checkpoint
+        } else {
+            "An earlier question was discussed."
+        };
+        request.say(answer, 150);
+    };
+    answer_summary(summary);
+    let summaries = std::cell::RefCell::new(Vec::new());
+    tui.until_event_serving_model(
+        "the manual compaction to end",
+        &model,
+        answer_summary,
+        |event| {
+            if let TuiEvent::Compacted {
+                reason, strategy, ..
+            } = event
+            {
+                summaries
+                    .borrow_mut()
+                    .push((reason.clone(), strategy.clone()));
+            }
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        },
+    );
+    assert!(
+        summaries
+            .into_inner()
+            .iter()
+            .any(|(reason, strategy)| { reason == "manual" && strategy == "remote_summary" })
+    );
     assert_eq!(reply_rows(&tui.state.transcript.messages), shown);
     assert_eq!(
         reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
@@ -745,6 +794,71 @@ fn the_background_reply_lands_during_a_later_turn_and_the_next_request_keeps_too
             home.path(),
             session
         )),
+        shown
+    );
+}
+
+#[test]
+fn the_queued_turn_reads_the_background_reply_after_the_running_turn() {
+    use orca_runtime::prompt_queue::PromptQueueAction;
+
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Later question.");
+    let foreground = model.next();
+    let thread = tui.control().runtime_thread().unwrap();
+    thread
+        .prompt_queue(PromptQueueAction::Add {
+            input: "Queued question.".into(),
+        })
+        .unwrap();
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until(
+        "the background reply while the later request is held",
+        background_answer_is_visible,
+    );
+    finish_later_turn(&mut tui, foreground, LATER_ANSWER);
+    let queued = model.next();
+    let messages = queued.body["messages"].as_array().unwrap();
+    assert!(messages.windows(4).any(|messages| {
+        messages[0]["content"] == LATER_ANSWER
+            && messages[1]["content"] == REPLY_CONTEXT
+            && messages[2]["content"] == BACKGROUND_ANSWER
+            && messages[3]["content"] == "Queued question."
+    }));
+    finish_later_turn(&mut tui, queued, "Queued answer.");
+}
+
+#[test]
+fn a_background_reply_leaves_the_foreground_stream_together() {
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Later question.");
+    let mut later = model.next();
+    later.start_text("Later answer begins ");
+    tui.until("the open foreground reply", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|text| text == "Later answer begins")
+    });
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until(
+        "the background reply while the foreground reply is open",
+        background_answer_is_visible,
+    );
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages),
+        [
+            "Look at the files.",
+            "Later question.",
+            REPLY_RULE,
+            BACKGROUND_ANSWER,
+            "Later answer begins"
+        ]
+    );
+    finish_later_turn(&mut tui, later, "and ends.");
+    let shown = reply_rows(&tui.state.transcript.messages);
+    assert_eq!(shown.last().unwrap(), "Later answer begins and ends.");
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
         shown
     );
 }
