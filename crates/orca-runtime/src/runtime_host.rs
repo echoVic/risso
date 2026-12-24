@@ -8937,6 +8937,7 @@ fn reconcile_foreground_history_on_start(
         }
         let offset = entry.offset;
         let batch = entry.batch;
+        let mut tool_history = entry.tool_history;
         let mut restore = |id, turn, message| {
             restored.push((
                 offset,
@@ -9150,7 +9151,13 @@ fn reconcile_foreground_history_on_start(
                         turn_id.clone(),
                         Message::Tool {
                             tool_call_id: tool_call_id.as_str().to_owned(),
-                            content: content.as_str().to_owned(),
+                            content: tool_history
+                                .iter()
+                                .position(|(call, _)| call == tool_call_id)
+                                .map_or_else(
+                                    || content.as_str().to_owned(),
+                                    |index| tool_history.swap_remove(index).1,
+                                ),
                             images: Vec::new(),
                             terminal: Some(terminal),
                             pinned: *pinned,

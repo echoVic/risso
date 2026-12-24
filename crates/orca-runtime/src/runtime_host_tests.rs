@@ -2210,6 +2210,98 @@ fn a_cut_at_owner_takeover_opens_with_no_epoch_sidecar() {
 }
 
 #[test]
+fn recovered_foreground_history_restores_external_reads() {
+    use orca_core::external_content::{ExternalSource, mark};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let resource = ExternalSource::new("read_mcp_resource", Some("memo://one from MCP server notes"));
+    let prompt = format!("Consider this resource.\n{}", mark(&resource, "remote context"));
+    let (id, path, whole) = foreground_history_fixture(cwd.path(), &prompt);
+    fs::write(&path, foreground_history_cut(&whole, "Item", "InputResolved")).unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id)).unwrap();
+    assert_eq!(thread.snapshot().unwrap().conversation().external_reads(), &[resource]);
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn recovered_tool_completion_keeps_its_external_read() {
+    use orca_core::external_content::{ExternalSource, marked_sources};
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    config.approval_mode = ApprovalMode::FullAuto;
+    let (url, page) = serve_crash_responses("text/html", vec!["<p>saved external output</p>".into()]);
+    let tool = serde_json::json!({"index": 0, "id": "fetch-crash", "type": "function",
+        "function": {"name": "web_fetch", "arguments": serde_json::json!({"url": url}).to_string()}});
+    let (origin, provider) = serve_crash_responses("text/event-stream", [
+        serde_json::json!({"choices": [{"delta": {"tool_calls": [tool]}, "finish_reason": "tool_calls"}]}),
+        serde_json::json!({"choices": [{"delta": {"content": "finished the read"}, "finish_reason": "stop"}]}),
+    ].map(|reply| format!("data: {reply}\n\ndata: [DONE]\n\n")).into());
+    config.provider = ProviderKind::DeepSeek;
+    config.api_key = Some("test-only".into());
+    config.base_url = Some(origin);
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(config, "external tool cut").unwrap();
+    let id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&id).unwrap().path;
+    cut_transcript_turn(&thread, "read the page").unwrap();
+    provider.join().unwrap();
+    page.join().unwrap();
+    let source = ExternalSource::new("web_fetch", Some(&url));
+    assert_eq!(thread.snapshot().unwrap().conversation().external_reads(), std::slice::from_ref(&source));
+    let view = fresh_surface_attachment(&thread.surface());
+    assert!(view.baseline.snapshot.items.iter().any(|item| matches!(item,
+        surface::SurfaceItem::ToolResultMessage { content, .. }
+            if content.as_str().contains("saved external output") && marked_sources(content.as_str()).is_empty()
+    )));
+    host.shutdown().unwrap();
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, foreground_history_cut(&whole, "Tool", "Completed")).unwrap();
+    for _ in 0..2 {
+        let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+        let snapshot = thread.snapshot().unwrap();
+        assert_eq!(snapshot.conversation().external_reads(), std::slice::from_ref(&source));
+        assert!(snapshot.messages().iter().any(|message| matches!(message,
+            Message::Tool { content, .. } if marked_sources(content) == [source.clone()]
+        )));
+        host.shutdown().unwrap();
+    }
+}
+
+fn serve_crash_responses(content_type: &'static str, bodies: Vec<String>) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        for body in bodies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(SURFACE_TEST_TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" { break; }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    (url, worker)
+}
+
+#[test]
 fn accepted_jsonl_steers_survive_a_cut_before_the_loop_reads_them() {
     check_jsonl_steer_recovery(false);
 }

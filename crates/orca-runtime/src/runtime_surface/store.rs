@@ -315,6 +315,19 @@ type SurfaceBatchReplay<'a> =
     Box<dyn Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + 'a>;
 
 impl RuntimeSurfaceCommitLedger {
+    pub(crate) fn set_prepared_tool_history(
+        &mut self,
+        batch: &SurfaceCommitBatch,
+        history: Vec<(SurfaceToolCallId, String)>,
+    ) {
+        if let Self::Recorded(ledger) = self {
+            ledger.prepared_tool_history = (!history.is_empty()).then(|| PreparedToolHistory {
+                commit_id: SurfaceCommitIndex::commit_id(batch).clone(),
+                results: history,
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn recover_batches(&self) -> Result<RecoveredSurfaceBatches, SurfaceLedgerError> {
         match self {
@@ -1897,6 +1910,9 @@ struct StoredSurfaceEventEnvelopeV1 {
     // Keep this outside the event so older readers compute the same digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cut_short: Option<orca_core::conversation::CutShort>,
+    // Model text is private to the transcript and outside the surface digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_tool_history: Option<String>,
 }
 
 impl StoredSurfaceEventEnvelopeV1 {
@@ -1913,6 +1929,7 @@ impl StoredSurfaceEventEnvelopeV1 {
                 }
                 _ => None,
             },
+            external_tool_history: None,
         })
     }
 
@@ -1939,6 +1956,32 @@ pub(crate) struct StoredSurfaceCommitBatchV1 {
 }
 
 impl StoredSurfaceCommitBatchV1 {
+    fn add_external_tool_history(&mut self, history: &[(SurfaceToolCallId, String)]) {
+        for event in &mut self.events {
+            if let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
+                && let Some((_, text)) = history.iter().find(|(id, _)| *id == result.tool_call_id)
+            {
+                event.external_tool_history = Some(text.clone());
+            }
+        }
+    }
+
+    fn take_external_tool_history(&mut self) -> Vec<(SurfaceToolCallId, String)> {
+        self.events
+            .iter_mut()
+            .filter_map(|event| {
+                let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
+                else {
+                    return None;
+                };
+                Some((
+                    result.tool_call_id.clone(),
+                    event.external_tool_history.take()?,
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn from_live(batch: &SurfaceCommitBatch) -> Result<Self, SurfaceLedgerError> {
         Ok(Self {
             version: 1,
@@ -3036,12 +3079,19 @@ pub struct JsonlSurfaceCommitLedger {
     commit_index: Result<SurfaceCommitIndex, SurfaceLedgerError>,
     // Live callers retry CheckpointFailed. Cold open also reports the I/O cause.
     checkpoint_write_error: Option<std::io::Error>,
+    prepared_tool_history: Option<PreparedToolHistory>,
+}
+
+struct PreparedToolHistory {
+    commit_id: SurfaceCommitId,
+    results: Vec<(SurfaceToolCallId, String)>,
 }
 
 pub(crate) struct PositionedSurfaceBatch {
     pub(crate) committed: bool,
     pub(crate) batch: SurfaceCommitBatch,
     pub(crate) offset: u64,
+    pub(crate) tool_history: Vec<(SurfaceToolCallId, String)>,
 }
 
 #[derive(Clone)]
@@ -3647,6 +3697,7 @@ impl JsonlSurfaceCommitLedger {
             store,
             commit_index,
             checkpoint_write_error: None,
+            prepared_tool_history: None,
         }
     }
 
@@ -4876,7 +4927,7 @@ impl JsonlSurfaceCommitLedger {
         impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
-        self.replay_index(false)
+        self.replay_index(false, true)
     }
 
     pub(crate) fn replay_for_cold_open(
@@ -4893,6 +4944,7 @@ impl JsonlSurfaceCommitLedger {
     fn replay_index(
         &self,
         cold_open: bool,
+        load_tool_history: bool,
     ) -> Result<
         impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
@@ -4931,7 +4983,15 @@ impl JsonlSurfaceCommitLedger {
             // invalid last prepare for the cold owner to remove.
             let invalid =
                 || (!cold_open).then_some(Err(SurfaceLedgerError::CommitIdentityConflict));
-            let Some(batch) = batch.and_then(|batch| batch.into_live().ok()) else {
+            let Some(mut stored) = batch else {
+                return invalid();
+            };
+            let tool_history = if load_tool_history {
+                stored.take_external_tool_history()
+            } else {
+                Vec::new()
+            };
+            let Ok(batch) = stored.into_live() else {
                 return invalid();
             };
             let id = SurfaceCommitIndex::commit_id(&batch);
@@ -4959,6 +5019,7 @@ impl JsonlSurfaceCommitLedger {
                 committed: indexed.committed,
                 batch,
                 offset,
+                tool_history,
             }))
         }))
     }
@@ -5093,6 +5154,12 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
             }));
         }
         let id = Self::id_string(&commit_id);
+        let mut stored = StoredSurfaceCommitBatchV1::from_live(batch)?;
+        if let Some(history) = &self.prepared_tool_history
+            && history.commit_id == commit_id
+        {
+            stored.add_external_tool_history(&history.results);
+        }
         if let Err(error) = self.store.append_surface_commit_prepared(
             &self.path,
             id,
@@ -5101,7 +5168,7 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
             batch.cursor_before.next_seq.get(),
             batch.cursor_after.next_seq.get(),
             durable_revision.get(),
-            StoredSurfaceCommitBatchV1::from_live(batch)?,
+            stored,
         ) {
             if error
                 .get_ref()
