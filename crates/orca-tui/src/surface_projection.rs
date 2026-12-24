@@ -1735,6 +1735,16 @@ impl TuiSurfaceProjection {
         self.hydrate_streams(TuiEvent::OpenMessageRestored)
     }
 
+    fn operation_is_presented_in_background(&self, operation: &SurfaceOperationId) -> bool {
+        self.reducer_state.as_ref().is_some_and(|state| {
+            state.snapshot().tasks.iter().any(|task| {
+                task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession
+                    && task.backgrounded
+                    && task.parent_operation.as_ref() == Some(operation)
+            })
+        })
+    }
+
     fn hydrate_streams(&mut self, message: fn(String) -> TuiEvent) -> Vec<TuiEvent> {
         let mut projected = Vec::new();
         if let Some(start) = self.pending_turn_started.take() {
@@ -1750,6 +1760,7 @@ impl TuiSurfaceProjection {
                 .filter_map(|stream_id| self.assistant_streams.get(stream_id))
                 .filter(|stream| {
                     stream.state == SurfaceAssistantStreamState::Open
+                        && !self.operation_is_presented_in_background(&stream.fence.operation_id)
                         && self
                             .focused_operation
                             .as_ref()
@@ -2077,18 +2088,22 @@ impl TuiSurfaceProjection {
         let mut goal = self.goal.clone();
         let mut projected = Vec::new();
         for envelope in batch.events.as_slice() {
-            if let orca_runtime::surface::SurfaceScope::Background { fence } = &envelope.scope
-                && self.reducer_state.as_ref().is_some_and(|state| {
-                    state.snapshot().tasks.iter().any(|task| {
-                        task.backgrounded
-                            && task.parent_operation.as_ref()
-                                == Some(&fence.operation_fence.operation_id)
-                    })
-                })
+            let owner = match (&envelope.scope, &envelope.event) {
+                (orca_runtime::surface::SurfaceScope::Background { fence }, _) => {
+                    Some(&fence.operation_fence.operation_id)
+                }
+                (_, SurfaceEvent::Plan(plan)) => plan
+                    .causative_generation
+                    .as_ref()
+                    .map(|fence| &fence.operation_id),
+                _ => None,
+            };
+            if let Some(owner) = owner
                 && matches!(
                     &envelope.event,
-                    SurfaceEvent::Assistant(_) | SurfaceEvent::Tool(_)
+                    SurfaceEvent::Assistant(_) | SurfaceEvent::Tool(_) | SurfaceEvent::Plan(_)
                 )
+                && self.operation_is_presented_in_background(owner)
             {
                 if let SurfaceEvent::Assistant(
                     AssistantPatch::ResponseCompleted { response }
@@ -2096,25 +2111,22 @@ impl TuiSurfaceProjection {
                 ) = &envelope.event
                     && focused_operation.is_some()
                     && let Some(state) = &next_reducer_state
-                    && let Some(reply) = background_replies(
-                        state.snapshot(),
-                        Some(&fence.operation_fence.operation_id),
-                    )
-                    .into_iter()
-                    .find(|reply| {
-                        response
-                            .message_item
-                            .as_ref()
-                            .is_some_and(|item| item.id == reply.id)
-                            || response
-                                .reasoning_item
+                    && let Some(reply) = background_replies(state.snapshot(), Some(owner))
+                        .into_iter()
+                        .find(|reply| {
+                            response
+                                .message_item
                                 .as_ref()
                                 .is_some_and(|item| item.id == reply.id)
-                            || response
-                                .plan_item
-                                .as_ref()
-                                .is_some_and(|item| item.id == reply.id)
-                    })
+                                || response
+                                    .reasoning_item
+                                    .as_ref()
+                                    .is_some_and(|item| item.id == reply.id)
+                                || response
+                                    .plan_item
+                                    .as_ref()
+                                    .is_some_and(|item| item.id == reply.id)
+                        })
                 {
                     projected.push(TuiEvent::BackgroundReplyLanded(Box::new(reply)));
                 }

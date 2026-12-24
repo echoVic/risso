@@ -1023,6 +1023,326 @@ fn a_background_reply_leaves_the_foreground_stream_together() {
 }
 
 #[test]
+fn two_background_replies_keep_their_rules_and_rows_in_completion_order() {
+    check_background_reply_order(true);
+}
+
+#[test]
+fn a_background_reply_without_a_rule_keeps_its_place_before_the_next_reply() {
+    check_background_reply_order(false);
+}
+
+fn check_background_reply_order(both_during_stream: bool) {
+    use crate::transcript_state::ChatMessage;
+
+    let (_home, model, first, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Second background question.");
+    let second = model.next();
+    move_the_turn_to_the_background(&mut tui);
+    tui.until("both questions to move to the background", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .filter(|task| task.is_backgrounded)
+            .count()
+            == 2
+    });
+    let start_foreground = |tui: &mut Tui| {
+        tui.send("Foreground question.");
+        let mut foreground = model.next();
+        foreground.start_text("Foreground starts.\n\n");
+        tui.until("the foreground answer to stream", |state| {
+            reply_rows(&state.transcript.messages)
+                .iter()
+                .any(|row| row == "Foreground starts.")
+        });
+        foreground
+    };
+    let finish_second = |tui: &mut Tui| {
+        second.say(
+            "Second answer.\n<proposed_plan>\nCheck the files.\n</proposed_plan>",
+            120,
+        );
+        tui.until("the second question's plan", |state| {
+            state
+                .transcript
+                .messages
+                .iter()
+                .any(|row| matches!(row, ChatMessage::ProposedPlan(_)))
+        });
+    };
+    let foreground = if both_during_stream {
+        let foreground = start_foreground(&mut tui);
+        finish_second(&mut tui);
+        foreground
+    } else {
+        finish_second(&mut tui);
+        start_foreground(&mut tui)
+    };
+    first.say_with_reasoning("First answer.", "First reasoning.", "length");
+    tui.until("the first question's answer", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row == "First answer.")
+    });
+
+    let output = |rows: &[ChatMessage]| {
+        rows.iter()
+            .filter_map(|row| match row {
+                ChatMessage::System { text, .. } if text.starts_with("── Reply to ") => {
+                    Some(text.clone())
+                }
+                ChatMessage::User(text)
+                | ChatMessage::Assistant(text)
+                | ChatMessage::AssistantChunk { text, .. }
+                | ChatMessage::Reasoning { text, .. }
+                | ChatMessage::ProposedPlan(text) => Some(text.trim().to_owned()),
+                ChatMessage::AssistantCutShort(reason) => Some(format!("{reason:?}")),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let live = output(&tui.state.transcript.messages);
+    let mut expected = vec!["Look at the files.", "Second background question."];
+    if both_during_stream {
+        expected.extend([
+            "Foreground question.",
+            "── Reply to “Second background question.” ──",
+        ]);
+    }
+    expected.extend(["Second answer.", "Check the files."]);
+    if !both_during_stream {
+        expected.push("Foreground question.");
+    }
+    expected.extend([
+        REPLY_RULE,
+        "First reasoning.",
+        "First answer.",
+        "OutputLimit",
+        "Foreground starts.",
+    ]);
+    assert_eq!(live, expected);
+    finish_later_turn(&mut tui, foreground, "Foreground ends.");
+    expected.pop();
+    expected.push("Foreground starts.\n\nForeground ends.");
+    assert_eq!(
+        expected,
+        output(&crate::rewound_rows_tests::read_back_rows(&tui))
+    );
+}
+
+#[test]
+fn foreground_completion_does_not_announce_a_running_background_turn_as_done() {
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Foreground question.");
+    finish_later_turn(&mut tui, model.next(), "Foreground answer.");
+    assert!(the_turn_is(&tui.state, TaskStatus::Running));
+    assert!(
+        !notices(&tui.state)
+            .iter()
+            .any(|line| line.starts_with("Background session completed"))
+    );
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until("the background answer", background_answer_is_visible);
+}
+
+#[test]
+fn foreground_plan_opens_approval_while_a_background_turn_runs() {
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+    tui.send("Foreground question.");
+    finish_later_turn(
+        &mut tui,
+        model.next(),
+        "<proposed_plan>\nCheck the files.\n</proposed_plan>",
+    );
+    assert!(the_turn_is(&tui.state, TaskStatus::Running));
+    assert!(
+        tui.state
+            .plan_approval_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.plan.trim() == "Check the files.")
+    );
+    assert!(!tui.state.queued_autosend_enabled());
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until("the background answer", background_answer_is_visible);
+}
+
+#[test]
+fn stopping_a_background_turn_preserves_its_partial_reply_without_completing_the_foreground() {
+    let home = crate::test_support::isolate_orca_home();
+    let mut config = config(home.path(), Vec::new());
+    config.approval_mode = ApprovalMode::Plan;
+    let model = HeldModel::serve(&mut config);
+    let mut tui = Tui::start(config);
+    tui.send("Look at the files.");
+    let mut background = model.next();
+    background.start_text("Background answer.\n\n");
+    tui.until(
+        "the background turn's prefix to stream",
+        background_answer_is_visible,
+    );
+    move_the_turn_to_the_background(&mut tui);
+    let task_id = the_turn_id(&tui.state);
+    tui.send("Foreground question.");
+    finish_later_turn(
+        &mut tui,
+        model.next(),
+        "<proposed_plan>\nCheck the files.\n</proposed_plan>",
+    );
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "Look at the files.",
+            BACKGROUND_ANSWER,
+            "Foreground question."
+        ],
+        "a new turn must not hydrate the background stream into its own reply"
+    );
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    crate::surface_client::stop_task(
+        &thread,
+        &task_id,
+        orca_runtime::surface::StopOrigin::AgentsPanel,
+        &tui.control(),
+        &tx,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let event = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("the stop observer reports the terminal task")
+            .into_test_payload();
+        assert!(!matches!(event, TuiEvent::SessionCompleted { .. }));
+        tui.state.update(event);
+        if the_turn_is(&tui.state, TaskStatus::Cancelled) {
+            break;
+        }
+    }
+    assert!(
+        reply_rows(&tui.state.transcript.messages)
+            .iter()
+            .any(|row| row == REPLY_RULE)
+    );
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages)
+            .iter()
+            .filter(|row| row.as_str() == BACKGROUND_ANSWER)
+            .count(),
+        1,
+    );
+    assert!(tui.state.plan_approval_dialog.is_some());
+}
+
+fn background_reply_preserves_reading_position(streaming: bool, following: bool) {
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Foreground question.");
+    let mut foreground = model.next();
+    // Enough rows to scroll inside the streamed answer. The background reply
+    // goes above the top visible line in this case.
+    let text = (0..12)
+        .map(|line| format!("Foreground line {line}.\n\n"))
+        .collect::<String>();
+    let mut held = None;
+    if streaming {
+        foreground.start_text(&text);
+        tui.until("the foreground answer to stream", |state| {
+            reply_rows(&state.transcript.messages)
+                .iter()
+                .any(|row| row == "Foreground line 10.")
+        });
+        held = Some(foreground);
+    } else {
+        finish_later_turn(&mut tui, foreground, &text);
+    }
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 5)).unwrap();
+    let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+    let mut render = |state: &mut AppState| {
+        terminal
+            .draw(|frame| {
+                crate::ui::render_live_messages(frame, frame.area(), state, &theme);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..5)
+            .map(|y| (0..70).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    render(&mut tui.state);
+    if !following {
+        // Scroll to a named earlier line so the comparison checks content,
+        // including when the insertion moves it down by more than one line.
+        tui.state.scroll_up(6);
+        let window = render(&mut tui.state);
+        let line = window
+            .iter()
+            .position(|line| line.contains("Foreground line"))
+            .expect("an earlier foreground line in view");
+        tui.state.scroll_down(line);
+    }
+    let before = render(&mut tui.state);
+    if !following {
+        assert!(before[0].contains("Foreground line"), "{before:?}");
+    }
+    let unseen = tui.state.viewport.unseen_messages;
+    let rows = tui.state.transcript.messages.len();
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until(
+        "the background reply to arrive",
+        background_answer_is_visible,
+    );
+    let after = render(&mut tui.state);
+    assert_eq!(tui.state.viewport.auto_scroll, following);
+    if following {
+        assert_eq!(tui.state.viewport.unseen_messages, 0);
+        assert_eq!(
+            tui.state.viewport.scroll_offset,
+            tui.state.viewport.total_lines - 5
+        );
+        if !streaming {
+            assert!(
+                after.iter().any(|line| line.contains(BACKGROUND_ANSWER)),
+                "{after:?}"
+            );
+        }
+    } else {
+        assert_eq!(after[0], before[0]);
+        assert_eq!(
+            tui.state.viewport.unseen_messages - unseen,
+            tui.state.transcript.messages.len() - rows
+        );
+    }
+    if let Some(request) = held {
+        finish_later_turn(&mut tui, request, "Foreground ends.");
+    }
+}
+
+#[test]
+fn appended_background_reply_keeps_the_readers_place() {
+    background_reply_preserves_reading_position(false, false);
+}
+
+#[test]
+fn inserted_background_reply_keeps_the_readers_place() {
+    background_reply_preserves_reading_position(true, false);
+}
+
+#[test]
+fn appended_background_reply_keeps_following_the_bottom() {
+    background_reply_preserves_reading_position(false, true);
+}
+
+#[test]
+fn inserted_background_reply_keeps_following_the_bottom() {
+    background_reply_preserves_reading_position(true, true);
+}
+
+#[test]
 fn a_background_plan_is_folded_into_the_reply_and_does_not_open_approval() {
     use crate::transcript_state::ChatMessage;
     let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);

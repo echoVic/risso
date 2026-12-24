@@ -1377,6 +1377,16 @@ pub(crate) fn render_live_messages(
             },
         );
         requested_scroll = outcome.adjusted_scroll.unwrap_or(requested_scroll);
+        if let Some((index, line)) = state.viewport.background_reply_anchor.take()
+            && !state.viewport.auto_scroll
+            && let Some(range) = cache.message_row_range(index)
+            && let Some(base) = cache.message_row_range(live_start)
+        {
+            requested_scroll = range
+                .start
+                .saturating_add(line.min(range.len().saturating_sub(1)))
+                .saturating_sub(base.start);
+        }
     }
     state.refresh_transcript_search();
     let viewport =
@@ -2768,7 +2778,7 @@ pub(crate) fn build_lines_for_message(
 /// attempt); `TranscriptRenderCache::retain` marks a survivor dirty whenever
 /// its predecessor was dropped, so this may assume `previous` is always the
 /// message immediately before `message` in the *current* transcript.
-fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool {
+pub(crate) fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool {
     let Some(previous) = previous else {
         return false;
     };

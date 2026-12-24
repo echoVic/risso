@@ -23,6 +23,8 @@ pub(crate) struct ViewportState {
     pub(crate) selection: Option<TranscriptSelection>,
     pub(crate) transcript_area: Option<Rect>,
     pub(crate) viewport_base_row: usize,
+    /// The reader's top line before a reply changed the transcript layout.
+    pub(crate) background_reply_anchor: Option<(usize, usize)>,
     pub(crate) pending_clipboard_copy: Option<String>,
     pub(crate) response_copies: crate::clipboard::ResponseCopies,
     pub(crate) last_left_click: Option<(Instant, u16, u16, u8)>,
@@ -63,6 +65,7 @@ impl ViewportState {
             selection: None,
             transcript_area: None,
             viewport_base_row: 0,
+            background_reply_anchor: None,
             pending_clipboard_copy: None,
             response_copies: crate::clipboard::ResponseCopies::new(),
             last_left_click: None,

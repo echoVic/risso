@@ -673,6 +673,18 @@ pub(crate) struct TranscriptViewport {
 }
 
 impl TranscriptRenderCache {
+    /// Finds the message and intra-message line at an absolute visual row.
+    pub(crate) fn row_anchor(&self, row: usize) -> Option<(usize, usize)> {
+        if row >= *self.cumulative_heights.last()? {
+            return None;
+        }
+        let index = self
+            .cumulative_heights
+            .partition_point(|height| *height <= row)
+            - 1;
+        Some((index, row - self.cumulative_heights[index]))
+    }
+
     pub(crate) fn message_row_range(&self, message_index: usize) -> Option<std::ops::Range<usize>> {
         let start = *self.cumulative_heights.get(message_index)?;
         let end = *self

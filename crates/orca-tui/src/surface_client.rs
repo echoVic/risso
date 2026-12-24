@@ -897,31 +897,17 @@ pub(crate) fn stop_task(
         };
     }
     if task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession {
-        let mut activation =
-            SurfaceActivationGuard::begin(controller).map_err(|error| error.to_string())?;
-        let operation_id = task
-            .parent_operation
-            .clone()
-            .ok_or_else(|| format!("surface task '{task_id}' has no owning operation"))?;
-        let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
-        guard.bind_operation(operation_id.clone());
-        guard.preserve_operation();
-        let mut subscription = surface
-            .claim_subscription(&attachment.subscription)
-            .ok_or_else(|| "typed TUI task-stop subscription unavailable".to_string())?;
-        let mut projection =
-            TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
-        projection.focus_operation(operation_id.clone());
+        let Some(operation_id) = task.parent_operation.clone() else {
+            detach(&surface, &attachment.client);
+            return Err(format!("surface task '{task_id}' has no owning operation").into());
+        };
         let result = attachment.client.task_control(
             SurfaceRequestId::new(),
             TaskControlAction::Stop {
-                fence: SurfaceTaskFence {
-                    task_id: task.task_id.clone(),
-                    task_revision: task.revision,
-                    background_owner: task.background_fence.clone(),
-                },
+                fence: task_stop_fence(task),
             },
         );
+        detach(&surface, &attachment.client);
         match result.map_err(|error| format!("typed TUI task stop failed: {error:?}"))? {
             MutationReply::Committed { .. } => {}
             MutationReply::Deferred { mutation, .. } => {
@@ -935,27 +921,10 @@ pub(crate) fn stop_task(
                 return Err(format!("typed TUI task stop did not commit: {mutation:?}").into());
             }
         }
-        controller
-            .install_surface(attachment.client.clone(), operation_id.clone())
+        // A stop can keep part of the reply. Observe it through the same
+        // presentation path as a completed background reply.
+        spawn_background_presentation(&surface, operation_id, controller, event_tx.clone())
             .map_err(|error| error.to_string())?;
-        activation.disarm();
-        guard.controller_installed();
-        let outcome = drain_operation(
-            &surface,
-            &attachment.client,
-            &operation_id,
-            &mut subscription,
-            &mut projection,
-            controller,
-            event_tx,
-        )
-        .map_err(|error| error.to_string())?;
-        if !matches!(
-            outcome,
-            TuiHostedOperationOutcome::Turn { ref status } if status == "backgrounded"
-        ) {
-            guard.terminal_observed();
-        }
         let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
         return Ok((
             SurfaceProjectionState::from_surface_snapshot(&snapshot),
