@@ -8932,9 +8932,8 @@ fn reconcile_foreground_history_on_start(
             _ => {}
         }
     }
-    // Legacy user rows have neither ID. Match them by their position among
-    // the journaled surface batches, so an earlier identical prompt cannot
-    // stand for the interrupted one. New files skip this additional scan.
+    // Legacy user rows have neither ID. Match them to the resolved input
+    // preceding them in the journal. New files skip this additional scan.
     let mut unscoped_prompts = VecDeque::new();
     if has_unscoped_prompts {
         use crate::thread_store::{
@@ -8973,13 +8972,12 @@ fn reconcile_foreground_history_on_start(
     let mut restored = Vec::new();
     let mut steers = Vec::new();
     let mut last_offset = 0;
-    let mut replay = replay.peekable();
-    while let Some(entry) = replay.next() {
+    for entry in replay {
         let entry = entry.map_err(|error| startup_error(&error))?;
         if !entry.committed {
             continue;
         }
-        let offset = entry.line.end;
+        let offset = entry.offset;
         let batch = entry.batch;
         let mut tool_history = entry.tool_history;
         let mut restore = |id, turn, message| {
@@ -9063,22 +9061,18 @@ fn reconcile_foreground_history_on_start(
                         orca_core::conversation::UserOrigin::Risso
                     };
                     if !unscoped_prompts.is_empty() {
-                        let next_batch_offset = replay
-                            .peek()
-                            .and_then(|entry| entry.as_ref().ok())
-                            .map_or(u64::MAX, |next| next.line.start);
                         while unscoped_prompts
                             .front()
                             .is_some_and(|(at, _, _)| *at < offset)
                         {
                             unscoped_prompts.pop_front();
                         }
-                        if let Some(index) = unscoped_prompts
-                            .iter()
-                            .take_while(|(at, _, _)| *at < next_batch_offset)
-                            .position(|(_, saved, saved_images)| {
-                                *saved == content && saved_images.len() == images.len()
-                            })
+                        if let Some(index) =
+                            unscoped_prompts
+                                .iter()
+                                .position(|(_, saved, saved_images)| {
+                                    *saved == content && saved_images.len() == images.len()
+                                })
                         {
                             unscoped_prompts.remove(index);
                             journaled_prompt_turns.insert(generation.logical_turn_id.clone());
@@ -9243,7 +9237,6 @@ fn reconcile_foreground_history_on_start(
             }
         }
     }
-    drop(replay);
     // A live steer is journaled before the loop sends it to the provider.
     // Anything still missing goes after the interrupted turn's tool groups.
     restored.extend(steers.into_iter().map(|(id, turn, message)| {
