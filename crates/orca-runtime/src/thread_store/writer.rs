@@ -99,6 +99,8 @@ static MANUAL_COMPACTION_SNAPSHOT_POST_WRITE_FAILURES: OnceLock<Mutex<HashSet<Pa
     OnceLock::new();
 #[cfg(test)]
 static BACKGROUND_REPLY_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static BACKGROUND_REPLY_POST_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 pub(crate) fn read_manual_compaction_snapshot(
     path: &Path,
@@ -164,6 +166,15 @@ impl SessionWriter {
         } else {
             failures.remove(path);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_background_reply_after_write_once(path: &Path) {
+        BACKGROUND_REPLY_POST_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf());
     }
 
     pub(crate) fn read_alarms_snapshot(path: &Path) -> io::Result<Option<AlarmsRecord>> {
@@ -3635,24 +3646,6 @@ impl SessionWriter {
             sync_directory(self.path.parent().unwrap_or_else(|| Path::new(".")))
                 .map_err(io::Error::other)
         };
-        // The prior write can be present after an unsuccessful sync.
-        for record in iter_records(&self.path, HydrateImages::None)? {
-            if let SessionRecord::SemanticEvent { event } = record?
-                && let Some(existing) = conversation_record_from_semantic_event(&event)?
-                && existing.item_id == reply.item_id
-            {
-                file.sync_all()?;
-                sync_parent()?;
-                records.push(existing);
-                return Ok(());
-            }
-        }
-        let reply_line = encode_record_line(
-            &self.path,
-            &SessionRecord::SemanticEvent {
-                event: event.clone(),
-            },
-        )?;
         let note = context.map(|text| {
             StoredConversationRecord::identified(
                 ConversationItemId::new(),
@@ -3660,6 +3653,44 @@ impl SessionWriter {
                 StoredMessage::from(&Message::system(text.to_owned())),
             )
         });
+        // The prior write can be present after an unsuccessful sync.
+        let mut previous = None;
+        for record in iter_records(&self.path, HydrateImages::None)? {
+            let record = record?;
+            if let SessionRecord::SemanticEvent { event } = &record
+                && let Some(existing) = conversation_record_from_semantic_event(event)?
+                && existing.item_id == reply.item_id
+            {
+                file.sync_all()?;
+                sync_parent()?;
+                if let Some(expected) = context
+                    && let Some(SessionRecord::Message {
+                        id,
+                        turn_id,
+                        message,
+                    }) = previous
+                    && turn_id == reply.turn_id
+                    && matches!(&message, StoredMessage::System { content, .. }
+                        if *content == redact_sensitive_text(expected))
+                {
+                    records.push(StoredConversationRecord {
+                        item_id: id,
+                        turn_id,
+                        message,
+                        completed_model_items: None,
+                    });
+                }
+                records.push(existing);
+                return Ok(());
+            }
+            previous = Some(record);
+        }
+        let reply_line = encode_record_line(
+            &self.path,
+            &SessionRecord::SemanticEvent {
+                event: event.clone(),
+            },
+        )?;
         let result = if let Some(note) = &note {
             let note_line = encode_record_line(&self.path, &note.as_session_record())?;
             // Both lines must survive together, including when killed during a write.
@@ -3692,6 +3723,15 @@ impl SessionWriter {
             if note.is_some() {
                 sync_parent()?;
             }
+        }
+        #[cfg(test)]
+        if BACKGROUND_REPLY_POST_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(&self.path)
+        {
+            return Err(io::Error::other("injected background reply sync failure"));
         }
         if let Some(note) = note {
             records.push(note);

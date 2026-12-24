@@ -9338,6 +9338,88 @@ fn a_background_history_write_failure_allows_the_next_turn() {
     host.shutdown().unwrap();
 }
 
+#[test]
+fn a_background_reply_retry_uses_the_context_of_the_first_write() {
+    for separated in [false, true] {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        let mut thread = RuntimeThread::start(&config, "retry a background reply").unwrap();
+        let turn = TurnId::new();
+        let reply = crate::model_response::RuntimeModelResponse::from_parts(
+            orca_core::provider_types::ProviderResponse {
+                steps: Vec::new(), assistant_content: Some("Background answer.".into()),
+                assistant_reasoning: None, tool_calls: Vec::new(), usage: None,
+            }, orca_core::thread_item_projection::ModelResponseIdentity::new(turn.clone()),
+        );
+        let prompt = "First question.";
+        let later_prompt = "Later question.";
+        let writer = thread.session_mut().writer_mut().unwrap();
+        writer.enter_turn(turn.clone());
+        writer.append_message(&Message::user(prompt.into())).unwrap();
+        let path = writer.path().to_path_buf();
+        let mut snapshot = initial_surface_snapshot(
+            surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes()).unwrap(),
+            surface::SurfaceIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+            surface::ThreadOwnerEpoch::new(1), surface::ThreadPersistence::EphemeralAttached,
+            &config, "retry a background reply", None,
+        ).unwrap();
+        let user_item = |turn_id, text: &str| surface::SurfaceItem::UserMessage {
+            id: surface::SurfaceItemId::new(), turn_id, pinned: false,
+            input: surface::SurfaceUserInputState::Pending {
+                presentation: surface::SurfaceInputPresentation::Visible {
+                    text: surface::DisplayText::new(text),
+                },
+                correlation_id: surface::SurfaceInputCorrelationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                ).unwrap(),
+            },
+            origin: surface::SurfaceItemOrigin::UserInput,
+        };
+        snapshot.items.push(user_item(turn, prompt));
+        let add_later_prompt = |thread: &mut RuntimeThread, snapshot: &mut surface::SurfaceSnapshot| {
+            let turn = TurnId::new();
+            let writer = thread.session_mut().writer_mut().unwrap();
+            writer.enter_turn(turn.clone());
+            writer.append_message(&Message::user(later_prompt.into())).unwrap();
+            snapshot.items.push(user_item(turn, later_prompt));
+        };
+        if separated {
+            add_later_prompt(&mut thread, &mut snapshot);
+        }
+        let mut events = thread.event_factory();
+        let mut context = None;
+        crate::thread_store::SessionWriter::fail_background_reply_after_write_once(&path);
+        let error = journal_background_provider_reply(
+            &mut thread, &mut events, &snapshot, &reply, &mut context,
+        ).unwrap_err();
+        assert!(error.to_string().contains("injected background reply sync failure"));
+        if !separated {
+            add_later_prompt(&mut thread, &mut snapshot);
+        }
+        journal_background_provider_reply(
+            &mut thread, &mut events, &snapshot, &reply, &mut context,
+        ).unwrap();
+        let reply_and_note = |messages: &[Message]| messages.iter()
+            .filter(|message| message.background_reply_prompt().is_some()
+                || message.content_str() == Some("Background answer."))
+            .map(|message| message.content_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let saved = crate::thread_store::read_transcript(&path).unwrap();
+        let mut expected = Vec::new();
+        if separated {
+            expected.push(Message::background_reply_context(Some(prompt)));
+        }
+        expected.push("Background answer.".into());
+        assert_eq!(reply_and_note(&saved.messages), expected);
+        assert_eq!(reply_and_note(&thread.session().conversation().messages), expected,
+            "retry added a context note that was absent from the first write");
+        let records = thread.session().conversation_records().unwrap();
+        let written_messages = records.into_iter().map(|record| Message::from(record.message))
+            .collect::<Vec<_>>();
+        assert_eq!(reply_and_note(&written_messages), expected);
+    }
+}
+
 fn durable_provider_outcome_recovery_fixture_path() -> PathBuf {
     PathBuf::from(
         std::env::var_os("ORCA_HOME").expect("ORCA_HOME for durable provider outcome child"),

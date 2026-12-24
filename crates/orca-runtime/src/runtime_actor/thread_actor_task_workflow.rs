@@ -442,12 +442,12 @@ impl ThreadActor {
         }
         while let Some(pending) = self.deferred_provider_replies.front_mut() {
             let state = self.state.as_mut().expect("history has its conversation");
-            let reply = pending.reply.as_ref().expect("queued background reply");
             if let Err(error) = journal_background_provider_reply(
                 &mut state.thread,
                 &mut state.events,
                 self.resident_surface.coordinator.state().snapshot(),
-                reply,
+                &pending.reply,
+                &mut pending.context,
             ) {
                 if let Some(writer) = state.thread.session_mut().writer_mut() {
                     writer.mark_degraded();
@@ -1113,8 +1113,14 @@ impl ThreadActor {
                 surface::OperationTerminal::Cancelled { .. }
             ),
         );
-        if pending.reply.is_some() {
-            self.deferred_provider_replies.push_back(pending.clone());
+        if let Some(reply) = pending.reply.take() {
+            self.deferred_provider_replies
+                .push_back(PendingBackgroundReply {
+                    typed: pending.typed.clone(),
+                    reply,
+                    context: None,
+                    retry_at: tokio::time::Instant::now(),
+                });
         } else {
             Self::clear_mirrored_provider_outcome(&pending.typed);
         }

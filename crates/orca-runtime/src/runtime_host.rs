@@ -9181,6 +9181,7 @@ fn journal_background_provider_reply(
     events: &mut EventFactory,
     snapshot: &surface::SurfaceSnapshot,
     response: &crate::model_response::RuntimeModelResponse,
+    context: &mut Option<Option<String>>,
 ) -> Result<(), RuntimeHostError> {
     let completed = response.completed();
     if thread
@@ -9190,13 +9191,16 @@ fn journal_background_provider_reply(
     {
         return Ok(());
     }
-    let (prompt, separated) =
-        background_reply_prompt(thread, snapshot, response).map_err(|error| {
-            RuntimeHostError::ThreadStartFailed {
-                message: format!("failed to find the prompt of a background reply: {error}"),
-            }
-        })?;
-    let context = separated.then(|| Message::background_reply_context(prompt.as_deref()));
+    if context.is_none() {
+        let (prompt, separated) =
+            background_reply_prompt(thread, snapshot, response).map_err(|error| {
+                RuntimeHostError::ThreadStartFailed {
+                    message: format!("failed to find the prompt of a background reply: {error}"),
+                }
+            })?;
+        *context = Some(separated.then(|| Message::background_reply_context(prompt.as_deref())));
+    }
+    let context = context.as_ref().expect("computed background reply context");
     if thread.session_mut().writer_mut().is_some() {
         let mut event = events.model_response_completed(&completed);
         // The writer consumes this hint and commits the system message and
@@ -9208,7 +9212,7 @@ fn journal_background_provider_reply(
     }
     let conversation = thread.session_mut().conversation_mut();
     if let Some(context) = context {
-        conversation.add_system(context);
+        conversation.add_system(context.clone());
     }
     conversation.internal_context.note_assistant_turn();
     conversation.messages.push(completed.assistant_message());
@@ -9385,7 +9389,7 @@ fn reconcile_durable_provider_outcomes_on_start(
     projected.sort_by_key(|(position, _, _)| *position);
     for (_, task, reply) in projected {
         if let Some(reply) = background_provider_reply(Some(&reply)) {
-            journal_background_provider_reply(thread, &mut events, snapshot, reply)?;
+            journal_background_provider_reply(thread, &mut events, snapshot, reply, &mut None)?;
             if let Some(operation) = task.parent_operation.as_ref().and_then(|id| {
                 snapshot
                     .operation_history
@@ -9901,6 +9905,7 @@ fn reconcile_durable_provider_outcomes_on_start(
                 &mut events,
                 coordinator.state().snapshot(),
                 reply,
+                &mut None,
             )?;
         }
         let terminal_batch = runtime_surface_event_batch(
@@ -14141,7 +14146,7 @@ struct ThreadActor {
     operation_ids: OperationIdAllocator,
     active: Option<ActiveOperation>,
     background_controller: ResidentBackgroundController,
-    deferred_provider_replies: VecDeque<PendingTypedProviderCompletion>,
+    deferred_provider_replies: VecDeque<PendingBackgroundReply>,
     goal_controller: GoalOperationController<
         ThreadCommand,
         PendingSurfaceGoalCompletionRecovery,
@@ -16990,6 +16995,14 @@ impl ScheduledBackgroundRetry for PendingTypedProviderPreparation {
 enum TypedProviderCompletionStage {
     Completion,
     Terminal,
+}
+
+struct PendingBackgroundReply {
+    typed: TypedProviderBackground,
+    reply: crate::model_response::RuntimeModelResponse,
+    /// Outer None means no history write has been attempted yet.
+    context: Option<Option<String>>,
+    retry_at: tokio::time::Instant,
 }
 
 #[derive(Clone)]
