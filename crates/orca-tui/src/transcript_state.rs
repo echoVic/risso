@@ -129,7 +129,8 @@ pub(crate) struct TranscriptState {
         std::collections::HashSet<orca_runtime::surface::SurfaceItemId>,
     pub(crate) handed_off_reply_revisions:
         HashMap<orca_runtime::surface::SurfaceOperationId, std::ops::RangeInclusive<u64>>,
-    pub(crate) background_reply_revisions: std::collections::HashSet<u64>,
+    /// Surface position of each row from a live background reply.
+    pub(crate) background_reply_revisions: HashMap<u64, u64>,
     pub(crate) pending_deliveries: Vec<PresentedDelivery>,
 }
 
@@ -137,7 +138,7 @@ impl TranscriptState {
     pub(crate) fn is_background_reply_row(&self, index: usize) -> bool {
         self.message_revisions
             .get(index)
-            .is_some_and(|revision| self.background_reply_revisions.contains(revision))
+            .is_some_and(|revision| self.background_reply_revisions.contains_key(revision))
     }
 
     pub(crate) fn has_only_welcome_notices(&self) -> bool {

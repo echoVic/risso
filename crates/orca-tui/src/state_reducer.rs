@@ -2346,7 +2346,7 @@ impl AppState {
             .rposition(|(message, revision)| {
                 self.transcript
                     .background_reply_revisions
-                    .contains(revision)
+                    .contains_key(revision)
                     || !matches!(
                         message,
                         ChatMessage::Reasoning { .. }
@@ -2592,7 +2592,7 @@ impl AppState {
                         && !self
                             .transcript
                             .background_reply_revisions
-                            .contains(revision) =>
+                            .contains_key(revision) =>
                 {
                     Some(plan.clone())
                 }
@@ -2653,11 +2653,11 @@ impl AppState {
             .skip(self.transcript.call_start)
             .rev()
             .take_while(|(row, revision)| {
-                !self
-                    .transcript
-                    .background_reply_revisions
-                    .contains(revision)
-                    && match row {
+                if let Some(position) = self.transcript.background_reply_revisions.get(revision) {
+                    // Independent observers can deliver replies in either order.
+                    *position > reply.position
+                } else {
+                    match row {
                         ChatMessage::ToolCall { status, .. } => {
                             matches!(status.as_str(), "receiving" | "running")
                         }
@@ -2667,10 +2667,11 @@ impl AppState {
                         | ChatMessage::ProposedPlan(_) => reply_open,
                         _ => false,
                     }
+                }
             })
             .count();
         let at = self.transcript.messages.len() - tail;
-        self.splice_background_reply_rows(at, reply.rows);
+        self.splice_background_reply_rows(at, reply.position, reply.rows);
     }
 
     /// Move the live plan out of the bottom panel and into the scrollback as an archived

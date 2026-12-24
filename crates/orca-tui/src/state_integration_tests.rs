@@ -7026,6 +7026,37 @@ fn a_foreground_delta_starts_a_new_row_after_a_background_reply() {
 }
 
 #[test]
+fn background_replies_from_separate_observers_follow_surface_order() {
+    use crate::surface_projection::BackgroundReply;
+    use orca_runtime::surface::SurfaceItemId;
+
+    let mut state = state();
+    state.push_message(ChatMessage::User("Foreground question.".into()));
+    state.update(TuiEvent::MessageDelta("Foreground answer.\n\n".into()));
+    for (position, prompt, answer) in [
+        (3, "Second question.", "Second answer."),
+        (2, "First question.", "First answer."),
+    ] {
+        state.update(TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+            operation: SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap(),
+            id: SurfaceItemId::new(),
+            position,
+            label: Some(crate::surface_projection::background_reply_label(Some(prompt))),
+            rows: vec![ChatMessage::Assistant(answer.into())],
+        })));
+    }
+    assert_eq!(transcript_lines(&state), [
+        "user: Foreground question.",
+        "notice: ── Reply to “First question.” ──",
+        "assistant: First answer.",
+        "notice: ── Reply to “Second question.” ──",
+        "assistant: Second answer.",
+        "assistant: Foreground answer.",
+    ]);
+}
+
+#[test]
 fn foreground_tail_survives_a_projection_with_only_background_work() {
     let mut state = state();
     let owner = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();

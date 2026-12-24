@@ -1673,7 +1673,12 @@ impl AppState {
         }
     }
 
-    pub(crate) fn splice_background_reply_rows(&mut self, at: usize, rows: Vec<ChatMessage>) {
+    pub(crate) fn splice_background_reply_rows(
+        &mut self,
+        at: usize,
+        position: u64,
+        rows: Vec<ChatMessage>,
+    ) {
         self.reconcile_message_tracking();
         let count = rows.len();
         let inserted = at < self.transcript.messages.len();
@@ -1703,7 +1708,9 @@ impl AppState {
         let mut revisions = Vec::with_capacity(count);
         for _ in &rows {
             let revision = self.allocate_message_revision();
-            self.transcript.background_reply_revisions.insert(revision);
+            self.transcript
+                .background_reply_revisions
+                .insert(revision, position);
             revisions.push(revision);
         }
         self.transcript.messages.splice(at..at, rows);
@@ -2007,12 +2014,14 @@ impl AppState {
             self.invalidate_selection();
         }
         let revision = self.allocate_message_revision();
-        if self
+        if let Some(position) = self
             .transcript
             .background_reply_revisions
             .remove(&old_revision)
         {
-            self.transcript.background_reply_revisions.insert(revision);
+            self.transcript
+                .background_reply_revisions
+                .insert(revision, position);
         }
         self.transcript.message_revisions[index] = revision;
         self.transcript.render_cache.invalidate(index);
