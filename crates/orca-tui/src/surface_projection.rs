@@ -976,7 +976,176 @@ pub(crate) fn positioned_history_after_rewinds<'a>(
         start = boundary;
     }
     rows.extend(positioned_rows(snapshot, &snapshot.items[start..]));
-    with_calls_ended_with_their_turn(snapshot, rows, cut_inside)
+    let mut rows = with_calls_ended_with_their_turn(snapshot, rows, cut_inside);
+    let mut labels = background_replies(snapshot, None)
+        .into_iter()
+        .filter_map(|reply| Some((reply.position, reply.label?)))
+        .collect::<BTreeMap<_, _>>();
+    let mut index = 0;
+    while index < rows.len() {
+        let position = rows[index].position;
+        if let Some(label) = position.and_then(|position| labels.remove(&position)) {
+            rows.insert(
+                index,
+                PositionedHistoryRow {
+                    message: background_reply_rule(label),
+                    position,
+                    system_text: None,
+                    turn_id: None,
+                },
+            );
+            index += 1;
+        }
+        index += 1;
+    }
+    rows
+}
+
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct BackgroundReply {
+    pub(crate) operation: SurfaceOperationId,
+    pub(crate) id: orca_runtime::surface::SurfaceItemId,
+    pub(crate) position: u64,
+    pub(crate) label: Option<String>,
+    pub(crate) rows: Vec<crate::transcript_state::ChatMessage>,
+}
+
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct BackgroundTurnDiagnostic {
+    pub(crate) operation: SurfaceOperationId,
+    pub(crate) position: u64,
+    pub(crate) reply_position: Option<u64>,
+    pub(crate) label: Option<String>,
+    pub(crate) diagnostic: crate::diagnostics::TuiDiagnostic,
+}
+
+pub(crate) fn background_reply_rule(label: String) -> crate::transcript_state::ChatMessage {
+    crate::transcript_state::ChatMessage::System {
+        text: label,
+        expanded: false,
+    }
+}
+
+pub(crate) fn background_reply_label(prompt: Option<&str>) -> String {
+    match prompt {
+        Some(prompt) => format!(
+            "── Reply to “{}” ──",
+            prompt.lines().next().unwrap_or_default()
+        ),
+        None => "── Reply of a background turn ──".to_owned(),
+    }
+}
+
+fn background_reply_label_after(
+    before: &[SurfaceItem],
+    own_turn: &orca_runtime::surface::SurfaceTurnId,
+    turn: &orca_runtime::surface::SurfaceTurnId,
+) -> Option<String> {
+    let prompt_at = before.iter().position(|item| {
+        matches!(item, SurfaceItem::UserMessage { turn_id, .. } if turn_id == own_turn || turn_id == turn)
+    });
+    orca_runtime::background_turn::reply_is_separated(
+        prompt_at.is_some(),
+        own_turn,
+        turn,
+        before
+            .iter()
+            .skip(prompt_at.map_or(0, |index| index + 1))
+            .map(orca_runtime::background_turn::reply_context_item),
+    )
+    .then(|| {
+        let prompt = before.iter().find_map(|item| match item {
+            SurfaceItem::UserMessage {
+                turn_id,
+                origin: orca_runtime::surface::SurfaceItemOrigin::UserInput,
+                ..
+            } if turn_id == own_turn => match history_message_from_surface_item(item, &[]) {
+                Some(crate::transcript_state::ChatMessage::User(text)) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        });
+        background_reply_label(prompt.as_deref())
+    })
+}
+
+pub(crate) fn background_replies(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    operation_id: Option<&SurfaceOperationId>,
+) -> Vec<BackgroundReply> {
+    use crate::transcript_state::ChatMessage;
+    if snapshot.background_reply_items.is_empty() {
+        return Vec::new();
+    }
+    let turns = snapshot
+        .operation_history
+        .iter()
+        .filter(|operation| operation_id.is_none_or(|id| id == &operation.operation_id))
+        .flat_map(|operation| {
+            operation_turn_ids(operation).into_iter().map(move |turn| {
+                (
+                    turn,
+                    (
+                        operation.initial_logical_turn_id.as_ref(),
+                        &operation.operation_id,
+                    ),
+                )
+            })
+        })
+        .collect::<BTreeMap<_, _>>();
+    let position = |id: &orca_runtime::surface::SurfaceItemId| {
+        snapshot
+            .transcript_positions
+            .get(&format!("item:{}", id.as_str()))
+            .map(|seq| seq.get())
+    };
+    let mut replies = Vec::new();
+    let mut index = 0;
+    while index < snapshot.items.len() {
+        let first = &snapshot.items[index];
+        let start = index;
+        index += 1;
+        let Some(turn) = assistant_item_turn_id(first) else {
+            continue;
+        };
+        let Some((initial, operation)) = turns.get(turn) else {
+            continue;
+        };
+        let id = assistant_item_id(first).expect("assistant item");
+        if !snapshot.background_reply_items.contains(id) {
+            continue;
+        }
+        let Some(at) = position(id) else { continue };
+        while snapshot
+            .items
+            .get(index)
+            .and_then(assistant_item_id)
+            .is_some_and(|id| position(id) == Some(at))
+        {
+            index += 1;
+        }
+        let label =
+            background_reply_label_after(&snapshot.items[..start], initial.unwrap_or(turn), turn);
+        let rows =
+            history_messages_from_surface_items(&snapshot.items[start..index], &snapshot.tools);
+        if rows.iter().any(|row| {
+            matches!(
+                row,
+                ChatMessage::Assistant(_) | ChatMessage::ProposedPlan(_)
+            )
+        }) {
+            replies.push(BackgroundReply {
+                operation: (*operation).clone(),
+                id: id.clone(),
+                position: at,
+                label,
+                rows,
+            });
+        }
+    }
+    replies
 }
 
 /// `rows`, and after the last row of a turn the rows of its calls that ended
@@ -1063,14 +1232,7 @@ fn positioned_rows<'a>(
 
 /// The turn that showed `item`, for the items a turn shows.
 pub(crate) fn item_turn_id(item: &SurfaceItem) -> Option<&orca_runtime::surface::SurfaceTurnId> {
-    match item {
-        SurfaceItem::SystemMessage { .. } => None,
-        SurfaceItem::UserMessage { turn_id, .. }
-        | SurfaceItem::AssistantMessage { turn_id, .. }
-        | SurfaceItem::AssistantReasoning { turn_id, .. }
-        | SurfaceItem::AssistantPlan { turn_id, .. }
-        | SurfaceItem::ToolResultMessage { turn_id, .. } => Some(turn_id),
-    }
+    orca_runtime::background_turn::reply_context_item(item).0
 }
 
 #[cfg(test)]
@@ -1214,6 +1376,15 @@ fn assistant_responses(items: &[SurfaceItem]) -> Vec<&[SurfaceItem]> {
     }
     responses.push(&items[start..]);
     responses
+}
+
+fn assistant_item_id(item: &SurfaceItem) -> Option<&orca_runtime::surface::SurfaceItemId> {
+    match item {
+        SurfaceItem::AssistantMessage { id, .. }
+        | SurfaceItem::AssistantReasoning { id, .. }
+        | SurfaceItem::AssistantPlan { id, .. } => Some(id),
+        _ => None,
+    }
 }
 
 fn assistant_item_turn_id(item: &SurfaceItem) -> Option<&orca_runtime::surface::SurfaceTurnId> {
@@ -1477,6 +1648,55 @@ pub(crate) struct TuiSurfaceProjection {
 }
 
 impl TuiSurfaceProjection {
+    pub(crate) fn background_replies_for(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Vec<BackgroundReply> {
+        self.reducer_state.as_ref().map_or_else(Vec::new, |state| {
+            background_replies(state.snapshot(), Some(operation_id))
+        })
+    }
+
+    pub(crate) fn background_turn_diagnostic(
+        &self,
+        operation_id: &SurfaceOperationId,
+        position: u64,
+        kept_reply_position: Option<u64>,
+    ) -> Option<BackgroundTurnDiagnostic> {
+        let snapshot = self.reducer_state.as_ref()?.snapshot();
+        let operation = snapshot
+            .operation_history
+            .iter()
+            .find(|op| &op.operation_id == operation_id)?;
+        let terminal = &operation.terminal.as_ref()?.terminal;
+        if matches!(
+            terminal,
+            OperationTerminal::Cancelled {
+                reason: orca_runtime::surface::CancelReason::User
+            }
+        ) {
+            return None;
+        }
+        let diagnostic = crate::diagnostics::TuiDiagnostic::from_surface_terminal(terminal)?;
+        let label = if kept_reply_position.is_some() {
+            None
+        } else if let Some(turn) = operation.initial_logical_turn_id.as_ref() {
+            let reply_turn = operation
+                .agent_loop_turns
+                .last()
+                .map_or(turn, |step| &step.turn_id);
+            background_reply_label_after(&snapshot.items, turn, reply_turn)
+        } else {
+            Some(background_reply_label(None))
+        };
+        Some(BackgroundTurnDiagnostic {
+            operation: operation_id.clone(),
+            position,
+            reply_position: kept_reply_position,
+            label,
+            diagnostic,
+        })
+    }
     pub(crate) fn from_snapshot(cursor: SurfaceCursor, streams: &[SurfaceAssistantStream]) -> Self {
         Self {
             cursor,
@@ -1574,6 +1794,16 @@ impl TuiSurfaceProjection {
         self.hydrate_streams(TuiEvent::OpenMessageRestored)
     }
 
+    fn operation_is_presented_in_background(&self, operation: &SurfaceOperationId) -> bool {
+        self.reducer_state.as_ref().is_some_and(|state| {
+            state.snapshot().tasks.iter().any(|task| {
+                task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession
+                    && task.backgrounded
+                    && task.parent_operation.as_ref() == Some(operation)
+            })
+        })
+    }
+
     fn hydrate_streams(&mut self, message: fn(String) -> TuiEvent) -> Vec<TuiEvent> {
         let mut projected = Vec::new();
         if let Some(start) = self.pending_turn_started.take() {
@@ -1589,6 +1819,11 @@ impl TuiSurfaceProjection {
                 .filter_map(|stream_id| self.assistant_streams.get(stream_id))
                 .filter(|stream| {
                     stream.state == SurfaceAssistantStreamState::Open
+                        && !self.operation_is_presented_in_background(&stream.fence.operation_id)
+                        && self
+                            .focused_operation
+                            .as_ref()
+                            .is_none_or(|operation| &stream.fence.operation_id == operation)
                         && !stream.text.as_str().is_empty()
                 })
                 .map(|stream| match stream.channel {
@@ -1912,6 +2147,50 @@ impl TuiSurfaceProjection {
         let mut goal = self.goal.clone();
         let mut projected = Vec::new();
         for envelope in batch.events.as_slice() {
+            let owner = match (&envelope.scope, &envelope.event) {
+                (orca_runtime::surface::SurfaceScope::Background { fence }, _) => {
+                    Some(&fence.operation_fence.operation_id)
+                }
+                (_, SurfaceEvent::Plan(plan)) => plan
+                    .causative_generation
+                    .as_ref()
+                    .map(|fence| &fence.operation_id),
+                _ => None,
+            };
+            if let Some(owner) = owner
+                && matches!(
+                    &envelope.event,
+                    SurfaceEvent::Assistant(_) | SurfaceEvent::Tool(_) | SurfaceEvent::Plan(_)
+                )
+                && self.operation_is_presented_in_background(owner)
+            {
+                if let SurfaceEvent::Assistant(
+                    AssistantPatch::ResponseCompleted { response }
+                    | AssistantPatch::ResponseKept { response, .. },
+                ) = &envelope.event
+                    && focused_operation.is_some()
+                    && let Some(state) = &next_reducer_state
+                    && let Some(reply) = background_replies(state.snapshot(), Some(owner))
+                        .into_iter()
+                        .find(|reply| {
+                            response
+                                .message_item
+                                .as_ref()
+                                .is_some_and(|item| item.id == reply.id)
+                                || response
+                                    .reasoning_item
+                                    .as_ref()
+                                    .is_some_and(|item| item.id == reply.id)
+                                || response
+                                    .plan_item
+                                    .as_ref()
+                                    .is_some_and(|item| item.id == reply.id)
+                        })
+                {
+                    projected.push(TuiEvent::BackgroundReplyLanded(Box::new(reply)));
+                }
+                continue;
+            }
             match &envelope.event {
                 SurfaceEvent::Assistant(AssistantPatch::StreamOpened { stream }) => {
                     if !assistant_streams.contains_key(&stream.stream_id) {
@@ -3211,6 +3490,7 @@ mod tests {
             operation_history: Vec::new(),
             items: Vec::new(),
             transcript_positions: Default::default(),
+            background_reply_items: Default::default(),
             assistant_streams: Vec::new(),
             tools: Vec::new(),
             plan: SurfacePlanSnapshot {

@@ -2861,7 +2861,7 @@ impl RuntimeThreadStartRequest {
         self
     }
 
-    fn start(self) -> io::Result<RuntimeThread> {
+    fn start(self, defer_resume_writes: bool) -> io::Result<RuntimeThread> {
         let inherited_conversation = self.inherited_conversation;
         // The servers connect in the background. A turn waits, before its
         // first model request, only for those still connecting.
@@ -2878,6 +2878,7 @@ impl RuntimeThreadStartRequest {
             mcp_registry,
             self.prepared_record_meta,
             self.prepared_runtime_thread_id,
+            defer_resume_writes,
         )?;
         if let Some(mut conversation) = inherited_conversation {
             // Preserve the inherited provider-cache prefix unless it advertises
@@ -2957,7 +2958,6 @@ impl RuntimeThreadStartRequest {
                     owner_lease,
                     persistence: PreparedSurfacePersistence::EphemeralAttached,
                 }),
-                resume_scope_replacement: None,
             });
         }
         if let Some(close_after) = self.ephemeral_one_shot {
@@ -2993,7 +2993,6 @@ impl RuntimeThreadStartRequest {
                         close_after,
                     },
                 }),
-                resume_scope_replacement: None,
             });
         }
         let (thread_id, path) = match self.config.history_mode.clone() {
@@ -3109,7 +3108,6 @@ impl RuntimeThreadStartRequest {
                 return Ok(PreparedRuntimeThreadStart {
                     request: self,
                     surface_owner: None,
-                    resume_scope_replacement: None,
                 });
             }
         };
@@ -3117,7 +3115,6 @@ impl RuntimeThreadStartRequest {
             return Ok(PreparedRuntimeThreadStart {
                 request: self,
                 surface_owner: None,
-                resume_scope_replacement: None,
             });
         };
         let surface_thread_id = surface::SurfaceThreadId::try_from_bytes(*raw_thread_id.as_bytes())
@@ -3152,9 +3149,11 @@ impl RuntimeThreadStartRequest {
                 thread_id,
                 surface_thread_id,
                 owner_lease,
-                persistence: PreparedSurfacePersistence::Recorded { path },
+                persistence: PreparedSurfacePersistence::Recorded {
+                    path,
+                    resume_scope_replacement,
+                },
             }),
-            resume_scope_replacement,
         })
     }
 }
@@ -3162,7 +3161,6 @@ impl RuntimeThreadStartRequest {
 struct PreparedRuntimeThreadStart {
     request: RuntimeThreadStartRequest,
     surface_owner: Option<PreparedSurfaceOwner>,
-    resume_scope_replacement: Option<ResumeScopeReplacement>,
 }
 
 struct ResumeScopeReplacement {
@@ -3180,6 +3178,7 @@ struct PreparedSurfaceOwner {
 enum PreparedSurfacePersistence {
     Recorded {
         path: std::path::PathBuf,
+        resume_scope_replacement: Option<ResumeScopeReplacement>,
     },
     EphemeralNonCataloguedOneShot {
         close_after: surface::FirstOperationCompletionPolicy,
@@ -6511,7 +6510,6 @@ fn prepare_and_start_runtime_thread(
     let PreparedRuntimeThreadStart {
         request,
         surface_owner,
-        resume_scope_replacement,
     } = request.prepare()?;
     let actor_title = request.title.clone();
     let parent_thread_id = request.parent_thread_id.clone();
@@ -6523,11 +6521,16 @@ fn prepare_and_start_runtime_thread(
     let actor_config = request.config.clone();
     let mcp_registry_owned = request.mcp_registry.is_none();
     let scheduled_run = request.scheduled_run.clone();
-    let thread = request
-        .start()
-        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+    let defer_resume_writes = surface_owner.is_some()
+        && matches!(
+            actor_config.history_mode,
+            HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. }
+        );
+    let thread = request.start(defer_resume_writes).map_err(|error| {
+        RuntimeHostError::ThreadStartFailed {
             message: error.to_string(),
-        })?;
+        }
+    })?;
     if let Some(run) = scheduled_run {
         thread.thread_extensions().insert(run);
     }
@@ -6547,27 +6550,6 @@ fn prepare_and_start_runtime_thread(
             })
     }) {
         thread.session().mcp_registry().wait_for_startup(&|| false);
-    }
-    if let Some(replacement) = resume_scope_replacement {
-        let owner = surface_owner
-            .as_ref()
-            .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
-                message: "replacement runtime scope requires a durable surface owner".to_string(),
-            })?;
-        SessionStore::new()
-            .update_thread_metadata(
-                &owner.thread_id,
-                ThreadMetadataPatch {
-                    runtime_workspace_roots: Some(replacement.runtime_workspace_roots),
-                    additional_working_directories: Some(
-                        replacement.additional_working_directories,
-                    ),
-                    ..ThreadMetadataPatch::default()
-                },
-            )
-            .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                message: format!("failed to persist replacement runtime scope: {error}"),
-            })?;
     }
     Ok(PreparedStartedRuntimeThread {
         thread,
@@ -8879,24 +8861,636 @@ fn interrupted_background_provider_reply(
     )
 }
 
-fn journal_kept_background_provider_reply(
-    writer: Option<&crate::history::SessionWriter>,
-    events: &mut EventFactory,
-    response: Option<&crate::model_response::RuntimeModelResponse>,
-) -> Result<Option<orca_core::conversation::Message>, RuntimeHostError> {
-    if let Some(writer) = writer
-        && let Some(response) = response.filter(|response| response.cut_short.is_some())
-        && !writer.has_conversation_item(response.identity.item_ids.agent_message_item_id())
-    {
-        let completed = response.completed();
-        observe_event(None, events.model_response_completed(&completed)).map_err(|error| {
-            RuntimeHostError::ThreadStartFailed {
-                message: format!("failed to record the kept background reply: {error}"),
+fn reconcile_foreground_history_on_start(
+    thread: &mut RuntimeThread,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+    config: &RunConfig,
+) -> Result<(), RuntimeHostError> {
+    let snapshot = coordinator.state().snapshot();
+    let Some(operation) = snapshot.foreground_operation.as_ref() else {
+        return Ok(());
+    };
+    let Some((_, writer)) = thread.session().event_publication_store() else {
+        return Ok(());
+    };
+    let startup_error = |error: &dyn fmt::Debug| RuntimeHostError::ThreadStartFailed {
+        message: format!("failed to restore foreground conversation history: {error:?}"),
+    };
+    let mut journaled_items = HashSet::new();
+    let mut journaled_results = HashSet::new();
+    let mut unscoped_results = HashSet::new();
+    let mut journaled_prompt_turns = HashSet::new();
+    let mut has_unscoped_prompts = false;
+    let live_items = snapshot
+        .items
+        .iter()
+        .map(surface::surface_item_id)
+        .collect::<HashSet<_>>();
+    let live_calls = snapshot
+        .tools
+        .iter()
+        .map(|tool| (&tool.request.turn_id, &tool.request.tool_call_id))
+        .collect::<HashSet<_>>();
+    let mut legacy_steers = HashMap::new();
+    for record in writer.conversation_records() {
+        let has_surface_id = record
+            .item_id
+            .as_ref()
+            .is_some_and(|id| live_items.contains(id));
+        if let Some(id) = record.item_id {
+            journaled_items.insert(id);
+        }
+        match Message::from(record.message) {
+            Message::Tool { tool_call_id, .. } => {
+                if let Some(turn) = record.turn_id {
+                    journaled_results.insert((turn, tool_call_id));
+                } else {
+                    unscoped_results.insert(tool_call_id);
+                }
             }
-        })?;
-        return Ok(Some(completed.assistant_message()));
+            Message::User {
+                origin: orca_core::conversation::UserOrigin::Steer,
+                content,
+                ..
+            } => {
+                if !has_surface_id && let Some(turn) = record.turn_id {
+                    let text = surface_persisted_display_text(
+                        &orca_core::external_content::unmark(&content),
+                    );
+                    *legacy_steers
+                        .entry((turn, text.as_str().to_owned()))
+                        .or_insert(0) += 1;
+                }
+            }
+            Message::User { .. } => {
+                if let Some(turn) = record.turn_id {
+                    journaled_prompt_turns.insert(turn);
+                } else {
+                    has_unscoped_prompts = true;
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(None)
+    // Legacy user rows have neither ID. Match them to the resolved input
+    // preceding them in the journal. New files skip this additional scan.
+    let mut unscoped_prompts = VecDeque::new();
+    if has_unscoped_prompts {
+        use crate::thread_store::{
+            HydrateImages, SessionRecord, SessionRecordSnapshot, StoredMessage,
+        };
+        use orca_core::conversation::UserOrigin;
+
+        let transcript =
+            SessionRecordSnapshot::open(writer.path()).map_err(|error| startup_error(&error))?;
+        let mut records = transcript
+            .records(HydrateImages::NotToolMessages)
+            .map_err(|error| startup_error(&error))?;
+        while let Some(record) = records.next() {
+            if let SessionRecord::Message {
+                turn_id: None,
+                message:
+                    StoredMessage::User {
+                        content,
+                        origin,
+                        images,
+                        ..
+                    },
+                ..
+            } = record.map_err(|error| startup_error(&error))?
+                && origin != UserOrigin::Steer
+            {
+                unscoped_prompts.push_back((records.current_line_range().start, content, images));
+            }
+        }
+    }
+    let mut calls = HashSet::new();
+    let replay = coordinator
+        .ledger()
+        .replay_batches_with_offsets()
+        .map_err(|error| startup_error(&error))?;
+    let mut restored = Vec::new();
+    let mut steers = Vec::new();
+    let mut last_offset = 0;
+    for entry in replay {
+        let entry = entry.map_err(|error| startup_error(&error))?;
+        if !entry.committed {
+            continue;
+        }
+        let offset = entry.offset;
+        let batch = entry.batch;
+        let mut tool_history = entry.tool_history;
+        let mut restore = |id, turn, message| {
+            restored.push((
+                offset,
+                crate::thread_store::StoredConversationRecord::identified(
+                    id,
+                    turn,
+                    crate::thread_store::StoredMessage::from(&message),
+                ),
+            ));
+        };
+        for event in batch.events.as_slice() {
+            let surface::SurfaceScope::Generation { fence } = &event.scope else {
+                continue;
+            };
+            if fence.operation_id != operation.operation_id {
+                continue;
+            }
+            last_offset = offset;
+            match &event.event {
+                surface::SurfaceEvent::Item(surface::ItemPatch::InputResolved {
+                    item_id,
+                    fact: surface::SurfaceResolvedInputFact::Replayable { request_digest, .. },
+                }) if !journaled_items.contains(item_id) => {
+                    let Some(generation) = operation
+                        .generations
+                        .iter()
+                        .find(|entry| &entry.fence == fence)
+                    else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    if journaled_prompt_turns.contains(&generation.logical_turn_id) {
+                        continue;
+                    }
+                    let surface::Replayability::Replayable {
+                        request: Some(request),
+                        request_digest: Some(saved_digest),
+                        ..
+                    } = &generation.replayability
+                    else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    if saved_digest != request_digest {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    }
+                    let Some(images) = surface_request_images(request) else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    let (content, typed) = surface_request_prompt(request);
+                    let Some(surface::SurfaceItem::UserMessage { pinned, origin, .. }) =
+                        snapshot.items.iter().find(|item| {
+                            matches!(
+                                item, surface::SurfaceItem::UserMessage { id, .. } if id == item_id
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    let origin = if *origin == surface::SurfaceItemOrigin::UserInput
+                        && !written_by_risso(&content)
+                    {
+                        orca_core::conversation::UserOrigin::Prompt
+                    } else {
+                        orca_core::conversation::UserOrigin::Risso
+                    };
+                    if !unscoped_prompts.is_empty() {
+                        while unscoped_prompts
+                            .front()
+                            .is_some_and(|(at, _, _)| *at < offset)
+                        {
+                            unscoped_prompts.pop_front();
+                        }
+                        if let Some(index) =
+                            unscoped_prompts
+                                .iter()
+                                .position(|(_, saved, saved_images)| {
+                                    *saved == content && saved_images.len() == images.len()
+                                })
+                        {
+                            unscoped_prompts.remove(index);
+                            journaled_prompt_turns.insert(generation.logical_turn_id.clone());
+                            continue;
+                        }
+                    }
+                    journaled_items.insert(item_id.clone());
+                    journaled_prompt_turns.insert(generation.logical_turn_id.clone());
+                    restore(
+                        item_id.clone(),
+                        generation.logical_turn_id.clone(),
+                        Message::User {
+                            content,
+                            images,
+                            pinned: *pinned,
+                            origin,
+                            typed,
+                        },
+                    );
+                }
+                surface::SurfaceEvent::Item(surface::ItemPatch::Added {
+                    item:
+                        surface::SurfaceItem::UserMessage {
+                            id,
+                            turn_id,
+                            pinned,
+                            origin: surface::SurfaceItemOrigin::UserInput,
+                            input:
+                                surface::SurfaceUserInputState::Resolved {
+                                    fact:
+                                        surface::SurfaceResolvedInputFact::Replayable { input, .. },
+                                },
+                        },
+                }) if matches!(
+                    operation.intent.origin,
+                    surface::OperationOrigin::JsonlThreadTurn { .. }
+                ) && live_items.contains(id)
+                    && journaled_items.insert(id.clone()) =>
+                {
+                    let content = input.canonical_text.as_str().to_owned();
+                    if let Some(count) = legacy_steers.get_mut(&(turn_id.clone(), content.clone()))
+                        && *count > 0
+                    {
+                        *count -= 1;
+                        continue;
+                    }
+                    let message = Message::User {
+                        content,
+                        images: Vec::new(),
+                        pinned: *pinned,
+                        origin: orca_core::conversation::UserOrigin::Steer,
+                        typed: None,
+                    };
+                    steers.push((id.clone(), turn_id.clone(), message));
+                }
+                surface::SurfaceEvent::Assistant(
+                    surface::AssistantPatch::ResponseCompleted { response }
+                    | surface::AssistantPatch::ResponseKept { response, .. },
+                ) => {
+                    let visible = response
+                        .message_item
+                        .as_ref()
+                        .is_some_and(|item| live_items.contains(&item.id))
+                        || response
+                            .reasoning_item
+                            .as_ref()
+                            .is_some_and(|item| live_items.contains(&item.id))
+                        || response
+                            .plan_item
+                            .as_ref()
+                            .is_some_and(|item| live_items.contains(&item.id));
+                    if !visible
+                        && !response
+                            .tool_calls
+                            .iter()
+                            .any(|call| live_calls.contains(&(&response.turn_id, &call.id)))
+                    {
+                        continue;
+                    }
+                    let id = surface::SurfaceItemId::parse(format!(
+                        "item_{}",
+                        uuid::Uuid::from_bytes(*response.response_id.as_bytes()),
+                    ))
+                    .expect("response identity is UUIDv7-backed");
+                    calls.extend(
+                        response
+                            .tool_calls
+                            .iter()
+                            .map(|call| (response.turn_id.clone(), call.id.clone())),
+                    );
+                    if !journaled_items.insert(id.clone()) {
+                        continue;
+                    }
+                    let cut_short = match &event.event {
+                        surface::SurfaceEvent::Assistant(
+                            surface::AssistantPatch::ResponseKept { reason, .. },
+                        ) => Some(*reason),
+                        _ => None,
+                    };
+                    let message = foreground_surface_response_message(response, cut_short);
+                    restore(id, response.turn_id.clone(), message);
+                }
+                surface::SurfaceEvent::Item(surface::ItemPatch::Added {
+                    item:
+                        surface::SurfaceItem::ToolResultMessage {
+                            id,
+                            turn_id,
+                            tool_call_id,
+                            content,
+                            pinned,
+                            ..
+                        },
+                }) if calls.contains(&(turn_id.clone(), tool_call_id.clone()))
+                    && live_items.contains(id)
+                    && !unscoped_results.contains(tool_call_id.as_str())
+                    && journaled_results
+                        .insert((turn_id.clone(), tool_call_id.as_str().to_owned())) =>
+                {
+                    let result = snapshot
+                        .tools
+                        .iter()
+                        .find(|tool| {
+                            &tool.request.tool_call_id == tool_call_id
+                                && &tool.request.turn_id == turn_id
+                        })
+                        .and_then(|tool| tool.result.as_ref());
+                    let Some((result, terminal)) = result.and_then(|result| {
+                        foreground_surface_tool_terminal(result)
+                            .ok()
+                            .map(|terminal| (result, terminal))
+                    }) else {
+                        tracing::warn!(
+                            kind = "tool_result",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    restore(
+                        id.clone(),
+                        turn_id.clone(),
+                        Message::Tool {
+                            tool_call_id: tool_call_id.as_str().to_owned(),
+                            content: tool_history
+                                .iter()
+                                .position(|(call, _)| call == tool_call_id)
+                                .map_or_else(
+                                    || content.as_str().to_owned(),
+                                    |index| {
+                                        tool_history.swap_remove(index).1.into_model_text(
+                                            content.as_str(),
+                                            result.output.is_none() && result.error.is_some(),
+                                        )
+                                    },
+                                ),
+                            images: Vec::new(),
+                            terminal: Some(terminal),
+                            pinned: *pinned,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    // A live steer is journaled before the loop sends it to the provider.
+    // Anything still missing goes after the interrupted turn's tool groups.
+    restored.extend(steers.into_iter().map(|(id, turn, message)| {
+        (
+            last_offset,
+            crate::thread_store::StoredConversationRecord::identified(
+                id,
+                turn,
+                crate::thread_store::StoredMessage::from(&message),
+            ),
+        )
+    }));
+    if restored.is_empty() {
+        return Ok(());
+    }
+    writer
+        .restore_conversation_messages(restored)
+        .map_err(|error| startup_error(&error))?;
+    coordinator
+        .ledger_mut()
+        .refresh_transcript_snapshot()
+        .map_err(|error| startup_error(&error))?;
+    thread
+        .session_mut()
+        .reload_runtime_resume_history(config)
+        .map_err(|error| startup_error(&error))
+}
+
+fn foreground_surface_response_message(
+    response: &surface::SurfaceCompletedModelResponse,
+    cut_short: Option<orca_core::conversation::CutShort>,
+) -> Message {
+    use orca_core::proposed_plan::{PROPOSED_PLAN_CLOSE, PROPOSED_PLAN_OPEN};
+
+    let mut content = response
+        .message_item
+        .as_ref()
+        .map(|item| item.text.as_str().to_owned());
+    if let Some(plan) = response.plan_item.as_ref() {
+        let content = content.get_or_insert_with(String::new);
+        let offset = plan
+            .message_offset
+            .and_then(|offset| usize::try_from(offset.get()).ok())
+            .filter(|offset| content.is_char_boundary(*offset))
+            .unwrap_or(content.len());
+        content.insert_str(
+            offset,
+            &format!(
+                "{PROPOSED_PLAN_OPEN}\n{}{PROPOSED_PLAN_CLOSE}",
+                plan.text.as_str()
+            ),
+        );
+    }
+    Message::Assistant {
+        content,
+        reasoning_content: response
+            .reasoning_item
+            .as_ref()
+            .map(|item| item.content.as_str().to_owned()),
+        tool_calls: response
+            .tool_calls
+            .iter()
+            .map(|call| orca_core::conversation::RawToolCall {
+                id: call.id.as_str().to_owned(),
+                function_name: call.name.as_str().to_owned(),
+                arguments: call.raw_arguments.as_str().to_owned(),
+            })
+            .collect(),
+        cut_short,
+        pinned: false,
+    }
+}
+
+fn foreground_surface_tool_terminal(
+    result: &surface::SurfaceToolResult,
+) -> Result<orca_core::tool_types::ToolTerminal, RuntimeHostError> {
+    use orca_core::tool_types::{
+        ToolInvocationStarted, ToolResultKind, ToolTerminal, ToolTerminalSource,
+    };
+    use surface::SurfaceToolResultKind as Kind;
+
+    let kind = match result.terminal.kind {
+        Kind::Success => ToolResultKind::Success,
+        Kind::Denied => ToolResultKind::PermissionDenied,
+        Kind::Cancelled => ToolResultKind::Cancelled,
+        Kind::InvalidArguments => ToolResultKind::InvalidInput,
+        Kind::Failed | Kind::TimedOut => ToolResultKind::RuntimeError,
+        Kind::ExternalEffectAmbiguous | Kind::ObservationUnavailable | Kind::CleanupAmbiguous => {
+            ToolResultKind::Indeterminate
+        }
+    };
+    let source = match result.terminal.source {
+        surface::ToolTerminalSource::Observed => ToolTerminalSource::Observed,
+        surface::ToolTerminalSource::CompatibilityRepair => ToolTerminalSource::CompatibilityRepair,
+    };
+    let started = match result.terminal.invocation_started {
+        surface::ToolInvocationStarted::Yes => ToolInvocationStarted::Yes,
+        surface::ToolInvocationStarted::No => ToolInvocationStarted::No,
+        surface::ToolInvocationStarted::Unknown => ToolInvocationStarted::Unknown,
+    };
+    ToolTerminal::try_from_parts(
+        kind.status(),
+        result.error.as_ref().map(|error| error.as_str().to_owned()),
+        result.exit_code,
+        result.truncated,
+        Some(kind),
+        source,
+        started,
+    )
+    .map_err(|message| RuntimeHostError::ThreadStartFailed { message })
+}
+
+fn journal_background_provider_reply(
+    thread: &mut RuntimeThread,
+    events: &mut EventFactory,
+    snapshot: &surface::SurfaceSnapshot,
+    response: &crate::model_response::RuntimeModelResponse,
+    published: bool,
+    retry: bool,
+) -> Result<(), RuntimeHostError> {
+    let completed = response.completed();
+    if thread
+        .session_mut()
+        .writer_mut()
+        .is_some_and(|writer| writer.has_conversation_item(completed.conversation_item_id()))
+    {
+        return Ok(());
+    }
+    let context = background_reply_context(snapshot, response);
+    if !published {
+        add_background_provider_reply(thread, &completed, context.clone());
+    }
+    if thread.session_mut().writer_mut().is_some() {
+        let mut event = events.model_response_completed(&completed);
+        // The writer consumes these hints before saving the response.
+        event.payload["background_reply_context"] = serde_json::json!(context);
+        event.payload["background_reply_retry"] = serde_json::json!(retry);
+        observe_event(None, event).map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to record the background reply: {error}"),
+        })?;
+    }
+    Ok(())
+}
+
+fn add_background_provider_reply(
+    thread: &mut RuntimeThread,
+    response: &orca_core::thread_item_projection::CompletedModelResponse,
+    context: Option<String>,
+) {
+    let index = thread.session().conversation().messages.len();
+    if let Some(writer) = thread.session_mut().writer_mut() {
+        writer.remember_live_background_reply(index, response.clone(), context.clone());
+    }
+    let conversation = thread.session_mut().conversation_mut();
+    if let Some(context) = context {
+        conversation.add_system(context);
+    }
+    conversation.internal_context.note_assistant_turn();
+    conversation.messages.push(response.assistant_message());
+}
+
+fn background_reply_context(
+    snapshot: &surface::SurfaceSnapshot,
+    response: &crate::model_response::RuntimeModelResponse,
+) -> Option<String> {
+    let turn = &response.identity.turn_id;
+    let ids = &response.identity.item_ids;
+    let reply_at = snapshot.items.iter().position(|item| match item {
+        surface::SurfaceItem::AssistantMessage { id, .. } => id == ids.agent_message_item_id(),
+        surface::SurfaceItem::AssistantReasoning { id, .. } => id == &ids.reasoning_item_id,
+        surface::SurfaceItem::AssistantPlan { id, .. } => id == &ids.plan_item_id,
+        _ => false,
+    });
+    let own_turn = snapshot
+        .operation_history
+        .iter()
+        .find(|operation| {
+            operation.initial_logical_turn_id.as_ref() == Some(turn)
+                || operation
+                    .agent_loop_turns
+                    .iter()
+                    .any(|step| &step.turn_id == turn)
+        })
+        .and_then(|operation| operation.initial_logical_turn_id.as_ref())
+        .unwrap_or(turn);
+    let own_prompt = snapshot
+        .items
+        .iter()
+        .enumerate()
+        .find_map(|(index, item)| match item {
+            surface::SurfaceItem::UserMessage {
+                turn_id,
+                input,
+                origin,
+                ..
+            } if turn_id == own_turn || turn_id == turn => match input {
+                surface::SurfaceUserInputState::Resolved {
+                    fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
+                } => Some((index, input.canonical_text.as_str(), *origin)),
+                surface::SurfaceUserInputState::Resolved {
+                    fact:
+                        surface::SurfaceResolvedInputFact::NonReplayable {
+                            presentation: surface::SurfaceInputPresentation::Visible { text },
+                            ..
+                        },
+                }
+                | surface::SurfaceUserInputState::Pending {
+                    presentation: surface::SurfaceInputPresentation::Visible { text },
+                    ..
+                } => Some((index, text.as_str(), *origin)),
+                _ => None,
+            },
+            _ => None,
+        });
+    let separated = crate::background_turn::reply_is_separated(
+        own_prompt.is_some(),
+        own_turn,
+        turn,
+        snapshot
+            .items
+            .iter()
+            .enumerate()
+            .skip(own_prompt.map_or(0, |(index, _, _)| index + 1))
+            .filter(|(index, item)| {
+                // Later background replies are still queued behind this one.
+                reply_at.is_none_or(|reply_at| *index < reply_at)
+                    || !matches!(item,
+                        surface::SurfaceItem::AssistantMessage { id, .. }
+                        | surface::SurfaceItem::AssistantReasoning { id, .. }
+                        | surface::SurfaceItem::AssistantPlan { id, .. }
+                        if snapshot.background_reply_items.contains(id))
+            })
+            .map(|(_, item)| crate::background_turn::reply_context_item(item)),
+    );
+    separated.then(|| {
+        let prompt = own_prompt
+            .filter(|(_, prompt, origin)| {
+                *origin == surface::SurfaceItemOrigin::UserInput && !written_by_risso(prompt)
+            })
+            .map(|(_, text, _)| text);
+        Message::background_reply_context(prompt)
+    })
+}
+
+fn background_provider_reply(
+    response: Option<&crate::model_response::RuntimeModelResponse>,
+) -> Option<&crate::model_response::RuntimeModelResponse> {
+    response.filter(|response| {
+        response.response.tool_calls.is_empty()
+            && orca_core::conversation::assistant_message_has_payload(
+                response.response.assistant_content.as_deref(),
+                &[],
+            )
+    })
 }
 
 fn projected_kept_background_reply(
@@ -8963,32 +9557,64 @@ fn reconcile_durable_provider_outcomes_on_start(
 ) -> Result<(), RuntimeHostError> {
     let task_registry = thread.session().task_registry().clone();
     let mut events = thread.event_factory();
-    let history_writer = thread
-        .session()
-        .event_publication_store()
-        .map(|(_, writer)| writer);
     // The surface can finish a prepared completion during cold recovery.
-    // Its kept reply still needs a transcript entry if the actor stopped
+    // Its reply still needs a transcript entry if the actor stopped
     // after the checkpoint and before journaling it.
     let snapshot = coordinator.state().snapshot();
-    for task in &snapshot.tasks {
-        let Some(response) = task_registry
-            .typed_provider_outcome(task.task_id.as_str())
-            .and_then(|outcome| outcome.response)
-        else {
-            continue;
-        };
-        let kept = projected_kept_background_reply(snapshot, &response.identity);
-        if let Some(message) = journal_kept_background_provider_reply(
-            history_writer.as_ref(),
-            &mut events,
-            kept.as_ref(),
-        )? {
-            thread
-                .session_mut()
-                .conversation_mut()
-                .messages
-                .push(message);
+    let mut projected = snapshot
+        .tasks
+        .iter()
+        .filter_map(|task| {
+            let outcome = task_registry.typed_provider_outcome(task.task_id.as_str())?;
+            let response = outcome.response?;
+            let items = response.completed().completed_items();
+            let position = snapshot.items.iter().position(|item| {
+                let id = match item {
+                    surface::SurfaceItem::AssistantMessage { id, .. }
+                    | surface::SurfaceItem::AssistantReasoning { id, .. }
+                    | surface::SurfaceItem::AssistantPlan { id, .. } => id,
+                    _ => return false,
+                };
+                items.iter().any(|item| item.id() == id)
+            })?;
+            // The surface decides what survived a cancellation. For an
+            // intact projected reply use the original provider payload.
+            let reply =
+                projected_kept_background_reply(snapshot, &response.identity).unwrap_or(response);
+            Some((position, task, reply))
+        })
+        .collect::<Vec<_>>();
+    projected.sort_by_key(|(position, _, _)| *position);
+    for (_, task, reply) in projected {
+        if let Some(reply) = background_provider_reply(Some(&reply)) {
+            journal_background_provider_reply(thread, &mut events, snapshot, reply, false, false)?;
+            if let Some(operation) = task.parent_operation.as_ref().and_then(|id| {
+                snapshot
+                    .operation_history
+                    .iter()
+                    .find(|operation| &operation.operation_id == id)
+            }) && let Some(terminal) = operation.terminal.as_ref()
+            {
+                if let Some(outcome) = task_registry.typed_provider_outcome(task.task_id.as_str()) {
+                    mirror_recovered_typed_provider_outcome(
+                        &task_registry,
+                        task.task_id.as_str(),
+                        &outcome,
+                        matches!(
+                            terminal.terminal,
+                            surface::OperationTerminal::Cancelled { .. }
+                        ),
+                    );
+                }
+                task_registry
+                    .clear_typed_provider_outcome(task.task_id.as_str())
+                    .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "failed to clear recovered typed provider outcome for {}: {error}",
+                            task.task_id.as_str()
+                        ),
+                    })?;
+            }
         }
     }
     let mcp_registry = thread.session().mcp_registry().clone();
@@ -9471,16 +10097,15 @@ fn reconcile_durable_provider_outcomes_on_start(
                     "failed to project durable provider completion during recovery: {error:?}"
                 ),
             })?;
-        if let Some(message) = journal_kept_background_provider_reply(
-            history_writer.as_ref(),
-            &mut events,
-            outcome.response.as_ref(),
-        )? {
-            thread
-                .session_mut()
-                .conversation_mut()
-                .messages
-                .push(message);
+        if let Some(reply) = background_provider_reply(outcome.response.as_ref()) {
+            journal_background_provider_reply(
+                thread,
+                &mut events,
+                coordinator.state().snapshot(),
+                reply,
+                false,
+                false,
+            )?;
         }
         let terminal_batch = runtime_surface_event_batch(
             coordinator.state().snapshot(),
@@ -9537,10 +10162,29 @@ fn mirror_recovered_typed_provider_outcome(
     outcome: &DurableTypedProviderOutcome,
     committed_user_cancel: bool,
 ) {
-    let result = if committed_user_cancel {
+    if let Err(error) =
+        refresh_recovered_task_mirror(task_registry, task_id, outcome, committed_user_cancel)
+    {
+        eprintln!("risso: recovered typed provider outcome could not refresh task mirror: {error}");
+    }
+}
+
+fn refresh_recovered_task_mirror(
+    task_registry: &TaskRegistry,
+    task_id: &str,
+    outcome: &DurableTypedProviderOutcome,
+    committed_user_cancel: bool,
+) -> Result<(), String> {
+    // A reply can wait for the turn in front after its task has ended, so a
+    // restart in between finds a task with nothing left to add.
+    let ended = task_registry
+        .get(task_id)
+        .is_some_and(|task| !task.status.is_active());
+    if committed_user_cancel {
         task_registry.stop_with_usage(task_id, "cancelled".to_string(), outcome.usage)
     } else {
         match outcome.status {
+            TaskStatus::Completed | TaskStatus::Blocked | TaskStatus::Failed if ended => Ok(()),
             TaskStatus::Completed => task_registry
                 .apply_main_session_terminal_update(
                     task_id,
@@ -9600,9 +10244,6 @@ fn mirror_recovered_typed_provider_outcome(
             | TaskStatus::Paused
             | TaskStatus::Stopping => Err("recovered provider outcome is not terminal".to_string()),
         }
-    };
-    if let Err(error) = result {
-        eprintln!("risso: recovered typed provider outcome could not refresh task mirror: {error}");
     }
 }
 
@@ -11900,7 +12541,11 @@ fn bootstrap_recorded_surface(
     surface_owner: PreparedSurfaceOwner,
     surface_hub_config: surface::SurfaceHubConfig,
 ) -> Result<(surface::RuntimeSurfaceHandle, ResidentSurfaceState), RuntimeHostError> {
-    let PreparedSurfacePersistence::Recorded { path } = surface_owner.persistence else {
+    let PreparedSurfacePersistence::Recorded {
+        path,
+        resume_scope_replacement,
+    } = surface_owner.persistence
+    else {
         unreachable!("recorded surface bootstrap received ephemeral persistence")
     };
     let materialized_path = thread.session().surface_commit_path().ok_or_else(|| {
@@ -11947,11 +12592,11 @@ fn bootstrap_recorded_surface(
     let ledger = surface::JsonlSurfaceCommitLedger::new(path, snapshot.cursor.clone());
     // Archive moves and older compressed resumes can leave the epoch sidecar
     // behind. Keep the acquired lock and fence the epochs in the transcript.
-    let recorded_epoch = ledger.latest_recorded_owner_epoch().map_err(|error| {
-        RuntimeHostError::ThreadStartFailed {
+    let recorded_epoch = ledger
+        .latest_recorded_owner_epoch(owner_lease.owner_epoch())
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: format!("failed to recover typed runtime surface: {error:?}"),
-        }
-    })?;
+        })?;
     owner_lease
         .advance_past_recorded_epoch(recorded_epoch)
         .map_err(|error| RuntimeHostError::ThreadStartFailed {
@@ -11966,8 +12611,44 @@ fn bootstrap_recorded_surface(
         owner_lease,
     )
     .map_err(|error| RuntimeHostError::ThreadStartFailed {
-        message: format!("failed to recover typed runtime surface: {error:?}"),
+        message: match error {
+            surface::SurfaceCommitError::Ledger(surface::SurfaceLedgerError::CheckpointIo(
+                cause,
+            )) => {
+                format!("failed to write the conversation commit checkpoint: {cause}")
+            }
+            _ => format!("failed to recover typed runtime surface: {error:?}"),
+        },
     })?;
+    thread
+        .session_mut()
+        .append_runtime_resume_usage()
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to reopen history: {error}"),
+        })?;
+    reconcile_foreground_history_on_start(thread, &mut coordinator, config)?;
+    if let Some(replacement) = resume_scope_replacement {
+        SessionStore::new()
+            .update_thread_metadata(
+                &surface_owner.thread_id,
+                ThreadMetadataPatch {
+                    runtime_workspace_roots: Some(replacement.runtime_workspace_roots),
+                    additional_working_directories: Some(
+                        replacement.additional_working_directories,
+                    ),
+                    ..ThreadMetadataPatch::default()
+                },
+            )
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to persist replacement runtime scope: {error}"),
+            })?;
+    }
+    thread
+        .session_mut()
+        .finish_runtime_resume()
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to reopen history: {error}"),
+        })?;
     let mut cold_recovery_owners = HashMap::new();
     let mut cold_recovery_permission_owners = HashMap::new();
     let mut continuation_turn_owners = HashMap::new();
@@ -12059,7 +12740,6 @@ fn bootstrap_recorded_surface(
             &mut coordinator,
             &host_incarnation,
         )?;
-        reconcile_main_session_task_mirrors_on_start(thread, coordinator.state().snapshot());
         reconcile_durable_workflow_outcomes_on_start(thread, config, &mut coordinator)?;
         reconcile_durable_provider_outcomes_on_start(
             thread,
@@ -12230,15 +12910,24 @@ fn bootstrap_recorded_surface(
         unended_backtrack = error.unended;
     }
     reconcile_main_session_task_mirrors_on_start(thread, coordinator.state().snapshot());
-    hydrate_session_pinned_context_from_surface(
-        thread,
-        coordinator
-            .state()
-            .snapshot()
-            .pinned_context
-            .entries
-            .as_slice(),
-    );
+    if matches!(config.history_mode, HistoryMode::ResumeAt { .. }) {
+        thread
+            .session_mut()
+            .reload_runtime_resume_history(config)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to reload the saved message boundary: {error}"),
+            })?;
+    } else {
+        hydrate_session_pinned_context_from_surface(
+            thread,
+            coordinator
+                .state()
+                .snapshot()
+                .pinned_context
+                .entries
+                .as_slice(),
+        );
+    }
     persist_surface_settings_metadata(
         thread.thread_id(),
         &coordinator.state().snapshot().settings.effective,
@@ -12888,6 +13577,7 @@ fn initial_surface_snapshot(
         operation_history: Vec::new(),
         items: Vec::new(),
         transcript_positions: Default::default(),
+        background_reply_items: Default::default(),
         assistant_streams: Vec::new(),
         tools: Vec::new(),
         plan: surface::SurfacePlanSnapshot {
@@ -13686,6 +14376,7 @@ struct ThreadActor {
     operation_ids: OperationIdAllocator,
     active: Option<ActiveOperation>,
     background_controller: ResidentBackgroundController,
+    deferred_provider_replies: VecDeque<PendingBackgroundReply>,
     goal_controller: GoalOperationController<
         ThreadCommand,
         PendingSurfaceGoalCompletionRecovery,
@@ -16463,8 +17154,8 @@ struct TypedProviderBackground {
     fence: surface::SurfaceBackgroundFence,
     task_id: surface::SurfaceTaskId,
     task_registry: TaskRegistry,
+    history_writer: Option<crate::history::SessionWriter>,
     external_tools: Vec<orca_core::external_config::ExternalToolConfig>,
-    reply_journal: Option<(Arc<EventFactory>, crate::history::SessionWriter)>,
     apply_patch: bool,
     alarms: orca_core::config::AlarmsConfig,
     outcome: Arc<Mutex<Option<TypedProviderBackgroundOutcome>>>,
@@ -16537,6 +17228,14 @@ enum TypedProviderCompletionStage {
     Terminal,
 }
 
+struct PendingBackgroundReply {
+    typed: TypedProviderBackground,
+    reply: crate::model_response::RuntimeModelResponse,
+    published: bool,
+    retry: bool,
+    retry_at: tokio::time::Instant,
+}
+
 #[derive(Clone)]
 struct PendingTypedProviderCompletion {
     typed: TypedProviderBackground,
@@ -16545,7 +17244,7 @@ struct PendingTypedProviderCompletion {
     finalize_intent_id: surface::SurfaceFinalizeIntentId,
     terminal_commit_id: surface::SurfaceCommitId,
     completion_batch: surface::SurfaceCommitBatch,
-    kept_response: Option<crate::model_response::RuntimeModelResponse>,
+    reply: Option<crate::model_response::RuntimeModelResponse>,
     terminal: surface::OperationTerminal,
     usage: surface::UsageTotals,
     terminal_batch: Option<surface::SurfaceCommitBatch>,
@@ -18595,6 +19294,7 @@ impl ThreadActor {
             operation_ids: OperationIdAllocator::new(),
             active: None,
             background_controller,
+            deferred_provider_replies: VecDeque::new(),
             goal_controller: GoalOperationController::new(GOAL_COMPLETION_CAPACITY),
             usage_ledger,
             resident_surface: ResidentSurfaceSlot(resident_surface),
@@ -19912,6 +20612,10 @@ impl ThreadActor {
         let _ = self.publish_mcp_catalog();
         loop {
             if self.active.is_none() {
+                while let Some(task_id) = self.background_controller.try_recv_completion() {
+                    self.reap_background_task(&task_id).await;
+                }
+                self.flush_deferred_provider_replies();
                 self.close_stopped_idle_task_queue();
                 self.resume_recovered_continuation_turns();
                 self.try_drain_prompt_queue();
@@ -19945,6 +20649,7 @@ impl ThreadActor {
             }
             let Some(mut active) = self.active.take() else {
                 let surface_retry_at = self.next_surface_transition_retry_at();
+                let background_reply_retry_at = self.next_background_reply_retry_at();
                 let reservation_expiry_at = self.next_ephemeral_reservation_expiry_at();
                 let goal_blocking_in_flight = self.goal_controller.is_blocking();
                 let has_background_tasks = !self.background_controller.is_empty();
@@ -19969,6 +20674,7 @@ impl ThreadActor {
                     _ = wait_for_surface_transition_retry(surface_retry_at) => {
                         self.retry_pending_surface_transition(None);
                     }
+                    _ = wait_for_surface_transition_retry(background_reply_retry_at) => {}
                     _ = wait_for_surface_transition_retry(reservation_expiry_at) => {
                         self.expire_ephemeral_reservation();
                     }
@@ -20002,8 +20708,16 @@ impl ThreadActor {
                             }
                         }
                     }
+                    task_id = self.background_controller.recv_completion(), if has_background_tasks => {
+                        if let Some(task_id) = task_id {
+                            self.reap_background_task(&task_id).await;
+                        }
+                    }
                     completion = self.goal_controller.completion_receiver().recv(), if goal_blocking_in_flight => {
                         if let Some(completion) = completion {
+                            while let Some(task_id) = self.background_controller.try_recv_completion() {
+                                self.reap_background_task(&task_id).await;
+                            }
                             self.handle_goal_blocking_completion(completion);
                         }
                     }
@@ -20260,11 +20974,6 @@ impl ThreadActor {
                             break;
                         }
                         self.handle_idle_command(command);
-                    }
-                    task_id = self.background_controller.recv_completion(), if has_background_tasks => {
-                        if let Some(task_id) = task_id {
-                            self.reap_background_task(&task_id).await;
-                        }
                     }
                 }
                 continue;
@@ -20604,7 +21313,9 @@ impl ThreadActor {
                                 if let Some(reply) = reply.as_ref() {
                                     let _ = reply.send(ThreadShutdownAck::Failed(error));
                                 }
-                                if reason == surface::SurfaceShutdownReason::HostShutdown {
+                                if reason == surface::SurfaceShutdownReason::HostShutdown
+                                    || !self.deferred_provider_replies.is_empty()
+                                {
                                     break;
                                 }
                                 std::future::pending::<()>().await;
@@ -21195,6 +21906,7 @@ impl ThreadActor {
             .and_then(|state| state.thread.session().writer_path());
         match crate::rewind_background::cuts_a_background_turn(
             resident.coordinator.state().snapshot(),
+            self.pending_background_reply_operations(),
             saved,
             target,
             mode,
@@ -24339,12 +25051,7 @@ impl ThreadActor {
             );
         }
         self.usage_ledger.add(pending.usage_delta);
-        let reply_journal = pending
-            .state
-            .thread
-            .session()
-            .event_publication_store()
-            .map(|(_, writer)| (Arc::new(pending.state.events.fork()), writer));
+        let history_writer = pending.state.thread.session_mut().writer_mut().cloned();
         self.spawn_provider_background_task(
             &pending.active,
             &mut pending.state,
@@ -24353,8 +25060,8 @@ impl ThreadActor {
                 fence: pending.background_fence.clone(),
                 task_id: pending.surface_task_id,
                 task_registry: pending.task_registry.clone(),
+                history_writer,
                 external_tools: pending.active.config.external_tools.clone(),
-                reply_journal,
                 apply_patch: pending.active.config.tools.apply_patch,
                 alarms: pending.active.config.alarms,
                 outcome: Arc::new(Mutex::new(None)),
@@ -25454,8 +26161,9 @@ impl ThreadActor {
                     active.config.clone(),
                     active.execution_policy.clone(),
                 );
+                let state = self.flush_provider_replies_before_continuation(result.state);
                 active.generation = self.spawn_generation(
-                    result.state,
+                    state,
                     &active.request,
                     self.goal_controller
                         .active_turn(active.operation_id)
@@ -25628,15 +26336,8 @@ impl ThreadActor {
     }
 
     fn persist_pending_steer_inputs(&self, state: &mut ThreadActorState, active: &ActiveOperation) {
-        for input in active.steer_handle.drain() {
-            let conversation = state.thread.session_mut().conversation_mut();
-            crate::runtime_steer::note_steered_resources(conversation, &input);
-            // Saved as a steer, as a message the turn reads is: a reload must
-            // not take it for a person's new prompt.
-            let message =
-                Message::user(input).with_user_origin(orca_core::conversation::UserOrigin::Steer);
-            conversation.messages.push(message.clone());
-            state.thread.session_mut().append_message(&message);
+        for steer in active.steer_handle.drain_inputs() {
+            state.thread.session_mut().append_pending_steer(&steer);
         }
     }
 }

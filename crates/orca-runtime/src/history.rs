@@ -383,6 +383,9 @@ pub(crate) fn resume_conversation_in_cwd(
             if let Some(replay) = crate::skill_context::should_replay_mention(message, active_cwd) {
                 return replay;
             }
+            if message.background_reply_prompt().is_some() {
+                return true;
+            }
             !matches!(
                 message,
                 Message::System {

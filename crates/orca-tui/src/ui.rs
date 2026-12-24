@@ -1377,6 +1377,26 @@ pub(crate) fn render_live_messages(
             },
         );
         requested_scroll = outcome.adjusted_scroll.unwrap_or(requested_scroll);
+        if let Some(anchor) = state.viewport.background_reply_anchor.take()
+            && !state.viewport.auto_scroll
+            && let Some(first) = cache.message_row_range(anchor.message)
+            && let Some(last) = cache.message_row_range(anchor.message + anchor.messages - 1)
+            && let Some(base) = cache.message_row_range(live_start)
+        {
+            let fallback = first
+                .start
+                .saturating_add(anchor.line.min((last.end - first.start).saturating_sub(1)));
+            let row = anchor.text.as_deref().and_then(|text| {
+                (first.start..last.end)
+                    .filter(|&row| {
+                        cache
+                            .row_text_at(row)
+                            .is_some_and(|line| line.trim_start_matches(['●', ' ']) == text)
+                    })
+                    .min_by_key(|row| row.abs_diff(fallback))
+            });
+            requested_scroll = row.unwrap_or(fallback).saturating_sub(base.start);
+        }
     }
     state.refresh_transcript_search();
     let viewport =
@@ -2768,7 +2788,7 @@ pub(crate) fn build_lines_for_message(
 /// attempt); `TranscriptRenderCache::retain` marks a survivor dirty whenever
 /// its predecessor was dropped, so this may assume `previous` is always the
 /// message immediately before `message` in the *current* transcript.
-fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool {
+pub(crate) fn leading_blank(previous: Option<&ChatMessage>, message: &ChatMessage) -> bool {
     let Some(previous) = previous else {
         return false;
     };
@@ -3226,6 +3246,30 @@ fn append_system_lines(
     width: usize,
     theme: &Theme,
 ) {
+    if let Some(prompt) = text
+        .strip_prefix("── Reply to “")
+        .and_then(|text| text.strip_suffix("” ──"))
+    {
+        let available = width.saturating_sub(GUTTER_WIDTH);
+        let prompt = truncate_to_display_width(
+            prompt,
+            available.saturating_sub("── Reply to “” ──".chars().count()),
+        );
+        let rule = truncate_to_display_width(&format!("── Reply to “{prompt}” ──"), available);
+        lines.push(Line::from(vec![
+            Span::raw(GUTTER_CONTINUATION),
+            Span::styled(rule, theme.dim_style()),
+        ]));
+        return;
+    }
+    if text == "── Reply of a background turn ──" {
+        let rule = truncate_to_display_width(text, width.saturating_sub(GUTTER_WIDTH));
+        lines.push(Line::from(vec![
+            Span::raw(GUTTER_CONTINUATION),
+            Span::styled(rule, theme.dim_style()),
+        ]));
+        return;
+    }
     let notice = system_notice_lines(text, theme.muted_style(), true);
     let rows = notice_rows(&notice, width);
     if (rows <= 2 && !text.starts_with(recap_view::TRANSCRIPT_HEADER)) || expanded || force_expand {
@@ -3277,6 +3321,10 @@ fn notice_rows(lines: &[Line<'_>], width: usize) -> usize {
 /// Rows a notice takes in full once the transcript wraps it at `width`: what
 /// decides whether it collapses, for the renderer and the hit test alike.
 pub(crate) fn system_notice_rows(text: &str, width: usize) -> usize {
+    if text.starts_with("── Reply to “") || text == "── Reply of a background turn ──"
+    {
+        return 1;
+    }
     notice_rows(&system_notice_lines(text, Style::default(), true), width)
 }
 

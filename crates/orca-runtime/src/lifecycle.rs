@@ -255,13 +255,19 @@ pub struct ThreadSteerHandle {
 
 #[derive(Debug, Default)]
 struct SteerState {
-    pending: VecDeque<String>,
+    pending: VecDeque<SteerInput>,
     reserved: HashSet<SurfaceItemId>,
     #[cfg(test)]
     wait_probe: Option<SteerWaitProbe>,
     /// Set once the turn has decided to end: later input is refused rather
     /// than accepted and never shown to the model.
     closed: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct SteerInput {
+    pub(crate) text: String,
+    pub(crate) item: Option<(SurfaceItemId, orca_core::thread_identity::TurnId)>,
 }
 
 #[cfg(test)]
@@ -991,13 +997,17 @@ impl ThreadSteerHandle {
         if state.closed {
             return false;
         }
-        state.pending.push_back(input.into());
+        state.pending.push_back(SteerInput {
+            text: input.into(),
+            item: None,
+        });
         true
     }
 
     pub(crate) fn commit_steer(
         &self,
         input_id: SurfaceItemId,
+        turn_id: orca_core::thread_identity::TurnId,
         text: String,
         commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<bool> {
@@ -1009,16 +1019,19 @@ impl ThreadSteerHandle {
         }
         let _admission = SteerAdmission {
             handle: self,
-            input_id,
+            input_id: input_id.clone(),
         };
         commit()?;
-        self.state().pending.push_back(text);
+        self.state().pending.push_back(SteerInput {
+            text,
+            item: Some((input_id, turn_id)),
+        });
         Ok(true)
     }
 
     pub(crate) fn consume_next(
         &self,
-        append: impl FnOnce(&str) -> io::Result<()>,
+        append: impl FnOnce(&SteerInput) -> io::Result<()>,
     ) -> io::Result<bool> {
         let mut state = self.state();
         let Some(text) = state.pending.front() else {
@@ -1030,6 +1043,13 @@ impl ThreadSteerHandle {
     }
 
     pub fn drain(&self) -> Vec<String> {
+        self.drain_inputs()
+            .into_iter()
+            .map(|input| input.text)
+            .collect()
+    }
+
+    pub(crate) fn drain_inputs(&self) -> Vec<SteerInput> {
         self.state().pending.drain(..).collect()
     }
 

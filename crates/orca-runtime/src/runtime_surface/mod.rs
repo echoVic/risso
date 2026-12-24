@@ -276,7 +276,7 @@ pub use reducer::{
 pub(crate) use reducer::{
     detached_child_permission_interaction_matches,
     detached_child_permission_interaction_terminal_matches,
-    generation_child_permission_interaction_matches,
+    generation_child_permission_interaction_matches, surface_item_id,
 };
 
 pub use store::{
@@ -287,6 +287,6 @@ pub use store::{
     SurfaceBatchReceipt, SurfaceCommitLedger, SurfaceLedgerError, reconcile_finalize_intent,
 };
 pub(crate) use store::{
-    RuntimeSurfaceCommitLedger, StoredShutdownBarrierRecordV1, StoredSurfaceCommitBatchV1,
-    saved_tool_diffs,
+    RuntimeSurfaceCommitLedger, StoredExternalToolHistory, StoredShutdownBarrierRecordV1,
+    StoredSurfaceCommitBatchV1, saved_tool_diffs,
 };

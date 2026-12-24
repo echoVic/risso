@@ -236,6 +236,43 @@ pub(crate) struct RuntimeProviderTurnIo<'a, W: io::Write> {
     pub(crate) history_writer: Option<&'a mut SessionWriter>,
 }
 
+#[cfg(test)]
+pub(crate) use request_observation::observe_provider_requests;
+
+#[cfg(test)]
+mod request_observation {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    use orca_core::conversation::Message;
+
+    type RequestSender = mpsc::Sender<(String, Vec<Message>)>;
+    static OBSERVERS: OnceLock<Mutex<HashMap<PathBuf, RequestSender>>> = OnceLock::new();
+
+    pub(crate) fn observe_provider_requests(path: &Path) -> mpsc::Receiver<(String, Vec<Message>)> {
+        let (sender, receiver) = mpsc::channel();
+        OBSERVERS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), sender);
+        receiver
+    }
+
+    pub(super) fn publish(path: &Path, prompt: &str, messages: &[Message]) {
+        let Some(observers) = OBSERVERS.get() else {
+            return;
+        };
+        let mut observers = observers.lock().unwrap();
+        if let Some(sender) = observers.get(path)
+            && sender.send((prompt.to_owned(), messages.to_vec())).is_err()
+        {
+            observers.remove(path);
+        }
+    }
+}
+
 pub(crate) struct RuntimeProviderResponseInput<'a, W: io::Write> {
     pub(crate) step_context: RuntimeStepContext<'a>,
     pub(crate) sampling_state: &'a mut RuntimeSamplingRequestState,
@@ -681,6 +718,14 @@ impl RuntimeProviderTurnStep {
             completed_attempts = completed_attempts.saturating_add(1);
             let sends_before = retry_budget.attempts();
             let response_identity = ModelResponseIdentity::new(input.turn_context.turn_id.clone());
+            #[cfg(test)]
+            if let Some(writer) = history_writer.as_ref() {
+                request_observation::publish(
+                    writer.path(),
+                    input.turn_context.prompt,
+                    &model_conversation.messages,
+                );
+            }
             let mut stream =
                 if crate::investigation_convergence::summary_prompt_present(&model_conversation) {
                     orca_provider::start_streaming_bounded_with_retry_budget(

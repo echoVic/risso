@@ -2584,6 +2584,7 @@ impl ThreadActor {
         };
         let mut seen = BTreeSet::new();
         let mut events = Vec::with_capacity(results.len() * 2);
+        let mut external_history = Vec::new();
         for result in results {
             let tool_call_id = surface::SurfaceToolCallId::try_new(result.id.clone())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "empty tool call id"))?;
@@ -2611,6 +2612,11 @@ impl ThreadActor {
             }
             let (completed, content) =
                 Self::surface_completed_tool_result(tool, result, &snapshot.thread.cwd)?;
+            if let Some(provenance) =
+                surface::StoredExternalToolHistory::for_result(result, content.as_str())
+            {
+                external_history.push((tool_call_id.clone(), provenance));
+            }
             let terminal = completed.terminal.clone();
             // What the tool wrote while it ran is recorded with its result,
             // so the conversation still holds it when it is read back: all
@@ -2648,7 +2654,16 @@ impl ThreadActor {
             ));
         }
         let batch = self.surface_event_batch_with_commit_id(events, None);
-        self.commit_surface_generation_batch_with_retry(fence, &batch)
+        self.resident_surface
+            .coordinator
+            .ledger_mut()
+            .set_prepared_tool_history(&batch, external_history);
+        let result = self.commit_surface_generation_batch_with_retry(fence, &batch);
+        self.resident_surface
+            .coordinator
+            .ledger_mut()
+            .set_prepared_tool_history(&batch, Vec::new());
+        result
     }
 
     /// Records what a running tool wrote, after what is already recorded for

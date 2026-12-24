@@ -235,9 +235,6 @@ impl AppState {
         target: Option<String>,
         memory_heading: Option<String>,
     ) {
-        if self.suppress_background_main_session_output {
-            return;
-        }
         // A surface that attaches while a call runs, or waits to run, says
         // again what it requested, as a completion of a memory call does:
         // the call keeps its one row.
@@ -295,9 +292,6 @@ impl AppState {
     /// Adds output a tool wrote to its row: to a script's calls, or to any
     /// other tool's output.
     fn take_tool_output(&mut self, id: String, offset: Option<usize>, chunk: &str) {
-        if self.suppress_background_main_session_output {
-            return;
-        }
         let script_row_status =
             self.transcript
                 .messages
@@ -605,6 +599,47 @@ impl AppState {
                     self.announce_visible_agent_lines();
                 }
             }
+            TuiEvent::BackgroundReplySnapshot(cursor) => {
+                self.transcript.background_reply_snapshot = Some(cursor);
+            }
+            TuiEvent::BackgroundReplyLanded(reply) => {
+                self.apply_background_reply(*reply);
+            }
+            TuiEvent::BackgroundReplyDiscarded(operation) => {
+                self.remove_handed_off_reply(&operation);
+            }
+            TuiEvent::BackgroundTurnDiagnostic(ending) => {
+                let ending = *ending;
+                if !self.background_reply_precedes_snapshot(ending.position) {
+                    self.present_background_rows(
+                        &ending.operation,
+                        ending.reply_position.unwrap_or(ending.position),
+                        ending.label,
+                        vec![ChatMessage::Diagnostic(ending.diagnostic)],
+                        ending.reply_position.is_some(),
+                    );
+                }
+            }
+            TuiEvent::BackgroundReplyHandoff(operation) => {
+                if self
+                    .lifecycle_cursor
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.owner != operation && delivery.live)
+                {
+                    return;
+                }
+                self.set_status(AppStatus::Idle);
+                let start = self.current_call_boundary().map_or(0, |row| row + 1);
+                self.flush_proposed_plan_parser();
+                self.finish_assistant_stream();
+                if let Some(revisions) = self.transcript.message_revisions.get(start..)
+                    && !revisions.is_empty()
+                {
+                    self.transcript
+                        .handed_off_reply_revisions
+                        .insert(operation, revisions.iter().copied().collect());
+                }
+            }
             TuiEvent::NewSessionStarted => {
                 crate::console::terminal::conversation_changed(self);
                 self.clear_command_surface();
@@ -740,14 +775,17 @@ impl AppState {
                 plan,
             } => self.show_reprojected_conversation(agent_lines, messages, plan),
             TuiEvent::ConversationRewound {
+                cursor,
                 agent_lines,
                 messages,
                 plan,
-            } => self.show_rewound_conversation(agent_lines, messages, plan),
+            } => {
+                self.transcript.background_reply_snapshot = Some(cursor);
+                self.show_rewound_conversation(agent_lines, messages, plan);
+            }
             TuiEvent::TurnStarted { started_at_ms, .. } => {
                 self.begin_main_turn_usage(started_at_ms);
                 self.invalidate_recap();
-                self.suppress_background_main_session_output = false;
                 // A goal's next step starts without a message: end the reply of
                 // the step before, or the next one runs on in its paragraph.
                 self.flush_proposed_plan_parser();
@@ -760,7 +798,6 @@ impl AppState {
             TuiEvent::RuntimeTurnStarted { turn_id, wake } => {
                 self.begin_main_turn_usage(None);
                 self.invalidate_recap();
-                self.suppress_background_main_session_output = false;
                 self.enter_running();
                 if self.runtime_turn_id.as_deref() != Some(turn_id.as_str()) {
                     // Nobody typed this turn here: it answers the next queued
@@ -901,7 +938,6 @@ impl AppState {
                 self.replace_runtime_queue_control_projection(snapshot, deleted_id.as_ref());
             }
             TuiEvent::BackgroundTaskOutputAttached { .. } => {
-                self.suppress_background_main_session_output = false;
                 self.panel_mode = PanelMode::Conversation;
             }
             TuiEvent::TaskTranscriptResult { request, result } => {
@@ -939,13 +975,11 @@ impl AppState {
                 });
             }
             TuiEvent::ReasoningDelta(text) => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 self.finish_assistant_markdown();
                 self.transcript.assistant_reply_open |= !text.is_empty();
                 let last = self.transcript.messages.len().saturating_sub(1);
                 if last >= self.transcript.call_start
+                    && !self.transcript.is_background_reply_row(last)
                     && matches!(
                         self.transcript.messages.last(),
                         Some(ChatMessage::Reasoning { .. })
@@ -965,9 +999,6 @@ impl AppState {
                 }
             }
             TuiEvent::MessageDelta(text) => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 self.handle_message_delta(&text);
             }
             TuiEvent::OpenMessageRestored(text) => {
@@ -976,15 +1007,9 @@ impl AppState {
                 self.handle_message_delta(&text);
             }
             TuiEvent::ProposedPlanDelta(text) => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 self.push_proposed_plan_segment(ProposedPlanSegment::Plan(text));
             }
             TuiEvent::AssistantAttemptDiscarded => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 self.discard_current_assistant_attempt();
             }
             TuiEvent::ProviderRetry(retry) => self.provider_retry = retry,
@@ -999,24 +1024,16 @@ impl AppState {
                 }
             }
             TuiEvent::AssistantResponseCompleted(message, reasoning) => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 self.reconcile_assistant_response(message.as_deref(), reasoning.as_deref());
             }
             TuiEvent::AssistantStreamClosed => {
-                if !self.suppress_background_main_session_output {
-                    if !self.transcript.pending_deliveries.is_empty() {
-                        self.flush_proposed_plan_parser();
-                        self.finish_assistant_stream();
-                    }
-                    self.transcript.assistant_reply_open = false;
+                if !self.transcript.pending_deliveries.is_empty() {
+                    self.flush_proposed_plan_parser();
+                    self.finish_assistant_stream();
                 }
+                self.transcript.assistant_reply_open = false;
             }
             TuiEvent::AssistantReplyKept(reason) => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 self.take_trailing_receiving_tool_calls();
                 self.flush_proposed_plan_parser();
                 self.finish_assistant_markdown();
@@ -1036,9 +1053,6 @@ impl AppState {
                 self.tool_requested(id, name, target, Some(heading));
             }
             TuiEvent::ToolScript { id, script } => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 self.transcript
                     .script_runs
                     .entry(id.clone())
@@ -1051,9 +1065,6 @@ impl AppState {
                 name,
                 arguments_bytes,
             } => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 if name
                     .as_deref()
                     .is_some_and(is_panel_owned_tool_progress_name)
@@ -1108,13 +1119,6 @@ impl AppState {
                 diff,
                 kind,
             } => {
-                if self.suppress_background_main_session_output {
-                    // Nothing of a backgrounded session is shown, but how its
-                    // commands ended is still learned: a reattach settles the
-                    // rows of the conversation from it.
-                    self.learn_command_ends_from_result(&name, &output);
-                    return;
-                }
                 if name == "update_plan" {
                     // update_plan renders through the pinned plan panel, not
                     // the scrollback; a failed call means that panel is now
@@ -1215,26 +1219,18 @@ impl AppState {
                 }
             }
             TuiEvent::PlanUpdated { explanation, plan } => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 // The live plan is shown in the bottom panel during the turn. It is archived
                 // inline (and the panel cleared) when the turn completes, so we avoid pushing a
                 // message on every update to keep the scrollback clean.
                 self.apply_plan_update(explanation, plan);
             }
             TuiEvent::WorkflowTasksUpdated(tasks) => {
-                if !self.suppress_background_main_session_output {
-                    self.apply_workflow_tasks_update(tasks);
-                }
+                self.apply_workflow_tasks_update(tasks);
             }
             TuiEvent::BackgroundTasksUpdated(tasks) => {
                 self.apply_background_tasks_update(tasks);
             }
             TuiEvent::TaskStatusUpdated(task) => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
                 let mut tasks = self.workflow_panel.task_list();
                 if let Some(existing) = tasks.iter_mut().find(|existing| existing.id == task.id) {
                     *existing = task;
@@ -1823,7 +1819,6 @@ impl AppState {
                 self.provider_retry = None;
                 self.denied_approval_stops_turn = false;
                 self.invalidate_recap();
-                let was_backgrounded = self.suppress_background_main_session_output;
                 // What the turn showed explains its end, but never a lost
                 // connection, which comes from outside the turn.
                 let fallback_diagnostic =
@@ -1832,7 +1827,6 @@ impl AppState {
                     } else {
                         TuiDiagnostic::from_completion_status(&status)
                     };
-                self.suppress_background_main_session_output = false;
                 self.clear_terminal_interactions();
                 self.surface_geometry = None;
                 self.clear_receiving_tool_progress();
@@ -1841,16 +1835,9 @@ impl AppState {
                 self.promote_trailing_reasoning();
                 self.archive_current_plan();
                 let proposed_plan = (status == "success"
-                    && self.approval_mode == ApprovalMode::Plan
-                    && !was_backgrounded)
+                    && self.approval_mode == ApprovalMode::Plan)
                     .then(|| self.current_turn_proposed_plan())
                     .flatten();
-                if was_backgrounded {
-                    self.push_message(ChatMessage::System {
-                        text: format!("Background session completed: {status}"),
-                        expanded: false,
-                    });
-                }
                 if let Some(diagnostic) = fallback_diagnostic {
                     self.push_message(ChatMessage::Diagnostic(diagnostic));
                 }
@@ -2285,7 +2272,9 @@ impl AppState {
 
     pub(crate) fn promote_trailing_reasoning(&mut self) {
         let index = self.transcript.messages.len().saturating_sub(1);
-        if let Some(ChatMessage::Reasoning { text, .. }) = self.transcript.messages.get(index) {
+        if !self.transcript.is_background_reply_row(index)
+            && let Some(ChatMessage::Reasoning { text, .. }) = self.transcript.messages.get(index)
+        {
             let text = text.clone();
             self.replace_message(index, ChatMessage::Assistant(text));
         }
@@ -2367,15 +2356,23 @@ impl AppState {
     /// the last row that is not reasoning or a reply, or the end of an
     /// earlier call that left no row.
     fn current_call_boundary(&self) -> Option<usize> {
-        let last_row = self.transcript.messages.iter().rposition(|message| {
-            !matches!(
-                message,
-                ChatMessage::Reasoning { .. }
-                    | ChatMessage::Assistant(_)
-                    | ChatMessage::AssistantChunk { .. }
-                    | ChatMessage::ProposedPlan(_)
-            )
-        });
+        let last_row = self
+            .transcript
+            .messages
+            .iter()
+            .zip(&self.transcript.message_revisions)
+            .rposition(|(message, revision)| {
+                self.transcript
+                    .background_reply_revisions
+                    .contains_key(revision)
+                    || !matches!(
+                        message,
+                        ChatMessage::Reasoning { .. }
+                            | ChatMessage::Assistant(_)
+                            | ChatMessage::AssistantChunk { .. }
+                            | ChatMessage::ProposedPlan(_)
+                    )
+            });
         let earlier_call = self
             .transcript
             .call_start
@@ -2582,10 +2579,13 @@ impl AppState {
             return;
         }
         let last = self.transcript.messages.len().saturating_sub(1);
-        if matches!(
-            self.transcript.messages.last(),
-            Some(ChatMessage::ProposedPlan(_))
-        ) {
+        if last >= self.transcript.call_start
+            && !self.transcript.is_background_reply_row(last)
+            && matches!(
+                self.transcript.messages.last(),
+                Some(ChatMessage::ProposedPlan(_))
+            )
+        {
             self.mutate_message(last, |message| {
                 let ChatMessage::ProposedPlan(existing) = message else {
                     unreachable!();
@@ -2600,18 +2600,191 @@ impl AppState {
     pub(crate) fn current_turn_proposed_plan(&self) -> Option<String> {
         self.transcript
             .messages
-            .get(
-                self.transcript
-                    .finalized_count
-                    .min(self.transcript.messages.len())..,
-            )
-            .into_iter()
-            .flatten()
+            .iter()
+            .zip(&self.transcript.message_revisions)
+            .skip(self.transcript.finalized_count)
             .rev()
-            .find_map(|message| match message {
-                ChatMessage::ProposedPlan(plan) if !plan.trim().is_empty() => Some(plan.clone()),
+            .find_map(|(message, revision)| match message {
+                ChatMessage::ProposedPlan(plan)
+                    if !plan.trim().is_empty()
+                        && !self
+                            .transcript
+                            .background_reply_revisions
+                            .contains_key(revision) =>
+                {
+                    Some(plan.clone())
+                }
                 _ => None,
             })
+    }
+
+    fn background_reply_precedes_snapshot(&self, position: u64) -> bool {
+        self.transcript
+            .background_reply_snapshot
+            .as_ref()
+            .is_some_and(|cursor| position < cursor.next_seq.get())
+    }
+
+    fn apply_background_reply(&mut self, reply: crate::surface_projection::BackgroundReply) {
+        if self.background_reply_precedes_snapshot(reply.position)
+            || !self.transcript.shown_background_replies.insert(reply.id)
+        {
+            return;
+        }
+        self.present_background_rows(
+            &reply.operation,
+            reply.position,
+            reply.label,
+            reply.rows,
+            false,
+        );
+    }
+
+    fn present_background_rows(
+        &mut self,
+        operation: &orca_runtime::surface::SurfaceOperationId,
+        position: u64,
+        label: Option<String>,
+        mut rows: Vec<ChatMessage>,
+        after_reply: bool,
+    ) {
+        self.anchor_background_reply_view();
+        let partial_line = self.remove_handed_off_reply(operation);
+        let has_label = label.is_some();
+        if let Some(text) = label {
+            rows.insert(0, crate::surface_projection::background_reply_rule(text));
+        }
+        let reply_end = after_reply
+            .then(|| {
+                self.transcript
+                    .message_revisions
+                    .iter()
+                    .rposition(|revision| {
+                        self.transcript.background_reply_revisions.get(revision) == Some(&position)
+                    })
+            })
+            .flatten();
+        let at = reply_end.map_or_else(
+            || self.background_reply_insertion_point(position),
+            |index| index + 1,
+        );
+        let count = rows.len();
+        self.splice_background_reply_rows(at, position, rows);
+        if let Some((line, text)) = partial_line {
+            let message = at + usize::from(has_label);
+            let previous = message
+                .checked_sub(1)
+                .and_then(|index| self.transcript.messages.get(index));
+            let separator = crate::ui::leading_blank(previous, &self.transcript.messages[message]);
+            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
+                message,
+                line: line + usize::from(separator),
+                messages: count - usize::from(has_label),
+                text,
+            });
+        }
+    }
+
+    fn background_reply_insertion_point(&mut self, position: u64) -> usize {
+        let reply_open = self.transcript.assistant_reply_open;
+        if !reply_open {
+            self.flush_proposed_plan_parser();
+            self.finish_assistant_stream();
+        }
+        // The surface records a tool row at its result and a streamed
+        // response at completion. Insert before rows still awaiting either.
+        let tail = self
+            .transcript
+            .messages
+            .iter()
+            .zip(&self.transcript.message_revisions)
+            .skip(self.transcript.call_start)
+            .rev()
+            .take_while(|(row, revision)| {
+                if let Some(row_position) = self.transcript.background_reply_revisions.get(revision)
+                {
+                    // Independent observers can deliver replies in either order.
+                    *row_position > position
+                } else {
+                    match row {
+                        ChatMessage::ToolCall { status, .. } => {
+                            matches!(status.as_str(), "receiving" | "running")
+                        }
+                        ChatMessage::Assistant(_)
+                        | ChatMessage::AssistantChunk { .. }
+                        | ChatMessage::Reasoning { .. }
+                        | ChatMessage::ProposedPlan(_) => reply_open,
+                        _ => false,
+                    }
+                }
+            })
+            .count();
+        self.transcript.messages.len() - tail
+    }
+
+    fn remove_handed_off_reply(
+        &mut self,
+        operation: &orca_runtime::surface::SurfaceOperationId,
+    ) -> Option<(usize, Option<String>)> {
+        let mut partial_line = None;
+        if let Some(handed_off) = self.transcript.handed_off_reply_revisions.remove(operation) {
+            self.anchor_background_reply_view();
+            let removed = |row: &ChatMessage, revision: &u64| {
+                handed_off.contains(revision)
+                    && matches!(
+                        row,
+                        ChatMessage::Assistant(_)
+                            | ChatMessage::AssistantChunk { .. }
+                            | ChatMessage::Reasoning { .. }
+                            | ChatMessage::ProposedPlan(_)
+                    )
+            };
+            if let Some(anchor) = self.viewport.background_reply_anchor.as_ref()
+                && self
+                    .transcript
+                    .messages
+                    .iter()
+                    .zip(&self.transcript.message_revisions)
+                    .nth(anchor.message)
+                    .is_some_and(|(row, revision)| removed(row, revision))
+            {
+                let cache = &self.transcript.render_cache;
+                let first = self
+                    .transcript
+                    .messages
+                    .iter()
+                    .zip(&self.transcript.message_revisions)
+                    .position(|(row, revision)| removed(row, revision))
+                    .expect("anchored handoff row");
+                if let (Some(first_rows), Some(anchor_rows)) = (
+                    cache.message_row_range(first),
+                    cache.message_row_range(anchor.message),
+                ) {
+                    let previous = first
+                        .checked_sub(1)
+                        .and_then(|index| self.transcript.messages.get(index));
+                    let separator =
+                        crate::ui::leading_blank(previous, &self.transcript.messages[first]);
+                    let text = cache
+                        .row_text_at(anchor_rows.start + anchor.line)
+                        .map(|text| text.trim_start_matches(['●', ' ']).to_owned())
+                        .filter(|text| !text.trim().is_empty());
+                    partial_line = Some((
+                        (anchor_rows.start - first_rows.start + anchor.line)
+                            .saturating_sub(usize::from(separator)),
+                        text,
+                    ));
+                }
+            }
+            let revisions = self.transcript.message_revisions.clone();
+            let mut revisions = revisions.iter();
+            self.retain_messages(|row| {
+                !revisions
+                    .next()
+                    .is_some_and(|revision| removed(row, revision))
+            });
+        }
+        partial_line
     }
 
     /// Move the live plan out of the bottom panel and into the scrollback as an archived

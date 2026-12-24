@@ -673,6 +673,18 @@ pub(crate) struct TranscriptViewport {
 }
 
 impl TranscriptRenderCache {
+    /// Finds the message and intra-message line at an absolute visual row.
+    pub(crate) fn row_anchor(&self, row: usize) -> Option<(usize, usize)> {
+        if row >= *self.cumulative_heights.last()? {
+            return None;
+        }
+        let index = self
+            .cumulative_heights
+            .partition_point(|height| *height <= row)
+            - 1;
+        Some((index, row - self.cumulative_heights[index]))
+    }
+
     pub(crate) fn message_row_range(&self, message_index: usize) -> Option<std::ops::Range<usize>> {
         let start = *self.cumulative_heights.get(message_index)?;
         let end = *self
@@ -892,6 +904,24 @@ impl TranscriptRenderCache {
         if changed {
             self.bump_content_generation();
         }
+    }
+
+    pub(crate) fn insert_rows(&mut self, at: usize, count: usize) {
+        let shift = |index| if index >= at { index + count } else { index };
+        self.dirty_indices = self.dirty_indices.iter().copied().map(shift).collect();
+        self.spinner_indices = self.spinner_indices.iter().copied().map(shift).collect();
+        let successor = at + count;
+        self.entries
+            .splice(at..at, std::iter::repeat_with(|| None).take(count));
+        self.dirty_indices.extend(at..successor);
+        if let Some(entry) = self.entries.get_mut(successor) {
+            // A different preceding row can change the separator and role glyph.
+            *entry = None;
+            self.dirty_indices.insert(successor);
+        }
+        self.reset_reflow_after_structural_change();
+        self.rebuild_cumulative_heights();
+        self.bump_content_generation();
     }
 
     pub fn retain(&mut self, keep: &[bool]) {

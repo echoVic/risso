@@ -112,6 +112,7 @@ pub(crate) fn snapshot_with_child(revision: u64, child_thread_seed: u8) -> Surfa
         operation_history: Vec::new(),
         items: Vec::new(),
         transcript_positions: Default::default(),
+        background_reply_items: Default::default(),
         assistant_streams: Vec::new(),
         tools: Vec::new(),
         plan: SurfacePlanSnapshot {

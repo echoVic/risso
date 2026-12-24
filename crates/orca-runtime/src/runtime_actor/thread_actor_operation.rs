@@ -7522,10 +7522,11 @@ impl ThreadActor {
     pub(super) fn finish_surface_goal_continuation_worker(
         &mut self,
         active: ActiveOperation,
-        result: OperationTaskResult,
+        mut result: OperationTaskResult,
         runtime_usage: UsageTotals,
         worker: Result<GoalSurfaceContinuationWorkerResult, RuntimeHostError>,
     ) {
+        result.state = self.flush_provider_replies_before_continuation(result.state);
         match worker {
             Ok(GoalSurfaceContinuationWorkerResult::Prepared(prepared)) => {
                 match self.settle_prepared_goal_surface_continuation(prepared) {
@@ -8833,6 +8834,12 @@ impl ThreadActor {
                 let steer_text = resolved.canonical_text.as_str().to_string();
                 let persisted = surface_input_for_persisted_presentation(&resolved);
                 let input_item_id = surface::SurfaceItemId::new();
+                let turn_id = operation
+                    .generations
+                    .last()
+                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?
+                    .logical_turn_id
+                    .clone();
                 let batch = self.surface_event_batch_with_commit_id(
                     vec![(
                         surface::SurfaceScope::Generation {
@@ -8841,12 +8848,7 @@ impl ThreadActor {
                         surface::SurfaceEvent::Item(surface::ItemPatch::Added {
                             item: surface::SurfaceItem::UserMessage {
                                 id: input_item_id.clone(),
-                                turn_id: operation
-                                    .generations
-                                    .last()
-                                    .ok_or(surface::SurfaceClientCommandError::RuntimeUnavailable)?
-                                    .logical_turn_id
-                                    .clone(),
+                                turn_id: turn_id.clone(),
                                 input: surface::SurfaceUserInputState::Resolved {
                                     fact: surface::SurfaceResolvedInputFact::Replayable {
                                         input: persisted,
@@ -8866,7 +8868,7 @@ impl ThreadActor {
                 );
                 if !active
                     .steer_handle
-                    .commit_steer(input_item_id.clone(), steer_text, || {
+                    .commit_steer(input_item_id.clone(), turn_id, steer_text, || {
                         self.commit_surface_generation_batch_with_retry(fence, &batch)
                     })
                     .map_err(|_| surface::SurfaceClientCommandError::RuntimeUnavailable)?

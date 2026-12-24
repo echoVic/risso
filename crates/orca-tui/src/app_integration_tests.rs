@@ -10311,6 +10311,7 @@ fn rewind_completed_shows_the_kept_conversation_and_restores_the_prompt() {
 
     for event in [
         TuiEvent::ConversationRewound {
+            cursor: crate::surface_projection::test_surface_cursor(1),
             agent_lines: Default::default(),
             messages: vec![
                 ChatMessage::User("first".to_string()),

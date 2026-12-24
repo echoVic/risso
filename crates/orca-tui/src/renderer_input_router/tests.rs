@@ -8857,6 +8857,8 @@ fn skill_preview_only_shows_the_body() {
 fn project_skill_preview_refuses_a_file_linked_outside_the_project_after_opening() {
     let home = crate::test_support::isolate_orca_home();
     let project = tempfile::tempdir().unwrap();
+    // Keep project discovery inside the fixture even under a repository root.
+    std::fs::create_dir(project.path().join(".git")).unwrap();
     orca_core::config::folder_trust::set_trust_with_config_dir(
         project.path(),
         home.path(),
@@ -8874,7 +8876,8 @@ fn project_skill_preview_refuses_a_file_linked_outside_the_project_after_opening
     fixture.config.cwd = Some(project.path().to_path_buf());
     submit_slash(&mut fixture, "/skills");
     route_surface_event(&mut fixture, Event::Paste("fixture-project-preview".into()));
-    assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Original body"));
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Original body"), "{frame}");
     std::fs::remove_file(&path).unwrap();
     symlink(outside, path).unwrap();
     let frame = draw_surface_fixture(&mut fixture, 120, 34);

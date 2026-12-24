@@ -115,7 +115,10 @@ fn items_cut(
         .iter()
         .filter_map(|item| {
             let (id, turn) = item_turn(item)?;
-            if rewound.removed.contains(turn) || surplus.contains(id) {
+            if rewound.removed.contains(turn)
+                || surplus.contains(id)
+                || rewound.removed_reply_items.contains(id)
+            {
                 return Some(id.clone());
             }
             let from = cut_from.get(turn)?;
@@ -990,6 +993,7 @@ mod tests {
                 },
             )]
             .into(),
+            ..Default::default()
         }
     }
 
@@ -1006,7 +1010,7 @@ mod tests {
         items.reply("gone reply", &gone, None);
         let rewound = RewoundTurns {
             removed: [gone].into(),
-            cut_inside: Default::default(),
+            ..Default::default()
         };
         assert_eq!(items.cut(&rewound), ["gone prompt", "gone reply"]);
         assert!(items.cut(&RewoundTurns::default()).is_empty());

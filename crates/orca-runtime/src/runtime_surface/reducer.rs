@@ -4001,7 +4001,7 @@ fn apply_pinned_context_patch(
     }
 }
 
-fn surface_item_id(item: &SurfaceItem) -> &SurfaceItemId {
+pub(crate) fn surface_item_id(item: &SurfaceItem) -> &SurfaceItemId {
     match item {
         SurfaceItem::UserMessage { id, .. }
         | SurfaceItem::SystemMessage { id, .. }
@@ -4318,6 +4318,7 @@ fn apply_item_patch(
             }) {
                 Arc::make_mut(&mut snapshot.transcript_positions)
                     .remove(&format!("item:{}", item_id.as_str()));
+                Arc::make_mut(&mut snapshot.background_reply_items).remove(item_id);
             }
             Ok(())
         }
@@ -4483,6 +4484,12 @@ fn apply_assistant_patch(
                     )
                 })?;
             require_event_scope_owns_generation(snapshot, envelope, &fence)?;
+            let background_reply = response.tool_calls.is_empty()
+                && (response.message_item.is_some() || response.plan_item.is_some())
+                && matches!(&envelope.scope, SurfaceScope::Background { fence }
+                    if snapshot.tasks.iter().any(|task| task.backgrounded
+                        && task.task_type == SurfaceTaskType::MainSession
+                        && task.parent_operation.as_ref() == Some(&fence.operation_fence.operation_id)));
             for stream in snapshot.assistant_streams.iter_mut().filter(|stream| {
                 stream.turn_id == response.turn_id
                     && stream.state == SurfaceAssistantStreamState::Open
@@ -4572,6 +4579,10 @@ fn apply_assistant_patch(
                     ));
                 }
                 record_item_position(snapshot, &item, envelope, batch);
+                if background_reply {
+                    Arc::make_mut(&mut snapshot.background_reply_items)
+                        .insert(surface_item_id(&item).clone());
+                }
                 snapshot.items.push(item);
             }
             Ok(())
@@ -9808,6 +9819,7 @@ pub(crate) mod tests {
             operation_history: Vec::new(),
             items: Vec::new(),
             transcript_positions: Default::default(),
+            background_reply_items: Default::default(),
             assistant_streams: Vec::new(),
             tools: Vec::new(),
             plan: SurfacePlanSnapshot {

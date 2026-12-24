@@ -411,7 +411,12 @@ fn a_fork_with_two_turns(
 
 /// `/rewind` with `mode` to the message `prompt`, the model summarizing
 /// what the summary stands for.
-fn summarize(tui: &mut Tui, model: &HeldModel, prompt: &str, mode: orca_core::rewind::RewindMode) {
+pub(crate) fn summarize(
+    tui: &mut Tui,
+    model: &HeldModel,
+    prompt: &str,
+    mode: orca_core::rewind::RewindMode,
+) {
     let thread = tui.control().runtime_thread().expect("the conversation");
     let checkpoints = thread.list_rewind_checkpoints().expect("the checkpoints");
     let target = checkpoints

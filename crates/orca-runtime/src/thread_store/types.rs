@@ -282,6 +282,9 @@ pub(crate) enum SessionRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         batch: Option<crate::runtime_surface::StoredSurfaceCommitBatchV1>,
     },
+    /// A complete JSON record whose prepared envelope could not be decoded.
+    #[serde(skip)]
+    MalformedSurfacePrepare(Vec<u8>),
     #[serde(rename = "runtime.surface_commit.committed")]
     SurfaceCommitCommitted {
         commit_id: String,

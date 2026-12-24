@@ -607,7 +607,7 @@ mod tests {
             .rewind_checkpoint(&target.message_id, RewindMode::Conversation, false)
             .unwrap();
         assert!(!rewind.report.dry_run);
-        let (_, rebuilt) =
+        let (projection, rebuilt) =
             read_hosted_projection_batch(&parent, HistoryTarget::Conversation).unwrap();
         assert!(
             !rebuilt.messages.iter().any(
@@ -615,7 +615,7 @@ mod tests {
             )
         );
         // The view shows the conversation read again, then the rewind's rule.
-        state.update(rebuilt.into_rewound_event());
+        state.update(rebuilt.into_rewound_event(projection.cursor));
         state.update(TuiEvent::RewindCompleted(rewind));
         assert!(!state.delivery_already_visible(&removed));
         let shows_the_prompt = |state: &crate::types::AppState| {

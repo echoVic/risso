@@ -3878,6 +3878,45 @@ done
 }
 
 #[test]
+fn tui_shows_the_text_reply_from_a_background_turn() {
+    let home = tempfile::tempdir().expect("temporary ORCA_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let release = cwd.path().join("release-background-reply");
+    let mut process =
+        PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "hello").expect("spawn TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, ASSISTANT_SENTINEL, "first turn ends");
+    process
+        .write(format!("mock_stream_release_marker {}\r", release.display()).as_bytes())
+        .unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |frame| frame.contains("working · Esc interrupt"),
+        "the held turn starts",
+    );
+    process.write(b"\x02").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |frame| !frame.contains("Esc interrupt"),
+        "Ctrl+B backgrounds the turn",
+    );
+    std::fs::write(release, b"release").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Mock release-marker stream completed.",
+        "the background reply reaches the conversation",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
+    assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+}
+
+#[test]
 fn tui_a_first_turn_in_the_background_whose_reply_holds_two_calls_asks_for_each() {
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let cwd = tempfile::tempdir().expect("temporary workspace");

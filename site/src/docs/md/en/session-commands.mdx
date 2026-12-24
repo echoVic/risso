@@ -27,15 +27,21 @@ risso exec resume SESSION_ID "Continue from the checkpoint"
 ~~~
 
 Use --resume-at MESSAGE_ID only with resume or continue when a run must restore
-through a specific persisted message. See
+through a specific persisted message. The rest of the transcript remains available
+to a plain resume. See
 [Resume a Headless Run](#orca-exec-resume) for the mutual-exclusion rules.
 
 ## What is durable
 
-A recorded conversation includes model and tool history needed to resume, but
-durability is not a claim that every in-flight external effect completed. After
-a crash or interruption, inspect a tool that started without a terminal result
-before issuing the same write, network request, or command again.
+A recorded conversation includes the model and tool history needed to resume.
+When reopening after a crash, Risso finishes a valid interrupted commit and
+discards an invalid unfinished batch. If writing the commit fails, Risso reports
+the error and keeps the batch for the next open. It also repairs an incomplete
+final record. The model can read saved replies, tool results and messages accepted
+by a running foreground turn after the conversation reopens. A turn that was admitted before the crash but had
+yet to start ends, so you can send another message. Inspect any tool that
+started without a terminal result before issuing the same write, network
+request, or command again.
 
 Use **Sessions** to browse local history. For
 automation, keep the chosen session ID with the job metadata and pass it back

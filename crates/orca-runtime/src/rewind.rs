@@ -1291,6 +1291,11 @@ fn apply_rewind_at(
             "a message saved without an id can only be taken back from the conversation",
         ));
     }
+    let unsaved_replies = if !dry_run && mode.includes_conversation() {
+        session.unsaved_background_reply_ranges()?
+    } else {
+        Vec::new()
+    };
     let (transcript_path, writer_session_id) = {
         let writer = session.writer_mut().ok_or_else(|| {
             io::Error::new(
@@ -1625,10 +1630,9 @@ fn apply_rewind_at(
                 &rewind_cwd(config),
             );
             let live = &session.conversation().messages;
-            let in_memory = cut
-                .boundary
-                .as_ref()
-                .and_then(|boundary| live_cut_place(live, &loaded.messages, boundary));
+            let in_memory = cut.boundary.as_ref().and_then(|boundary| {
+                live_cut_place(live, &loaded.messages, boundary, &unsaved_replies)
+            });
             let conversation = match in_memory {
                 Some(at) => {
                     if let Message::User { content, typed, .. } = &live[at] {
@@ -1691,10 +1695,21 @@ fn apply_rewind_at(
             io::Error::new(error.kind(), message)
         })?;
         if let Some((conversation, keeps_no_summary)) = rewound {
+            let kept = match &conversation {
+                Rewound::Replace(_) => 0,
+                Rewound::Cut { at, .. } => *at,
+            };
+            let live = &session.conversation().messages;
+            let unsaved = unsaved_replies
+                .iter()
+                .filter(|range| range.start >= kept)
+                .flat_map(|range| live[range.clone()].iter().cloned())
+                .collect::<Vec<_>>();
             match conversation {
                 Rewound::Replace(conversation) => session.replace_conversation(conversation),
                 Rewound::Cut { at, loaded } => cut_in_memory(session, at, loaded),
             }
+            session.conversation_mut().messages.extend(unsaved);
             if keeps_no_summary {
                 session.conversation_mut().clear_summary_state();
             }
@@ -1730,12 +1745,16 @@ enum Rewound {
 /// [`saved_as`] compares them. Notes Risso adds to the system messages, which
 /// a load may leave out, are not compared; summaries are. `None` when the
 /// two do not agree.
-fn live_cut_place(live: &[Message], loaded: &[Message], boundary: &Message) -> Option<usize> {
+fn live_cut_place(
+    live: &[Message],
+    loaded: &[Message],
+    boundary: &Message,
+    unsaved_replies: &[std::ops::Range<usize>],
+) -> Option<usize> {
     let compared = |message: &Message| !matches!(message, Message::System { pinned: false, .. });
-    let mut live = live
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| compared(message));
+    let mut live = live.iter().enumerate().filter(|(index, message)| {
+        compared(message) && !unsaved_replies.iter().any(|range| range.contains(index))
+    });
     for saved in loaded.iter().filter(|message| compared(message)) {
         let (_, kept) = live.next()?;
         if !saved_as(kept, saved) {

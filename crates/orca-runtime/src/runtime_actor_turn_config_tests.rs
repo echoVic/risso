@@ -1046,8 +1046,8 @@ fn complete_in_background(
         fence: background_fence,
         task_id,
         task_registry: active.task_registry.clone(),
+        history_writer: None,
         external_tools: active.config.external_tools.clone(),
-        reply_journal: None,
         apply_patch: active.config.tools.apply_patch,
         alarms: active.config.alarms,
         outcome: Arc::new(Mutex::new(Some(TypedProviderBackgroundOutcome {

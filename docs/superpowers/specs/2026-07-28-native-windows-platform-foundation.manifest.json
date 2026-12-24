@@ -515,7 +515,7 @@
       "thread-store-assets-unix-symlink-fixture",
       "crates/orca-runtime/src/thread_store/storage_tests.rs",
       "unix_std_api",
-      1,
+      3,
       "windows-test-portability"
     ],
     [
@@ -1075,7 +1075,7 @@
       "sandbox-unix-api",
       "crates/orca-tools/src/sandbox/mod.rs",
       "unix_std_api",
-      2,
+      3,
       "windows-sandbox-plan"
     ],
     [
