@@ -618,31 +618,6 @@ fn snapshot_operation_ids(snapshot: &super::SurfaceSnapshot) -> Vec<super::Surfa
         .collect()
 }
 
-fn prepared_batch_kind(batch: &SurfaceCommitBatch) -> &'static str {
-    use super::SurfaceEvent;
-    match &batch.events.as_slice()[0].event {
-        SurfaceEvent::Operation(super::OperationPatch::GenerationStopped { .. }) => {
-            "GenerationStopped"
-        }
-        SurfaceEvent::Operation(_) => "Operation",
-        SurfaceEvent::Item(_) => "Item",
-        SurfaceEvent::Assistant(_) => "Assistant",
-        SurfaceEvent::Tool(_) => "Tool",
-        SurfaceEvent::Plan(_) => "Plan",
-        SurfaceEvent::Usage(_) => "Usage",
-        SurfaceEvent::Context(_) => "Context",
-        SurfaceEvent::Interaction(_) => "Interaction",
-        SurfaceEvent::Task(_) => "Task",
-        SurfaceEvent::Workflow(_) => "Workflow",
-        SurfaceEvent::Subagent(_) => "Subagent",
-        SurfaceEvent::Goal(_) => "Goal",
-        SurfaceEvent::Settings(_) => "Settings",
-        SurfaceEvent::McpCatalog(_) => "McpCatalog",
-        SurfaceEvent::PinnedContext(_) => "PinnedContext",
-        SurfaceEvent::Session(_) => "Session",
-    }
-}
-
 fn materialized_takeover_authority(
     state: &SurfaceReducerState,
     batch: &SurfaceCommitBatch,
@@ -748,6 +723,10 @@ impl<'owner> RuntimeCommitCoordinator<'owner, JsonlSurfaceCommitLedger> {
             .next()
             .transpose()
             .map_err(SurfaceCommitError::Ledger)?;
+        let before_first_prepare = first
+            .as_ref()
+            .is_some_and(|(committed, _)| !committed)
+            .then(|| state.clone());
         let current_owner_epoch = ThreadOwnerEpoch::new(lease.owner_epoch());
         if let Some((_, first)) = first.as_ref()
             && first.cursor_before.next_seq.get() == 0
@@ -812,14 +791,13 @@ impl<'owner> RuntimeCommitCoordinator<'owner, JsonlSurfaceCommitLedger> {
                 {
                     coordinator.retry_incomplete_batch()?;
                 } else {
+                    if let Some(state) = before_first_prepare {
+                        coordinator.state = state;
+                    }
                     coordinator.incomplete = None;
                     coordinator.recovered_prepared = None;
                     coordinator.next_sequence = coordinator.state.snapshot().cursor.next_seq.get();
                     coordinator.issued_permits.truncate(permit_count);
-                    tracing::warn!(
-                        kind = prepared_batch_kind(&batch),
-                        "Dropped an unfinished surface batch on open"
-                    );
                 }
             }
         } else if coordinator.ledger.has_prepared_line() {
@@ -827,10 +805,6 @@ impl<'owner> RuntimeCommitCoordinator<'owner, JsonlSurfaceCommitLedger> {
                 .ledger
                 .drop_prepared_on_cold_open()
                 .map_err(SurfaceCommitError::Ledger)?;
-            tracing::warn!(
-                kind = "invalid",
-                "Dropped an unfinished surface batch on open"
-            );
         }
         coordinator.cold_takeover_authority = recovered_cold_takeover_authority(
             &coordinator.state,
