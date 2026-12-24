@@ -2844,6 +2844,21 @@ impl SessionWriter {
             .any(|record| record.item_id.as_ref() == Some(item_id))
     }
 
+    pub(crate) fn recorded_background_reply_note(
+        &self,
+        item_id: &ConversationItemId,
+    ) -> Option<String> {
+        let records = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let index = records
+            .iter()
+            .rposition(|record| record.item_id.as_ref() == Some(item_id))?;
+        let note = records.get(index.checked_sub(1)?)?;
+        background_reply_note(note, &records[index]).map(str::to_owned)
+    }
+
     pub(crate) fn append_recovered_conversation_message(
         &self,
         item_id: ConversationItemId,
@@ -3612,22 +3627,21 @@ impl SessionWriter {
                 {
                     file.sync_all()?;
                     sync_parent()?;
-                    if let Some(expected) = context
-                        && let Some(SessionRecord::Message {
-                            id,
-                            turn_id,
-                            message,
-                        }) = previous
-                        && turn_id == reply.turn_id
-                        && matches!(&message, StoredMessage::System { content, .. }
-                            if *content == redact_sensitive_text(expected))
+                    if let Some(SessionRecord::Message {
+                        id,
+                        turn_id,
+                        message,
+                    }) = previous
                     {
-                        records.push(StoredConversationRecord {
+                        let preceding = StoredConversationRecord {
                             item_id: id,
                             turn_id,
                             message,
                             completed_model_items: None,
-                        });
+                        };
+                        if background_reply_note(&preceding, &existing).is_some() {
+                            records.push(preceding);
+                        }
                     }
                     records.push(existing);
                     return Ok(());
@@ -3699,6 +3713,20 @@ impl SessionWriter {
     ) -> io::Result<()> {
         write_record(&self.path, &SessionRecord::PlanState { explanation, plan })
     }
+}
+
+fn background_reply_note<'a>(
+    note: &'a StoredConversationRecord,
+    reply: &StoredConversationRecord,
+) -> Option<&'a str> {
+    let StoredMessage::System { content, .. } = &note.message else {
+        return None;
+    };
+    (note.turn_id == reply.turn_id
+        && Message::system(content.clone())
+            .background_reply_prompt()
+            .is_some())
+    .then_some(content)
 }
 
 impl EventPublicationStore for SessionWriter {

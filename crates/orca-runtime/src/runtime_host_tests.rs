@@ -9350,8 +9350,8 @@ fn a_background_history_write_failure_allows_the_next_turn() {
 }
 
 #[test]
-fn a_background_reply_retry_uses_the_context_of_the_first_write() {
-    for separated in [false, true] {
+fn a_background_reply_retry_uses_the_context_of_its_written_position() {
+    for (first_write_landed, separated) in [(true, false), (true, true), (false, false)] {
         let cwd = tempfile::tempdir().unwrap();
         let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
         let mut thread = RuntimeThread::start(&config, "retry a background reply").unwrap();
@@ -9398,17 +9398,22 @@ fn a_background_reply_retry_uses_the_context_of_the_first_write() {
             add_later_prompt(&mut thread, &mut snapshot);
         }
         let mut events = thread.event_factory();
-        let mut context = None;
-        crate::thread_store::SessionWriter::fail_background_reply_after_write_once(&path);
+        if first_write_landed {
+            crate::thread_store::SessionWriter::fail_background_reply_after_write_once(&path);
+        } else {
+            crate::thread_store::SessionWriter::fail_background_reply_writes(&path, true);
+        }
         let error = journal_background_provider_reply(
-            &mut thread, &mut events, &snapshot, &reply, &mut context,
+            &mut thread, &mut events, &snapshot, &reply, false,
         ).unwrap_err();
-        assert!(error.to_string().contains("injected background reply sync failure"));
+        crate::thread_store::SessionWriter::fail_background_reply_writes(&path, false);
+        let failure = if first_write_landed { "sync" } else { "write" };
+        assert!(error.to_string().contains(&format!("injected background reply {failure} failure")));
         if !separated {
             add_later_prompt(&mut thread, &mut snapshot);
         }
         journal_background_provider_reply(
-            &mut thread, &mut events, &snapshot, &reply, &mut context,
+            &mut thread, &mut events, &snapshot, &reply, true,
         ).unwrap();
         let reply_and_note = |messages: &[Message]| messages.iter()
             .filter(|message| message.background_reply_prompt().is_some()
@@ -9417,11 +9422,22 @@ fn a_background_reply_retry_uses_the_context_of_the_first_write() {
             .collect::<Vec<_>>();
         let saved = crate::thread_store::read_transcript(&path).unwrap();
         let mut expected = Vec::new();
-        if separated {
+        if separated || !first_write_landed {
             expected.push(Message::background_reply_context(Some(prompt)));
         }
         expected.push("Background answer.".into());
-        assert_eq!(reply_and_note(&saved.messages), expected);
+        assert_eq!(reply_and_note(&saved.messages), expected,
+            "retry must use the context where the reply was written (first write landed: {first_write_landed})");
+        let reply_position = saved.messages.iter().position(|message|
+            message.content_str() == Some("Background answer.")
+        ).unwrap();
+        let later_position = saved.messages.iter().position(|message|
+            message.content_str() == Some(later_prompt)
+        ).unwrap();
+        assert_eq!(reply_position < later_position, first_write_landed && !separated);
+        if separated || !first_write_landed {
+            assert_eq!(saved.messages[reply_position - 1].background_reply_prompt(), Some(Some(prompt)));
+        }
         assert_eq!(reply_and_note(&thread.session().conversation().messages), expected,
             "retry added a context note that was absent from the first write");
         let records = thread.session().conversation_records().unwrap();

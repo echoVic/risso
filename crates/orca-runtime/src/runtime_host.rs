@@ -9181,7 +9181,7 @@ fn journal_background_provider_reply(
     events: &mut EventFactory,
     snapshot: &surface::SurfaceSnapshot,
     response: &crate::model_response::RuntimeModelResponse,
-    context: &mut Option<Option<String>>,
+    retry: bool,
 ) -> Result<(), RuntimeHostError> {
     let completed = response.completed();
     if thread
@@ -9191,9 +9191,8 @@ fn journal_background_provider_reply(
     {
         return Ok(());
     }
-    let retry = context.is_some();
-    let context = context.get_or_insert_with(|| background_reply_context(snapshot, response));
-    if thread.session_mut().writer_mut().is_some() {
+    let mut context = background_reply_context(snapshot, response);
+    if let Some(writer) = thread.session_mut().writer_mut() {
         let mut event = events.model_response_completed(&completed);
         // The writer consumes these hints before saving the response.
         event.payload["background_reply_context"] = serde_json::json!(context);
@@ -9201,10 +9200,13 @@ fn journal_background_provider_reply(
         observe_event(None, event).map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: format!("failed to record the background reply: {error}"),
         })?;
+        if retry {
+            context = writer.recorded_background_reply_note(completed.conversation_item_id());
+        }
     }
     let conversation = thread.session_mut().conversation_mut();
     if let Some(context) = context {
-        conversation.add_system(context.clone());
+        conversation.add_system(context);
     }
     conversation.internal_context.note_assistant_turn();
     conversation.messages.push(completed.assistant_message());
@@ -9400,7 +9402,7 @@ fn reconcile_durable_provider_outcomes_on_start(
     projected.sort_by_key(|(position, _, _)| *position);
     for (_, task, reply) in projected {
         if let Some(reply) = background_provider_reply(Some(&reply)) {
-            journal_background_provider_reply(thread, &mut events, snapshot, reply, &mut None)?;
+            journal_background_provider_reply(thread, &mut events, snapshot, reply, false)?;
             if let Some(operation) = task.parent_operation.as_ref().and_then(|id| {
                 snapshot
                     .operation_history
@@ -9916,7 +9918,7 @@ fn reconcile_durable_provider_outcomes_on_start(
                 &mut events,
                 coordinator.state().snapshot(),
                 reply,
-                &mut None,
+                false,
             )?;
         }
         let terminal_batch = runtime_surface_event_batch(
@@ -17012,8 +17014,7 @@ enum TypedProviderCompletionStage {
 struct PendingBackgroundReply {
     typed: TypedProviderBackground,
     reply: crate::model_response::RuntimeModelResponse,
-    /// Outer None means no history write has been attempted yet.
-    context: Option<Option<String>>,
+    retry: bool,
     retry_at: tokio::time::Instant,
 }
 

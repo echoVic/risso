@@ -450,8 +450,9 @@ impl ThreadActor {
                 &mut state.events,
                 self.resident_surface.coordinator.state().snapshot(),
                 &pending.reply,
-                &mut pending.context,
+                pending.retry,
             ) {
+                pending.retry = true;
                 if let Some(writer) = state.thread.session_mut().writer_mut() {
                     writer.mark_degraded();
                 }
@@ -1134,7 +1135,7 @@ impl ThreadActor {
                 .push_back(PendingBackgroundReply {
                     typed: pending.typed.clone(),
                     reply,
-                    context: None,
+                    retry: false,
                     retry_at: tokio::time::Instant::now(),
                 });
         } else {
