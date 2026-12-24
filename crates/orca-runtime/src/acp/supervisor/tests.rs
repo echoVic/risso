@@ -1132,7 +1132,7 @@ fn a_wrong_typed_optional_field_reads_as_absent() {
 
 /// Collects the attach client's agent message text.
 #[derive(Default)]
-struct AttachTexts(RefCell<Vec<String>>);
+struct AttachTexts(RefCell<Vec<String>>, std::cell::Cell<bool>);
 
 #[async_trait::async_trait(?Send)]
 impl crate::acp::client::ClientHandler for AttachTexts {
@@ -1149,6 +1149,11 @@ impl crate::acp::client::ClientHandler for AttachTexts {
         &self,
         notification: agent_client_protocol::schema::v1::SessionNotification,
     ) -> agent_client_protocol::Result<()> {
+        if notification.meta.as_ref().is_some_and(|meta| {
+            meta[super::super::observer::PROJECTION_META]["phase"] == "terminal"
+        }) {
+            self.1.set(true);
+        }
         if let agent_client_protocol::schema::v1::SessionUpdate::AgentMessageChunk(chunk) =
             notification.update
             && let ContentBlock::Text(text) = chunk.content
@@ -1218,6 +1223,177 @@ fn the_attach_client_round_trips_a_prompt_with_the_daemon_connection() {
             .expect("connection shutdown")
             .expect("connection task")
             .expect("clean connection");
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn acp_follows_and_replays_a_completed_background_reply_once() {
+    background_reply_over_acp(false);
+}
+
+#[test]
+fn the_attach_client_follows_and_replays_a_completed_background_reply_once() {
+    background_reply_over_acp(true);
+}
+
+fn background_reply_over_acp(use_attach_client: bool) {
+    use crate::surface::{
+        AdmissionOutput, AttachResult, BackgroundTarget, FreshAttachRequest, MutationReply,
+        OperationIngressCorrelation, OperationKind, OperationRequestIntent,
+        OperationSettingsPreparation, ReplayabilityRequest, SurfaceAttachmentRole,
+        SurfaceCapability, SurfaceInputRequest, SurfaceRequestId, SurfaceSubscriptionItem,
+        TransferBackgroundOutput,
+    };
+
+    const PREFIX: &str = "Mock release-marker stream started.";
+    const REPLY: &str = "Mock release-marker stream started.Mock release-marker stream completed.";
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let host = RuntimeHost::start().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = test_config(cwd.path().canonicalize().unwrap());
+        config.history_mode = HistoryMode::Record;
+        let shared = super::super::shared::SharedSessions::default();
+        let (session, thread, _) = shared
+            .open(host.surface_handle().bind_new_connection(), config.clone(), None)
+            .await
+            .unwrap();
+        let connect = || {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (server_read, server_write) = tokio::io::split(server);
+            let daemon = tokio::task::spawn_local(run_shared_connection(
+                host.surface_handle(), config.clone(), server_read, server_write, shared.clone(),
+            ));
+            (client, daemon)
+        };
+        let projection = super::super::observer::PROJECTION_META;
+        let observer_capabilities = || {
+            ClientCapabilities::new().meta(super::super::observer::metadata(json!({"version": 1})))
+        };
+        let load = || async {
+            let (client, daemon) = connect();
+            let (read, mut write) = tokio::io::split(client);
+            let mut read = BufReader::new(read);
+            write_request(&mut write, 1, "initialize",
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                    observer_capabilities(),
+                )).await;
+            assert_eq!(read_response(&mut read, 1).await["result"]["protocolVersion"], 1);
+            write_request(&mut write, 2, "session/load",
+                LoadSessionRequest::new(SessionId::new(session.clone()), config.cwd.clone().unwrap())).await;
+            (read, write, daemon)
+        };
+        let wait_for_phase = |mut read: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>, phase, mut text: String| async move {
+            loop {
+                let frame = read_value(&mut read).await;
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    text.push_str(update["content"]["text"].as_str().unwrap());
+                }
+                if frame["params"]["_meta"][projection]["phase"] == phase {
+                    return (read, text);
+                }
+            }
+        };
+        let attach = || async {
+            let (client, daemon) = connect();
+            let (read, write) = tokio::io::split(client);
+            let texts = Rc::new(AttachTexts::default());
+            let connection = crate::acp::client::Connection::connect_streams(
+                read, write, texts.clone(), observer_capabilities(),
+            ).await.unwrap();
+            connection.attach(config.cwd.as_deref().unwrap(), &session).await.unwrap();
+            (connection, texts, daemon)
+        };
+
+        let mut acp = None;
+        let mut attached = None;
+        if use_attach_client {
+            attached = Some(attach().await);
+        } else {
+            let (read, write, daemon) = load().await;
+            let (read, text) = wait_for_phase(read, "ready", String::new()).await;
+            assert!(text.is_empty());
+            acp = Some((read, write, daemon));
+        }
+
+        let marker = cwd.path().join("release");
+        let runtime_thread = host.handle().resolve_live_thread(thread.thread.thread_id()).unwrap();
+        let surface = runtime_thread.surface();
+        let marker_for_turn = marker.clone();
+        tokio::task::spawn_blocking(move || {
+            let AttachResult::FreshAttached { attachment } = surface.attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: [SurfaceCapability::ReadSnapshot, SurfaceCapability::SubmitOperation,
+                    SurfaceCapability::ControlBoundOperation].into(),
+                interaction_capabilities: Default::default(),
+            }) else { panic!("operator attachment") };
+            let settings = &attachment.baseline.snapshot.settings;
+            let prompt = format!("mock_stream_release_marker {}", marker_for_turn.display());
+            let MutationReply::Committed { value: reserved, .. } = attachment.client.reserve_operation(
+                SurfaceRequestId::new(), OperationRequestIntent {
+                    correlation: OperationIngressCorrelation::TuiUser,
+                    kind: OperationKind::UserTurn,
+                    input: Some(SurfaceInputRequest::prompt(&prompt, None, [])),
+                    replayability: ReplayabilityRequest::CaptureReplayableCapsule,
+                    settings_preparation: OperationSettingsPreparation::UseCurrent {
+                        expected_settings_revision: settings.thread_revision,
+                        expected_policy_epoch: settings.effective.policy_epoch,
+                    },
+                }).unwrap() else { panic!("reserve the turn") };
+            let operation = reserved.operation_id;
+            let MutationReply::Committed { value: AdmissionOutput::Admitted { first_generation, .. }, .. } =
+                attachment.client.admit_reserved(SurfaceRequestId::new(), operation.clone(), reserved.lease.lease_id).unwrap()
+                else { panic!("admit the turn") };
+            let mut subscription = surface.claim_subscription(&attachment.subscription).unwrap();
+            let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+            loop {
+                let Some(SurfaceSubscriptionItem::Batch { batch }) = subscription.recv_timeout(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                ) else { panic!("foreground prefix") };
+                if batch.events.as_slice().iter().any(|entry| matches!(&entry.event,
+                    crate::surface::SurfaceEvent::Assistant(crate::surface::AssistantPatch::Delta { text, .. })
+                        if text.as_str() == PREFIX)) {
+                    break;
+                }
+            }
+            assert!(matches!(attachment.client.transfer_background(SurfaceRequestId::new(),
+                BackgroundTarget::ActiveGeneration { fence: first_generation }).unwrap(),
+                MutationReply::Committed { value: TransferBackgroundOutput::HandedOff { .. }, .. }));
+        }).await.unwrap();
+        std::fs::write(marker, "").unwrap();
+
+        if let Some((read, live_write, live_daemon)) = acp {
+            let (_, live) = wait_for_phase(read, "terminal", String::new()).await;
+            let (read, replay_write, replay_daemon) = load().await;
+            let (_, replay) = wait_for_phase(read, "ready", String::new()).await;
+            assert_eq!(live, REPLY);
+            assert_eq!(replay, REPLY);
+            drop((live_write, replay_write));
+            for daemon in [live_daemon, replay_daemon] {
+                tokio::time::timeout(TEST_TIMEOUT, daemon).await.unwrap().unwrap().unwrap();
+            }
+        }
+        if let Some((live_connection, live, live_daemon)) = attached {
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                while !live.1.get() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("attach observed the background turn end");
+            let (replay_connection, replay, replay_daemon) = attach().await;
+            assert_eq!(live.0.borrow().concat(), REPLY);
+            assert_eq!(*replay.0.borrow(), [REPLY]);
+            drop((live_connection, replay_connection));
+            for daemon in [live_daemon, replay_daemon] {
+                tokio::time::timeout(TEST_TIMEOUT, daemon).await.unwrap().unwrap().unwrap();
+            }
+        }
         host.shutdown().unwrap();
     });
 }
