@@ -14,9 +14,10 @@ A turn moved to the background with `Ctrl+B` keeps its reply: you see it when it
 - **The conversation opens.** Risso saves each step in two parts. A crash between the two could leave a conversation that no longer opened. Now Risso finishes the step when it opens the conversation, or drops it if it cannot be finished. If the file cannot be written, such as on a full disk, Risso says so and leaves the file as it is, so the next open can finish the step.
 - **The model reads what you saw.** A reply or a tool result saved just before a crash could be on the screen after a reopen while the model did not read it. Now it reads both.
 
-### Linux
+### Linked home directories
 
-- **Commands run when the home directory is a link.** If the path of your home directory went through a symbolic link, every command in the sandbox failed with `bwrap: Can't mkdir …/.ssh`. Now they run, and `~/.ssh` and Risso's own folder stay hidden from them.
+- **Commands run on Linux.** If the path of your home directory went through a symbolic link, every command in the sandbox failed with `bwrap: Can't mkdir …/.ssh`. Now they run, and `~/.ssh` and Risso's own folder stay hidden from them.
+- **Conversations can be deleted.** If your home directory or `~/.risso` was a symbolic link, deleting a conversation or pruning archived ones failed with `Not a directory`, and long tool results were not saved in full. This also happened on macOS. Now both work.
 
 The details are in the documentation: [the terminal UI](https://rissoagent.dev/docs/#terminal-ui) and [sessions](https://rissoagent.dev/docs/#session-commands).
 
