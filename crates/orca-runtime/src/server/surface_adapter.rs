@@ -3020,6 +3020,140 @@ mod tests {
     }
 
     #[test]
+    fn jsonl_emits_a_background_reply_once_and_thread_read_replays_it() {
+        use crate::surface::{BackgroundTarget, TransferBackgroundOutput};
+
+        const REPLY: &str =
+            "Mock release-marker stream started.Mock release-marker stream completed.";
+        crate::history::with_redirected_orca_home("jsonl-background-reply", |_| {
+            let cwd = tempdir().unwrap();
+            let mut config = test_run_config(cwd.path().to_path_buf());
+            config.history_mode = HistoryMode::Record;
+            let mut adapter = JsonlSurfaceAdapter::start().unwrap();
+            let thread_id = adapter.start_thread(&config).unwrap();
+            let marker = cwd.path().join("release");
+            let prompt = format!("mock_stream_release_marker {}", marker.display());
+            let prepared = adapter
+                .prepare_turn(
+                    &config,
+                    &thread_id,
+                    &prompt,
+                    PermissionProfileOverride::default(),
+                    &serde_json::json!("background-turn"),
+                )
+                .unwrap();
+            let surface = prepared.surface.clone();
+            let client = prepared.client.clone();
+            let operation = prepared.operation_id.clone();
+            let AttachResult::FreshAttached { attachment } =
+                surface.attach_fresh(FreshAttachRequest {
+                    request_id: SurfaceRequestId::new(),
+                    role: SurfaceAttachmentRole::Jsonl,
+                    requested_capabilities: [SurfaceCapability::ReadSnapshot].into(),
+                    interaction_capabilities: Default::default(),
+                })
+            else {
+                panic!("attach to wait for the provider prefix");
+            };
+            let mut subscription = surface
+                .claim_subscription(&attachment.subscription)
+                .unwrap();
+            let output = Arc::new(Mutex::new(Vec::new()));
+            let writer = super::super::ServerTurnOutput::new(
+                serde_json::json!("background-turn"),
+                Arc::clone(&output),
+            );
+            let mut turn = prepared.start(writer).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let fence = loop {
+                let Some(SurfaceSubscriptionItem::Batch { batch }) = subscription
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                else {
+                    panic!("foreground prefix");
+                };
+                let fence = batch.events.as_slice().iter().find_map(|entry| {
+                    match (&entry.scope, &entry.event) {
+                        (
+                            SurfaceScope::Generation { fence },
+                            SurfaceEvent::Assistant(AssistantPatch::Delta { .. }),
+                        ) if fence.operation_id == operation => Some(fence.clone()),
+                        _ => None,
+                    }
+                });
+                if let Some(fence) = fence {
+                    break fence;
+                }
+            };
+            assert!(matches!(
+                committed(
+                    client.transfer_background(
+                        SurfaceRequestId::new(),
+                        BackgroundTarget::ActiveGeneration { fence },
+                    ),
+                    "test surface transfer"
+                )
+                .unwrap(),
+                TransferBackgroundOutput::HandedOff { .. }
+            ));
+            std::fs::write(marker, "").unwrap();
+            turn.wait_terminal().unwrap();
+
+            let events: Vec<serde_json::Value> = std::str::from_utf8(&output.lock().unwrap())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let deltas: Vec<_> = events
+                .iter()
+                .filter(|event| event["event"] == "message_delta")
+                .map(|event| event["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(deltas.concat(), REPLY);
+            let completed: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event["event"] == "item_completed" && event["item"]["type"] == "agent_message"
+                })
+                .map(|event| event["item"]["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(completed, [REPLY]);
+            adapter.shutdown().unwrap();
+
+            let mut reader = super::super::ServerState::default();
+            let mut replay = Vec::new();
+            let request = serde_json::json!({
+                "id": "replay", "method": "thread/read",
+                "params": {"threadId": thread_id, "includeMessages": true, "includeTurns": true},
+            });
+            super::super::handle_line_for_test(
+                &super::super::ServerConfig { run_config: config },
+                &mut reader,
+                &request.to_string(),
+                &mut replay,
+            )
+            .unwrap();
+            let replay: serde_json::Value = serde_json::from_slice(&replay).unwrap();
+            let messages: Vec<_> = replay["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "assistant")
+                .map(|message| message["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(messages, [REPLY]);
+            let items: Vec<_> = replay["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|turn| turn["items"].as_array().unwrap())
+                .filter(|item| item["type"] == "agent_message")
+                .map(|item| item["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(items, [REPLY]);
+        });
+    }
+
+    #[test]
     fn server_turn_attachments_declare_four_interaction_capabilities() {
         assert_eq!(
             jsonl_turn_interaction_capabilities(),

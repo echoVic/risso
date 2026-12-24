@@ -25,6 +25,7 @@ use orca_core::tool_images::{
 use orca_core::tool_types::ToolResult;
 use orca_platform::fs::{
     AtomicWritePolicy, ExclusiveFileLock, atomic_write_with, open_nofollow_nonblocking,
+    sync_directory,
 };
 use sha2::Digest;
 
@@ -1407,6 +1408,9 @@ pub(crate) struct RewoundTurns {
     pub(crate) removed: BTreeSet<TurnId>,
     /// Turns a rewind cut inside, at a message given while the turn ran.
     pub(crate) cut_inside: BTreeMap<TurnId, TurnCut>,
+    /// Assistant items removed at their place in the conversation, even if
+    /// their turn's prompt is still held.
+    pub(crate) removed_reply_items: BTreeSet<ConversationItemId>,
 }
 
 /// Where a rewind cut inside a turn.
@@ -1422,7 +1426,7 @@ pub(crate) struct TurnCut {
 
 impl RewoundTurns {
     pub(crate) fn is_empty(&self) -> bool {
-        self.removed.is_empty() && self.cut_inside.is_empty()
+        self.removed.is_empty() && self.cut_inside.is_empty() && self.removed_reply_items.is_empty()
     }
 }
 
@@ -1449,10 +1453,22 @@ pub(crate) fn read_rewound_turns(path: &Path) -> io::Result<RewoundTurns> {
             ),
             SessionRecord::SemanticEvent { event } => {
                 if let Some(record) = conversation_record_from_semantic_event(&event)? {
-                    fold.current.push_message(
-                        TurnSlot::said(&record.message.into(), record.turn_id, index),
-                        record.item_id.map(|id| id.as_str().to_owned()),
-                    );
+                    let mut slot = TurnSlot::said(&record.message.into(), record.turn_id, index);
+                    if event
+                        .payload
+                        .get("background_reply")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    {
+                        slot.reply_items = record
+                            .completed_model_items
+                            .into_iter()
+                            .flatten()
+                            .map(|item| item.id().clone())
+                            .collect();
+                    }
+                    fold.current
+                        .push_message(slot, record.item_id.map(|id| id.as_str().to_owned()));
                 }
             }
             SessionRecord::ContextCollapsed(record) => fold.current.push_compaction(record),
@@ -1507,6 +1523,7 @@ struct TurnSlot {
     system: bool,
     /// A message a `/rewind` can go back to.
     prompt: bool,
+    reply_items: Vec<ConversationItemId>,
     /// For a summary, the messages it replaced, which it stands for.
     stands_for: Vec<TurnSlot>,
 }
@@ -1520,6 +1537,7 @@ impl TurnSlot {
             user: matches!(message, Message::User { .. }),
             system: matches!(message, Message::System { .. }),
             prompt: is_rewindable_user_message(message),
+            reply_items: Vec::new(),
             stands_for: Vec::new(),
         }
     }
@@ -1626,6 +1644,7 @@ fn turns_cut<'a>(
     // The first record of each turn the truncates removed that the
     // conversation does not hold.
     let mut first_removed = BTreeMap::<&TurnId, usize>::new();
+    let mut rewound = RewoundTurns::default();
     for slot in said(removed) {
         let Some(turn) = &slot.turn else {
             continue;
@@ -1636,12 +1655,20 @@ fn turns_cut<'a>(
         {
             continue;
         }
+        rewound
+            .removed_reply_items
+            .extend(slot.reply_items.iter().cloned());
+        // The surface may have committed the reply before another turn
+        // finished. The reply's own ids place its removal independently of
+        // the sequence at which the conversation could record it.
+        if !slot.reply_items.is_empty() {
+            continue;
+        }
         first_removed
             .entry(turn)
             .and_modify(|first| *first = (*first).min(slot.record))
             .or_insert(slot.record);
     }
-    let mut rewound = RewoundTurns::default();
     for (turn, first) in first_removed {
         let records = held.get(turn);
         if records
@@ -2804,6 +2831,41 @@ impl SessionWriter {
         ))
     }
 
+    pub(crate) fn background_reply_context(
+        &self,
+        turn: &TurnId,
+    ) -> io::Result<(Option<Message>, bool)> {
+        let records = self.conversation_records();
+        let Some(prompt) = records.iter().find(|record| {
+            if record.turn_id.as_ref() != Some(turn) {
+                return false;
+            }
+            let message = Message::from(record.message.clone());
+            starts_a_turn(&message)
+                || matches!(message, Message::User { ref content, origin: UserOrigin::Risso, .. }
+                    if crate::runtime_host::runtime_wake_for_prompt(content).is_some()
+                        || crate::runtime_host::is_goal_continuation(content))
+        }) else {
+            return Ok((None, true));
+        };
+        let Some(id) = prompt.item_id.as_ref() else {
+            return Ok((None, true));
+        };
+        let fold = fold_saved_conversation(&self.path)?;
+        let current = &fold.conversation.current;
+        let position = current
+            .anchors
+            .iter()
+            .zip(&current.copy_of)
+            .position(|(anchor, copy)| anchor.as_deref().or(copy.as_deref()) == Some(id.as_str()));
+        let separated = position.is_none_or(|position| {
+            current.messages[position + 1..]
+                .iter()
+                .any(|message| !message.is_context_fragment_batch())
+        });
+        Ok((Some(Message::from(prompt.message.clone())), separated))
+    }
+
     pub(crate) fn next_event_seq(&self) -> u64 {
         *self
             .event_sequence_cursor
@@ -3478,6 +3540,16 @@ impl SessionWriter {
     }
 
     fn append_semantic_event_record(&self, event: &EventEnvelope) -> io::Result<()> {
+        if let Some(context) = event.payload.get("background_reply_context") {
+            let mut event = event.clone();
+            event
+                .payload
+                .as_object_mut()
+                .expect("response payload")
+                .remove("background_reply_context");
+            event.payload["background_reply"] = serde_json::Value::Bool(true);
+            return self.append_background_reply(&event, context.as_str());
+        }
         let record = conversation_record_from_semantic_event(event)?;
         if let Some(record) = record {
             let mut records = self
@@ -3499,6 +3571,93 @@ impl SessionWriter {
                 event: event.clone(),
             },
         )
+    }
+
+    fn append_background_reply(
+        &self,
+        event: &EventEnvelope,
+        context: Option<&str>,
+    ) -> io::Result<()> {
+        let reply = conversation_record_from_semantic_event(event)?.expect("background response");
+        let mut records = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if records.iter().any(|record| record.item_id == reply.item_id) {
+            return Ok(());
+        }
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut file = open_completion_history_file(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        let sync_parent = || {
+            sync_directory(self.path.parent().unwrap_or_else(|| Path::new(".")))
+                .map_err(io::Error::other)
+        };
+        // The prior write can be present after an unsuccessful sync.
+        for record in iter_records(&self.path, HydrateImages::None)? {
+            if let SessionRecord::SemanticEvent { event } = record?
+                && let Some(existing) = conversation_record_from_semantic_event(&event)?
+                && existing.item_id == reply.item_id
+            {
+                file.sync_all()?;
+                sync_parent()?;
+                records.push(existing);
+                return Ok(());
+            }
+        }
+        let reply_line = encode_record_line(
+            &self.path,
+            &SessionRecord::SemanticEvent {
+                event: event.clone(),
+            },
+        )?;
+        let note = context.map(|text| {
+            StoredConversationRecord::identified(
+                ConversationItemId::new(),
+                reply.turn_id.clone().expect("background response turn"),
+                StoredMessage::from(&Message::system(text.to_owned())),
+            )
+        });
+        let result = if let Some(note) = &note {
+            let note_line = encode_record_line(&self.path, &note.as_session_record())?;
+            // Both lines must survive together, including when killed during a write.
+            file.seek(SeekFrom::Start(0))?;
+            atomic_write_with(&self.path, AtomicWritePolicy::NoFollow, |output| {
+                io::copy(&mut file, output)?;
+                drop(file);
+                output.write_all(&note_line)?;
+                output.write_all(&reply_line)
+            })
+            .map_err(io::Error::other)
+        } else {
+            file.write_all(&reply_line).and_then(|()| file.sync_data())
+        };
+        if let Err(error) = result {
+            // An error can follow a complete write or an atomic replacement.
+            // Check the last record under the append lock before retrying it.
+            let mut current = open_completion_history_file(&self.path)?;
+            let Ok(offset) = i64::try_from(reply_line.len()) else {
+                return Err(error);
+            };
+            let mut last_line = vec![0; reply_line.len()];
+            if current.seek(SeekFrom::End(-offset)).is_err()
+                || current.read_exact(&mut last_line).is_err()
+                || last_line != reply_line
+            {
+                return Err(error);
+            }
+            current.sync_all()?;
+            if note.is_some() {
+                sync_parent()?;
+            }
+        }
+        if let Some(note) = note {
+            records.push(note);
+        }
+        records.push(reply);
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        Ok(())
     }
 
     pub fn append_plan_state(
@@ -4456,6 +4615,32 @@ mod tests {
                 .map(|record| (record.item_id.clone(), record.turn_id.clone()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn background_reply_context_finds_the_prompt_of_a_runtime_wake() {
+        let (_directory, _path, mut writer) = new_transcript();
+        let turn = TurnId::new();
+        writer.enter_turn(turn.clone());
+        let prompt = Message::pinned_user(crate::runtime_host::ALARM_WAKE_PROMPT.to_owned())
+            .with_user_origin(UserOrigin::Risso);
+        writer.append_message(&prompt).unwrap();
+        let (actual, separated) = writer.background_reply_context(&turn).unwrap();
+        assert_eq!(
+            actual.as_ref().and_then(Message::content_str),
+            prompt.content_str()
+        );
+        assert!(!separated);
+        writer.enter_turn(TurnId::new());
+        writer
+            .append_message(&Message::user("Later message.".into()))
+            .unwrap();
+        let (actual, separated) = writer.background_reply_context(&turn).unwrap();
+        assert_eq!(
+            actual.as_ref().and_then(Message::content_str),
+            prompt.content_str()
+        );
+        assert!(separated);
     }
 
     #[test]

@@ -7522,10 +7522,15 @@ impl ThreadActor {
     pub(super) fn finish_surface_goal_continuation_worker(
         &mut self,
         active: ActiveOperation,
-        result: OperationTaskResult,
+        mut result: OperationTaskResult,
         runtime_usage: UsageTotals,
         worker: Result<GoalSurfaceContinuationWorkerResult, RuntimeHostError>,
     ) {
+        result.state = self.flush_provider_replies_before_continuation(result.state);
+        if let Some(error) = self.operation_recovery.terminal_blocked.clone() {
+            self.fail_surface_goal_continuation(active, result, error);
+            return;
+        }
         match worker {
             Ok(GoalSurfaceContinuationWorkerResult::Prepared(prepared)) => {
                 match self.settle_prepared_goal_surface_continuation(prepared) {

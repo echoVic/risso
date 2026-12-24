@@ -302,6 +302,10 @@ where
         self.completion_rx.recv().await
     }
 
+    pub(crate) fn try_recv_completion(&mut self) -> Option<String> {
+        self.completion_rx.try_recv().ok()
+    }
+
     pub(crate) fn has_pending_completion(&self) -> bool {
         !self.workflow_completions.is_empty()
             || !self.provider_preparations.is_empty()

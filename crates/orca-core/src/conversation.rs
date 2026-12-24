@@ -12,6 +12,12 @@ use crate::tool_types::{
     ToolName, ToolRequest, ToolResult, ToolStatus, ToolTerminal, ToolTerminalSource,
 };
 
+const BACKGROUND_REPLY_CONTEXT_PREFIX: &str =
+    "[The next message is your reply to an earlier message of the user: \"";
+const BACKGROUND_REPLY_CONTEXT_SUFFIX: &str =
+    "\". That turn ran in the background while the conversation went on.]";
+const BACKGROUND_REPLY_WITHOUT_PROMPT: &str = "[The next message is your reply to an earlier turn. It ran in the background while the conversation went on.]";
+
 /// The single conversation attachment target used by interactive surfaces.
 /// Keeping the target typed prevents parent, child and sibling navigation from
 /// being represented by a collection of loosely-related booleans.
@@ -459,6 +465,39 @@ impl Message {
 
     pub fn is_context_fragment_batch(&self) -> bool {
         matches!(self, Self::System { context_fragments, .. } if !context_fragments.is_empty())
+    }
+
+    pub fn background_reply_context(prompt: Option<&str>) -> String {
+        match prompt {
+            Some(text) => {
+                let first_line: String = text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect();
+                format!(
+                    "{BACKGROUND_REPLY_CONTEXT_PREFIX}{first_line}{BACKGROUND_REPLY_CONTEXT_SUFFIX}"
+                )
+            }
+            None => BACKGROUND_REPLY_WITHOUT_PROMPT.to_owned(),
+        }
+    }
+
+    /// The prompt named by the preceding system message. An inner `None`
+    /// identifies a turn started by the runtime.
+    pub fn background_reply_prompt(&self) -> Option<Option<&str>> {
+        let Self::System { content, .. } = self else {
+            return None;
+        };
+        if content == BACKGROUND_REPLY_WITHOUT_PROMPT {
+            return Some(None);
+        }
+        content
+            .strip_prefix(BACKGROUND_REPLY_CONTEXT_PREFIX)?
+            .strip_suffix(BACKGROUND_REPLY_CONTEXT_SUFFIX)
+            .map(Some)
     }
 
     pub fn system_with_prompt_record(content: String, record: SystemPromptRecord) -> Self {

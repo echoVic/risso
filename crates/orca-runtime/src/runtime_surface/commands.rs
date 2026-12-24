@@ -178,6 +178,9 @@ pub struct SurfaceSnapshot {
     /// Main-ledger event positions keyed by `item:<id>`, `start:<subagent-id>`,
     /// or `end:<subagent-id>`. Items emitted by one response share its position.
     pub transcript_positions: Arc<BTreeMap<String, SequenceNumber>>,
+    /// Items committed by a text-only response while its main-session task
+    /// was in the background. Reconstructed from the response's event scope.
+    pub background_reply_items: Arc<BTreeSet<SurfaceItemId>>,
     pub assistant_streams: Vec<SurfaceAssistantStream>,
     pub tools: Vec<SurfaceToolView>,
     pub plan: SurfacePlanSnapshot,

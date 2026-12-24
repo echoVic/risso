@@ -1818,6 +1818,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_shows_the_background_reply_once_live_and_after_replay() {
+        const PREFIX: &str = "Background reply begins. ";
+        const SUFFIX: &str = "The reply ends here.";
+        const REPLY: &str = "Background reply begins. The reply ends here.";
+        for replay in [false, true] {
+            let (client, events, _) = client();
+            let mut renderer = Renderer::new();
+            client
+                .session_notification(phase("reset", false))
+                .await
+                .unwrap();
+            if replay {
+                client
+                    .session_notification(text("reply", 0, REPLY))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(phase("ready", false))
+                    .await
+                    .unwrap();
+            } else {
+                client
+                    .session_notification(phase("ready", true))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(text("reply", 0, PREFIX))
+                    .await
+                    .unwrap();
+                client.flush();
+                renderer.drain(&events);
+                client
+                    .session_notification(text("reply", PREFIX.len() as u64, SUFFIX))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(phase("terminal", false))
+                    .await
+                    .unwrap();
+            }
+            renderer.drain(&events);
+            let replies: Vec<_> = renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .filter_map(|row| match row {
+                    ChatMessage::Assistant(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(replies, [REPLY]);
+            assert!(!client.reload.get());
+        }
+    }
+
+    #[tokio::test]
     async fn standard_plan_settings_and_usage_update_existing_owners() {
         let (client, events, _) = client();
         let mut renderer = Renderer::new();

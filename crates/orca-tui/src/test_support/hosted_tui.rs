@@ -259,7 +259,14 @@ impl HeldModel {
                         socket.set_nonblocking(false).unwrap();
                         socket.set_read_timeout(Some(WAIT)).unwrap();
                         let body = read_http_body(&socket);
-                        if sender.send(HeldRequest { body, socket }).is_err() {
+                        if sender
+                            .send(HeldRequest {
+                                body,
+                                socket,
+                                streaming: false,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -277,6 +284,14 @@ impl HeldModel {
     pub(crate) fn next(&self) -> HeldRequest {
         self.requests.recv_timeout(WAIT).expect("a model request")
     }
+
+    pub(crate) fn next_within(&self, timeout: Duration) -> Option<HeldRequest> {
+        match self.requests.recv_timeout(timeout) {
+            Ok(request) => Some(request),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(error) => panic!("model request channel: {error}"),
+        }
+    }
 }
 
 impl Drop for HeldModel {
@@ -289,12 +304,36 @@ impl Drop for HeldModel {
 pub(crate) struct HeldRequest {
     pub(crate) body: serde_json::Value,
     socket: std::net::TcpStream,
+    streaming: bool,
 }
 
 impl HeldRequest {
     /// Answers with `text`, having read `prompt_tokens` tokens.
     pub(crate) fn say(self, text: &str, prompt_tokens: u64) {
         self.answer(serde_json::json!({"content": text}), "stop", prompt_tokens);
+    }
+
+    pub(crate) fn start_text(&mut self, text: &str) {
+        use std::io::Write;
+
+        assert!(!self.streaming);
+        let chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}],
+        });
+        write!(
+            self.socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n"
+        )
+        .unwrap();
+        self.streaming = true;
+    }
+
+    pub(crate) fn say_with_reasoning(self, text: &str, reasoning: &str, finish: &str) {
+        self.answer(
+            serde_json::json!({"content": text, "reasoning_content": reasoning}),
+            finish,
+            120,
+        );
     }
 
     /// Answers with a call of tool `name` with `arguments`, having read
@@ -357,6 +396,10 @@ impl HeldRequest {
         });
         let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
         // The test may answer after `orca` gave up on the request.
+        if self.streaming {
+            let _ = self.socket.write_all(body.as_bytes());
+            return;
+        }
         let _ = write!(
             self.socket,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -488,6 +531,24 @@ impl Tui {
         self.show_until(what, |_, event| event.is_some_and(&matches));
     }
 
+    pub(crate) fn until_event_serving_model(
+        &mut self,
+        what: &str,
+        model: &HeldModel,
+        serve: impl Fn(HeldRequest),
+        matches: impl Fn(&TuiEvent) -> bool,
+    ) {
+        self.show_until(what, |_, event| {
+            if event.is_some_and(&matches) {
+                return true;
+            }
+            while let Some(request) = model.next_within(Duration::ZERO) {
+                serve(request);
+            }
+            false
+        });
+    }
+
     fn show_until(&mut self, what: &str, done: impl Fn(&AppState, Option<&TuiEvent>) -> bool) {
         let deadline = Instant::now() + WAIT;
         if done(&self.state, None) {
@@ -504,6 +565,9 @@ impl Tui {
                 .events
                 .recv_timeout(left.min(Duration::from_millis(50)))
             else {
+                if done(&self.state, None) {
+                    return;
+                }
                 continue;
             };
             let Ok(Some(event)) = accept_attached_tui_event(&mut self.state, event) else {

@@ -802,7 +802,6 @@ pub struct AppState {
     pub(crate) recap: RecapState,
     pub(crate) focus_cycle: u64,
     pub pending_workflow_notifications: VecDeque<PendingWorkflowNotification>,
-    pub suppress_background_main_session_output: bool,
     /// The turn under way, or the one that just ended, has shown a diagnostic
     /// the runtime reported, or the notice shown for it after the user denied
     /// an approval, so its end needs no generic one (see
@@ -1368,7 +1367,6 @@ impl AppState {
             recap: RecapState::Hidden,
             focus_cycle: 0,
             pending_workflow_notifications: VecDeque::new(),
-            suppress_background_main_session_output: false,
             turn_diagnostic_seen: false,
             exit_message: None,
             terminal_lost: false,
@@ -1562,6 +1560,8 @@ impl AppState {
     }
 
     fn reset_message_tracking(&mut self) {
+        self.viewport.background_reply_anchor = None;
+        self.transcript.background_reply_revisions.clear();
         self.transcript.message_revisions.clear();
         self.transcript.render_cache.clear();
         while self.transcript.message_revisions.len() < self.transcript.messages.len() {
@@ -1673,6 +1673,73 @@ impl AppState {
         }
     }
 
+    pub(crate) fn splice_background_reply_rows(
+        &mut self,
+        at: usize,
+        position: u64,
+        rows: Vec<ChatMessage>,
+    ) {
+        self.reconcile_message_tracking();
+        let count = rows.len();
+        let inserted = at < self.transcript.messages.len();
+        if inserted && !self.viewport.auto_scroll {
+            let anchor = self.viewport.background_reply_anchor.or_else(|| {
+                let cache = &self.transcript.render_cache;
+                let start = cache
+                    .message_row_range(self.transcript.flushed_count)?
+                    .start;
+                cache.row_anchor(start.saturating_add(self.viewport.scroll_offset))
+            });
+            self.viewport.background_reply_anchor = anchor.map(|(index, mut line)| {
+                if index == at
+                    && let (Some(message), Some(previous)) =
+                        (self.transcript.messages.get(index), rows.last())
+                {
+                    let old_previous = at
+                        .checked_sub(1)
+                        .and_then(|before| self.transcript.messages.get(before));
+                    let old_blank = crate::ui::leading_blank(old_previous, message);
+                    let new_blank = crate::ui::leading_blank(Some(previous), message);
+                    line = (line + usize::from(new_blank)).saturating_sub(usize::from(old_blank));
+                }
+                (index + usize::from(at <= index) * count, line)
+            });
+        }
+        let mut revisions = Vec::with_capacity(count);
+        for _ in &rows {
+            let revision = self.allocate_message_revision();
+            self.transcript
+                .background_reply_revisions
+                .insert(revision, position);
+            revisions.push(revision);
+        }
+        self.transcript.messages.splice(at..at, rows);
+        self.transcript.message_revisions.splice(at..at, revisions);
+        if inserted {
+            self.transcript.render_cache.clear();
+        } else {
+            self.transcript
+                .render_cache
+                .reconcile_len(self.transcript.messages.len());
+        }
+        self.rebuild_tool_call_indices();
+        if let Some(tail) = &mut self.transcript.assistant_stream_tail
+            && *tail >= at
+        {
+            *tail += count;
+        }
+        if self.transcript.call_start >= at {
+            self.transcript.call_start += count;
+        }
+        if self.transcript.finalized_count >= at {
+            self.transcript.finalized_count += count;
+        }
+        if !self.viewport.auto_scroll {
+            self.viewport.unseen_messages = self.viewport.unseen_messages.saturating_add(count);
+        }
+        self.invalidate_selection();
+    }
+
     pub(crate) fn current_turn_has_diagnostic(&self) -> bool {
         self.turn_diagnostic_seen
     }
@@ -1707,6 +1774,7 @@ impl AppState {
     /// held back until the reply ends.
     pub(crate) fn replace_rows(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
         self.reset_assistant_stream();
+        self.transcript.handed_off_reply_revisions.clear();
         // Local welcome notices are absent from authoritative history snapshots.
         self.transcript
             .messages
@@ -1732,7 +1800,12 @@ impl AppState {
     }
 
     pub(crate) fn clear_messages(&mut self) {
+        self.viewport.background_reply_anchor = None;
         self.reset_assistant_stream();
+        self.transcript.background_reply_snapshot = None;
+        self.transcript.shown_background_replies.clear();
+        self.transcript.handed_off_reply_revisions.clear();
+        self.transcript.background_reply_revisions.clear();
         self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
         self.transcript.search.reset();
@@ -1814,7 +1887,6 @@ impl AppState {
         self.announced_subagent_batches.clear();
         self.announced_subagent_terminals.clear();
         self.pending_workflow_notifications.clear();
-        self.suppress_background_main_session_output = false;
         self.provider_retry = None;
         self.workflow_provider_retries.clear();
         self.last_completed_at = None;
@@ -1841,6 +1913,16 @@ impl AppState {
         if did_truncate {
             self.invalidate_selection();
             self.clear_pending_edit_highlights();
+            for revision in &self.transcript.message_revisions[len..] {
+                self.transcript.background_reply_revisions.remove(revision);
+            }
+            if self
+                .viewport
+                .background_reply_anchor
+                .is_some_and(|(index, _)| index >= len)
+            {
+                self.viewport.background_reply_anchor = None;
+            }
         }
         self.transcript.messages.truncate(len);
         self.transcript.welcome_notice_count = self.transcript.welcome_notice_count.min(len);
@@ -1932,6 +2014,15 @@ impl AppState {
             self.invalidate_selection();
         }
         let revision = self.allocate_message_revision();
+        if let Some(position) = self
+            .transcript
+            .background_reply_revisions
+            .remove(&old_revision)
+        {
+            self.transcript
+                .background_reply_revisions
+                .insert(revision, position);
+        }
         self.transcript.message_revisions[index] = revision;
         self.transcript.render_cache.invalidate(index);
         true
@@ -1942,6 +2033,7 @@ impl AppState {
         let messages = std::mem::take(&mut self.transcript.messages);
         let revisions = std::mem::take(&mut self.transcript.message_revisions);
         let active_tail = self.transcript.assistant_stream_tail;
+        let anchor = self.viewport.background_reply_anchor.take();
         let mut retained_tail = None;
         let finalized_count = self.transcript.finalized_count.min(messages.len());
         let flushed_count = self.transcript.flushed_count.min(messages.len());
@@ -1956,6 +2048,12 @@ impl AppState {
             let retain = keep(&message);
             retained_mask.push(retain);
             if retain {
+                if let Some((anchor_index, line)) = anchor
+                    && anchor_index == index
+                {
+                    self.viewport.background_reply_anchor =
+                        Some((self.transcript.messages.len(), line));
+                }
                 if active_tail == Some(index) {
                     retained_tail = Some(self.transcript.messages.len());
                 }
@@ -1966,8 +2064,11 @@ impl AppState {
                     usize::from(index < self.transcript.welcome_notice_count);
                 self.transcript.messages.push(message);
                 self.transcript.message_revisions.push(revision);
-            } else if matches!(message, ChatMessage::ToolCall { .. }) {
-                removed_tool_revisions.push(revision);
+            } else {
+                self.transcript.background_reply_revisions.remove(&revision);
+                if matches!(message, ChatMessage::ToolCall { .. }) {
+                    removed_tool_revisions.push(revision);
+                }
             }
         }
         self.transcript.render_cache.retain(&retained_mask);
@@ -2070,12 +2171,14 @@ impl AppState {
         if self.viewport.total_lines <= self.viewport.visible_height {
             return;
         }
+        self.viewport.background_reply_anchor = None;
         self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
         self.viewport.auto_scroll = false;
     }
 
     pub fn scroll_down(&mut self, lines: impl ScrollAmount) {
         let lines = lines.as_usize();
+        self.viewport.background_reply_anchor = None;
         let max_scroll = self
             .viewport
             .total_lines
@@ -2093,6 +2196,7 @@ impl AppState {
     }
 
     pub fn scroll_to_bottom(&mut self) {
+        self.viewport.background_reply_anchor = None;
         let max_scroll = self
             .viewport
             .total_lines
@@ -2103,6 +2207,7 @@ impl AppState {
     }
 
     pub fn scroll_to_top(&mut self) {
+        self.viewport.background_reply_anchor = None;
         self.viewport.scroll_offset = 0;
         self.viewport.auto_scroll = false;
     }

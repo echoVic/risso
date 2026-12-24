@@ -677,7 +677,10 @@ impl AppState {
         if self.conversation_target().task_id().is_none() {
             self.background_workflow_tasks = tasks.clone();
         }
-        let was_suppressing_background_output = self.suppress_background_main_session_output;
+        let had_backgrounded_running_main_session = self
+            .workflow_tasks()
+            .iter()
+            .any(is_backgrounded_running_main_session);
         let has_backgrounded_running_main_session =
             tasks.iter().any(is_backgrounded_running_main_session);
         let had_backgrounded_approval_main_session = self
@@ -686,12 +689,8 @@ impl AppState {
             .any(is_backgrounded_approval_main_session);
         let has_backgrounded_approval_main_session =
             tasks.iter().any(is_backgrounded_approval_main_session);
-        self.suppress_background_main_session_output = has_backgrounded_running_main_session;
-        if has_backgrounded_running_main_session {
-            self.set_status(AppStatus::Idle);
-        }
         let should_reveal_background_task =
-            has_backgrounded_running_main_session && !was_suppressing_background_output;
+            has_backgrounded_running_main_session && !had_backgrounded_running_main_session;
         let should_reveal_background_approval =
             has_backgrounded_approval_main_session && !had_backgrounded_approval_main_session;
         let selected_was_backgrounded_main_session = self

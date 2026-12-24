@@ -6928,93 +6928,9 @@ fn backgrounded_approval_update_expands_the_dock_and_selects_the_task_once() {
 }
 
 #[test]
-fn backgrounded_main_session_suppresses_foreground_output_until_completion() {
-    let mut state = state();
-    state.apply_workflow_tasks_for_test(vec![BackgroundTaskSummary {
-        id: "task-main".to_string(),
-        parent_task_id: None,
-        task_type: TaskType::MainSession,
-        status: TaskStatus::Running,
-        is_backgrounded: true,
-        lifetime: TaskLifetime::Task,
-        description: "long answer".to_string(),
-        created_at_ms: 1_000,
-        sequence: 0,
-        started_at_ms: Some(1_000),
-        completed_at_ms: None,
-        command: None,
-        agent_type: Some("main-session".to_string()),
-        server: None,
-        tool: None,
-        pending_tool_call: None,
-        name: None,
-        workflow_run_id: None,
-        phase_count: None,
-        workflow_progress: None,
-        workflow_phases: Vec::new(),
-        workflow_agents: Vec::new(),
-        workflow_script_path: None,
-        workflow_launch_input: None,
-        workflow_final_summary: None,
-        workflow_failure_count: 0,
-        usage: None,
-        subagent_current_activity: None,
-        subagent_activity_history: Vec::new(),
-        subagent_child_thread_id: None,
-        subagent_batch_id: None,
-        subagent_batch_size: None,
-        subagent_turn: None,
-        last_activity_at_ms: None,
-        continuation: None,
-        result: None,
-        error: None,
-        retry_count: 0,
-        output_truncated: false,
-        publication_revision: None,
-    }]);
-
-    state.update(TuiEvent::MessageDelta(
-        "hidden background output".to_string(),
-    ));
-    assert!(state.transcript.messages.is_empty());
-
-    state.update(TuiEvent::SessionCompleted {
-        status: "success".to_string(),
-    });
-    state.update(TuiEvent::TurnStarted {
-        started_at_ms: None,
-        turn: 2,
-        task: None,
-    });
-    state.update(TuiEvent::MessageDelta(
-        "visible foreground output\n".to_string(),
-    ));
-
-    assert!(matches!(
-        state.transcript.messages.last(),
-        Some(ChatMessage::Assistant(text)) if text == "visible foreground output\n"
-    ));
-}
-
-#[test]
-fn foregrounded_main_session_task_update_clears_output_suppression() {
-    let mut state = state();
-    state.suppress_background_main_session_output = true;
-
-    let mut task = workflow_task_summary("task-main", "foregrounded");
-    task.task_type = TaskType::MainSession;
-    task.status = TaskStatus::Running;
-    task.is_backgrounded = false;
-    state.apply_workflow_tasks_for_test(vec![task]);
-
-    assert!(!state.suppress_background_main_session_output);
-}
-
-#[test]
-fn background_output_attach_clears_suppression_before_replayed_delta() {
+fn foregrounding_a_task_shows_its_replayed_delta_in_the_conversation() {
     let mut state = state();
     crate::surfaces::goals_workflows::open_workflows_for_test(&mut state);
-    state.suppress_background_main_session_output = true;
 
     state.update(TuiEvent::BackgroundTaskOutputAttached {
         task_id: "task-main".to_string(),
@@ -7023,7 +6939,6 @@ fn background_output_attach_clears_suppression_before_replayed_delta() {
         "missing foreground suffix\n".to_string(),
     ));
 
-    assert!(!state.suppress_background_main_session_output);
     assert_eq!(state.panel_mode, PanelMode::Conversation);
     assert!(matches!(
         state.transcript.messages.last(),
@@ -7035,7 +6950,6 @@ fn background_output_attach_clears_suppression_before_replayed_delta() {
 fn foregrounded_selected_main_session_collapses_the_dock() {
     let mut state = state();
     state.tasks_dock_expanded = true;
-    state.suppress_background_main_session_output = true;
 
     let mut selected = workflow_task_summary("task-main", "selected");
     selected.task_type = TaskType::MainSession;
@@ -7055,65 +6969,196 @@ fn foregrounded_selected_main_session_collapses_the_dock() {
         PanelMode::Conversation,
         "the transcript is not replaced"
     );
-    assert!(!state.suppress_background_main_session_output);
 }
 
 #[test]
-fn backgrounded_main_session_completion_adds_system_notice() {
+fn a_foreground_delta_starts_a_new_row_after_a_background_reply() {
+    use crate::surface_projection::BackgroundReply;
+    use orca_runtime::surface::SurfaceItemId;
+
+    for (row, delta, background, foreground) in [
+        (
+            ChatMessage::Reasoning {
+                text: "Background reasoning.".into(),
+                expanded: false,
+            },
+            TuiEvent::ReasoningDelta("Foreground reasoning.".into()),
+            "Background reasoning.",
+            "Foreground reasoning.",
+        ),
+        (
+            ChatMessage::ProposedPlan("Background plan.".into()),
+            TuiEvent::ProposedPlanDelta("Foreground plan.".into()),
+            "Background plan.",
+            "Foreground plan.",
+        ),
+    ] {
+        let mut state = state();
+        state.update(TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        });
+        let landing = |position, rows| {
+            TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+                operation: SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .unwrap(),
+                id: SurfaceItemId::new(),
+                position,
+                label: None,
+                rows,
+            }))
+        };
+        state.update(landing(1, vec![row]));
+        state.update(delta);
+        state.update(landing(
+            2,
+            vec![ChatMessage::Assistant("Second background answer.".into())],
+        ));
+        let rows = state.transcript.messages.iter().map(|row| match row {
+            ChatMessage::Assistant(text)
+            | ChatMessage::ProposedPlan(text)
+            | ChatMessage::Reasoning { text, .. } => text.as_str(),
+            row => panic!("unexpected row {row:?}"),
+        }).collect::<Vec<_>>();
+        assert_eq!(rows, [background, "Second background answer.", foreground]);
+    }
+}
+
+#[test]
+fn background_replies_from_separate_observers_follow_surface_order() {
+    use crate::surface_projection::BackgroundReply;
+    use orca_runtime::surface::SurfaceItemId;
+
     let mut state = state();
-    state.apply_workflow_tasks_for_test(vec![BackgroundTaskSummary {
-        id: "task-main".to_string(),
-        parent_task_id: None,
-        task_type: TaskType::MainSession,
-        status: TaskStatus::Running,
-        is_backgrounded: true,
-        lifetime: TaskLifetime::Task,
-        description: "long answer".to_string(),
-        created_at_ms: 1_000,
-        sequence: 0,
-        started_at_ms: Some(1_000),
-        completed_at_ms: None,
-        command: None,
-        agent_type: Some("main-session".to_string()),
-        server: None,
-        tool: None,
-        pending_tool_call: None,
-        name: None,
-        workflow_run_id: None,
-        phase_count: None,
-        workflow_progress: None,
-        workflow_phases: Vec::new(),
-        workflow_agents: Vec::new(),
-        workflow_script_path: None,
-        workflow_launch_input: None,
-        workflow_final_summary: None,
-        workflow_failure_count: 0,
-        usage: None,
-        subagent_current_activity: None,
-        subagent_activity_history: Vec::new(),
-        subagent_child_thread_id: None,
-        subagent_batch_id: None,
-        subagent_batch_size: None,
-        subagent_turn: None,
-        last_activity_at_ms: None,
-        continuation: None,
-        result: None,
-        error: None,
-        retry_count: 0,
-        output_truncated: false,
-        publication_revision: None,
-    }]);
+    state.push_message(ChatMessage::User("Foreground question.".into()));
+    state.update(TuiEvent::MessageDelta("Foreground answer.\n\n".into()));
+    for (position, prompt, answer) in [
+        (3, "Second question.", "Second answer."),
+        (2, "First question.", "First answer."),
+    ] {
+        state.update(TuiEvent::BackgroundReplyLanded(Box::new(BackgroundReply {
+            operation: SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap(),
+            id: SurfaceItemId::new(),
+            position,
+            label: Some(crate::surface_projection::background_reply_label(Some(prompt))),
+            rows: vec![ChatMessage::Assistant(answer.into())],
+        })));
+    }
+    assert_eq!(transcript_lines(&state), [
+        "user: Foreground question.",
+        "notice: ── Reply to “First question.” ──",
+        "assistant: First answer.",
+        "notice: ── Reply to “Second question.” ──",
+        "assistant: Second answer.",
+        "assistant: Foreground answer.",
+    ]);
+}
 
-    state.update(TuiEvent::SessionCompleted {
-        status: "success".to_string(),
-    });
+#[test]
+fn foreground_tail_survives_a_projection_with_only_background_work() {
+    let mut state = state();
+    let owner = SurfaceOperationId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let send = |state: &mut AppState, seq, event: TuiEvent| {
+        state.update(event.at_operation_cursor(
+            true,
+            &crate::surface_projection::test_surface_cursor(seq),
+            &owner,
+        ));
+    };
+    send(
+        &mut state,
+        1,
+        TuiEvent::TurnStarted {
+            started_at_ms: None,
+            turn: 1,
+            task: None,
+        },
+    );
+    send(
+        &mut state,
+        2,
+        TuiEvent::ToolRequested {
+            id: "foreground-tool".into(),
+            name: "read_file".into(),
+            target: None,
+        },
+    );
 
-    assert!(matches!(
-        state.transcript.messages.last(),
-        Some(ChatMessage::System { text: message, .. })
-            if message == "Background session completed: success"
-    ));
-    assert_eq!(state.status, AppStatus::Idle);
+    let mut background = workflow_task_summary("task-background", "background work");
+    background.task_type = TaskType::MainSession;
+    background.status = TaskStatus::Running;
+    background.is_backgrounded = true;
+    let projection = SurfaceProjectionState {
+        cursor: crate::surface_projection::test_surface_cursor(5),
+        session_id: None,
+        title: String::new(),
+        usage_revision: 5,
+        usage: UsageTotals::default(),
+        context_revision: 5,
+        context_used_tokens: 0,
+        context_limit_tokens: 128_000,
+        workflow_tasks: vec![background],
+        current_goal: None,
+        foreground_operation_id: None,
+        recoverable_operation_id: None,
+        goal_presentation: None,
+        session_presentation: None,
+        mcp_catalog: Default::default(),
+    };
+    state.update(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
+    assert!(state.foreground_operation_id().is_none());
+
+    send(
+        &mut state,
+        3,
+        TuiEvent::ToolCompleted {
+            id: "foreground-tool".into(),
+            name: "read_file".into(),
+            status: "completed".into(),
+            output: "file result".into(),
+            diff: None,
+            kind: None,
+        },
+    );
+    send(
+        &mut state,
+        4,
+        TuiEvent::MessageDelta("Final foreground text.".into()),
+    );
+    send(
+        &mut state,
+        5,
+        TuiEvent::Diagnostic(crate::diagnostics::TuiDiagnostic::from_message(
+            crate::diagnostics::DiagnosticContext::Runtime,
+            "Foreground diagnostic",
+        )),
+    );
+    send(
+        &mut state,
+        5,
+        TuiEvent::OperationUsageFinalized(UsageTotals {
+            output_tokens: 13,
+            ..Default::default()
+        }),
+    );
+    send(
+        &mut state,
+        5,
+        TuiEvent::SessionCompleted {
+            status: "success".into(),
+        },
+    );
+
+    assert!(state.transcript.messages.iter().any(|row| matches!(row,
+        ChatMessage::ToolCall { id, output: Some(text), .. }
+            if id == "foreground-tool" && text == "file result")));
+    assert!(state.transcript.messages.iter().any(|row| matches!(row,
+        ChatMessage::Assistant(text) if text == "Final foreground text.")));
+    assert!(state.transcript.messages.iter().any(|row| matches!(row,
+        ChatMessage::Diagnostic(diagnostic) if diagnostic.detail().contains("Foreground diagnostic"))));
+    assert_eq!(state.surface_metrics.turns()[0].output_tokens, 13);
 }
 
 #[test]
