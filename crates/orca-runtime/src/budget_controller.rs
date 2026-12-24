@@ -10,6 +10,66 @@ use std::time::{Duration, Instant};
 
 use orca_core::budget::{BudgetSpec, BudgetStop, BudgetUsage, OperationTerminal, StopReason};
 
+#[cfg(not(test))]
+pub(crate) use std::time::Instant as BudgetClock;
+
+#[cfg(test)]
+pub(crate) use self::test_clock::BudgetClock;
+
+#[cfg(test)]
+mod test_clock {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct BudgetClock {
+        origin: Instant,
+        elapsed_ms: Arc<AtomicU64>,
+    }
+
+    thread_local! {
+        static CURRENT: RefCell<Option<BudgetClock>> = const { RefCell::new(None) };
+    }
+
+    impl BudgetClock {
+        pub(crate) fn new() -> Self {
+            Self {
+                origin: Instant::now(),
+                elapsed_ms: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        pub(crate) fn now() -> Instant {
+            CURRENT.with_borrow(|clock| {
+                clock.as_ref().map_or_else(Instant::now, |clock| {
+                    clock.origin + Duration::from_millis(clock.elapsed_ms.load(Ordering::SeqCst))
+                })
+            })
+        }
+
+        pub(crate) fn current() -> Option<Self> {
+            CURRENT.with_borrow(Clone::clone)
+        }
+
+        pub(crate) fn advance(&self, milliseconds: u64) {
+            self.elapsed_ms.fetch_add(milliseconds, Ordering::SeqCst);
+        }
+
+        pub(crate) fn run<T>(clock: Option<Self>, action: impl FnOnce() -> T) -> T {
+            struct RestoreClock(Option<BudgetClock>);
+            impl Drop for RestoreClock {
+                fn drop(&mut self) {
+                    CURRENT.replace(self.0.take());
+                }
+            }
+            let _restore = RestoreClock(CURRENT.replace(clock));
+            action()
+        }
+    }
+}
+
 /// How the controller ended; `terminal()` projects this into the typed
 /// [`OperationTerminal`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -642,7 +702,7 @@ impl BudgetLease {
         Self {
             effective_spec: reservation.spec,
             usage: BudgetUsage::default(),
-            started_at: Instant::now(),
+            started_at: BudgetClock::now(),
             reservations: None,
             settled: true,
             durable: Some(reservation),
@@ -652,7 +712,7 @@ impl BudgetLease {
         Self {
             effective_spec,
             usage: BudgetUsage::default(),
-            started_at: Instant::now(),
+            started_at: BudgetClock::now(),
             reservations: Some(reservations),
             settled: false,
             durable: None,
@@ -678,9 +738,7 @@ impl BudgetLease {
 
     pub fn usage(&self) -> BudgetUsage {
         let mut usage = self.usage;
-        usage.wall_time_ms = usage
-            .wall_time_ms
-            .max(self.started_at.elapsed().as_millis() as u64);
+        usage.wall_time_ms = usage.wall_time_ms.max(self.elapsed_wall_time_ms());
         usage
     }
 
@@ -797,10 +855,13 @@ impl BudgetLease {
     }
 
     fn sync_wall_time_inner(&mut self) {
-        self.usage.wall_time_ms = self
-            .usage
-            .wall_time_ms
-            .max(self.started_at.elapsed().as_millis() as u64);
+        self.usage.wall_time_ms = self.usage.wall_time_ms.max(self.elapsed_wall_time_ms());
+    }
+
+    fn elapsed_wall_time_ms(&self) -> u64 {
+        BudgetClock::now()
+            .saturating_duration_since(self.started_at)
+            .as_millis() as u64
     }
 }
 

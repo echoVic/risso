@@ -14,6 +14,7 @@ use orca_core::provider_types::{
 use orca_core::subagent_types::SubagentType;
 use orca_provider::{ProviderConfig, context};
 
+use crate::budget_controller::BudgetClock;
 use crate::cost::CostTracker;
 use crate::hooks::{HookContext, HookRunner, conversation_with_hook_context};
 use crate::lifecycle::RuntimeTurnContext;
@@ -573,25 +574,29 @@ struct CompactionDeadlineCancellation {
 impl CompactionDeadlineCancellation {
     fn new(source: Option<&CancelToken>, deadline: Instant) -> Self {
         let token = CancelToken::new();
-        if Instant::now() >= deadline || source.is_some_and(CancelToken::is_cancelled) {
+        if BudgetClock::now() >= deadline || source.is_some_and(CancelToken::is_cancelled) {
             token.cancel();
         }
         let source = source.cloned();
         let watched_token = token.clone();
         let (stop, stopped) = mpsc::channel();
-        let watcher = std::thread::spawn(move || {
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || source.as_ref().is_some_and(CancelToken::is_cancelled) {
-                    watched_token.cancel();
-                    return;
-                }
-                match stopped.recv_timeout(remaining.min(Duration::from_millis(5))) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
+        let watch = move || loop {
+            let remaining = deadline.saturating_duration_since(BudgetClock::now());
+            if remaining.is_zero() || source.as_ref().is_some_and(CancelToken::is_cancelled) {
+                watched_token.cancel();
+                return;
             }
-        });
+            match stopped.recv_timeout(remaining.min(Duration::from_millis(5))) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+        #[cfg(test)]
+        let watch = {
+            let clock = BudgetClock::current();
+            move || BudgetClock::run(clock, watch)
+        };
+        let watcher = std::thread::spawn(watch);
         Self {
             token,
             stop,
@@ -701,7 +706,7 @@ impl<'a, W: io::Write> RuntimeCompactionStep<'a, W> {
                 if self.cancel.is_some_and(CancelToken::is_cancelled)
                     || self
                         .deadline
-                        .is_some_and(|deadline| Instant::now() >= deadline)
+                        .is_some_and(|deadline| BudgetClock::now() >= deadline)
                 {
                     scope.token.cancel();
                 }
@@ -923,7 +928,7 @@ impl<'a, W: io::Write> RuntimeCompactionStep<'a, W> {
                     .unwrap_or(0);
                 Ok(self
                     .deadline
-                    .is_none_or(|deadline| Instant::now() < deadline)
+                    .is_none_or(|deadline| BudgetClock::now() < deadline)
                     && self.max_cost_usd_micros.is_none_or(|limit| spent <= limit))
             })();
             match settled {
