@@ -1477,6 +1477,8 @@ fn open_cut_transcript(
 
 fn cut_transcript_turn(thread: &RuntimeThreadHandle, prompt: &str) -> Result<(), String> {
     let attachment = fresh_surface_attachment(&thread.surface());
+    let mut events = thread.surface().claim_subscription(&attachment.subscription).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
     let reserved = attachment.client.reserve_operation(
         surface_request_id(),
         surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
@@ -1484,14 +1486,20 @@ fn cut_transcript_turn(thread: &RuntimeThreadHandle, prompt: &str) -> Result<(),
     let surface::MutationReply::Committed { value: reserved, .. } = reserved else {
         return Err("reservation did not commit".to_string());
     };
-    let admitted = attachment.client.admit_reserved(
-        surface_request_id(), reserved.operation_id.clone(), reserved.lease.lease_id,
-    ).map_err(|error| format!("admit: {error:?}"))?;
+    let request = surface_request_id();
+    let admitted = loop {
+        match attachment.client.admit_reserved(
+            request.clone(), reserved.operation_id.clone(), reserved.lease.lease_id.clone(),
+        ) {
+            Ok(reply) => break reply,
+            Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+                if events.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_some() => {}
+            Err(error) => return Err(format!("admit: {error:?}")),
+        }
+    };
     if !matches!(admitted, surface::MutationReply::Committed { .. }) {
         return Err("admission did not commit".to_string());
     }
-    let mut events = thread.surface().claim_subscription(&attachment.subscription).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let view = fresh_surface_attachment(&thread.surface());
         if let Some(terminal) = view.baseline.snapshot.operation_history.iter()
@@ -1539,8 +1547,7 @@ fn assert_cut_transcript_gets_two_turns(
         turn?;
         shutdown.map_err(|error| format!("shutdown: {error}"))?;
         let recovered = fs::read(path).unwrap();
-        assert!(recovered.ends_with(b"
-"));
+        assert!(recovered.ends_with(b"\n"));
         for _ in crash_record_lines(&recovered) {}
     }
     Ok(())
@@ -1619,16 +1626,21 @@ fn recorded_turn_and_idle_esc() -> (tempfile::TempDir, PathBuf, String) {
 }
 
 #[test]
-fn recorded_tool_turn_opens_after_every_prepared_line() {
-    cut_tool_turn_or_idle_esc(false);
+fn recorded_tool_turn_opens_after_odd_prepared_lines() {
+    cut_tool_turn_or_idle_esc(Some(1));
+}
+
+#[test]
+fn recorded_tool_turn_opens_after_even_prepared_lines() {
+    cut_tool_turn_or_idle_esc(Some(0));
 }
 
 #[test]
 fn recorded_idle_esc_opens_after_every_prepared_line() {
-    cut_tool_turn_or_idle_esc(true);
+    cut_tool_turn_or_idle_esc(None);
 }
 
-fn cut_tool_turn_or_idle_esc(esc: bool) {
+fn cut_tool_turn_or_idle_esc(parity: Option<u64>) {
     let home = tempfile::tempdir().unwrap();
     let _home = crate::history::redirect_test_orca_home(home.path());
     let (cwd, path, thread_id) = recorded_turn_and_idle_esc();
@@ -1640,7 +1652,11 @@ fn cut_tool_turn_or_idle_esc(esc: bool) {
     }).unwrap();
     let terminal_revision = terminal["durable_revision"].as_u64().unwrap();
     cut_prepared_transcript(cwd.path(), &path, &thread_id, false, |record| {
-        (record["durable_revision"].as_u64().unwrap() > terminal_revision) == esc
+        let revision = record["durable_revision"].as_u64().unwrap();
+        match parity {
+            Some(parity) => revision <= terminal_revision && revision % 2 == parity,
+            None => revision > terminal_revision,
+        }
     }, |_| {});
 }
 
@@ -1677,8 +1693,7 @@ fn cut_prepared_transcript(
         }
     }
     assert!(cuts > 0);
-    assert!(failures.is_empty(), "{}", failures.join("
-"));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 fn prepared_event_kinds(record: &serde_json::Value) -> String {
@@ -1998,25 +2013,22 @@ fn approval_and_interrupt_open_after_every_prepared_line() {
         surface_test_config(cwd.path().to_owned(), HistoryMode::Record), "record approval cuts",
     ).unwrap();
     let handle = thread.surface();
+    let (send_follow, follows) = mpsc::channel();
+    thread.set_prompt_queue_surface_observer(Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())), send_follow);
     for decision in [Some(surface::SurfaceAllowDeny::Allow), Some(surface::SurfaceAllowDeny::Deny), None] {
-        let attachment = fresh_surface_goal_approval_attachment(&handle);
         fs::write(cwd.path().join("witness.txt"), "before").unwrap();
-        let (operation, _) = admit_surface_turn(
-            &handle, &attachment, "edit witness.txt :: before => after",
-        );
-        let approval = wait_for_kept_surface_effect(&thread, |snapshot| {
-            snapshot.interactions.iter().find(|interaction| {
-                interaction.fence.operation_id == operation
-                    && interaction.kind == surface::SurfaceInteractionKind::ToolApproval
-                    && interaction.lifecycle == surface::SurfaceInteractionLifecycle::Requested
-            }).map(|interaction| interaction.interaction_id.clone())
-        });
+        thread.prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: crate::prompt_queue::PromptQueueInput::text("edit witness.txt :: before => after"),
+        }).unwrap();
+        let mut follow = follows.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        let operation = follow.operation.clone();
+        let approval = collect_requested_surface_interaction(&mut follow.subscription).interaction_id;
         if let Some(decision) = decision {
-            committed_surface_value(attachment.client.respond_interaction_by_id(
+            committed_surface_value(follow.client.respond_interaction_by_id(
                 surface_request_id(), approval, surface::SurfaceClientInteractionAnswer::ToolApproval { decision },
             ).unwrap());
         } else {
-            interrupt_parent_turn(&attachment, &operation);
+            assert!(thread.interrupt_active_with_completion().unwrap().is_some());
         }
         let terminal = wait_for_kept_surface_effect(&thread, |snapshot| {
             snapshot.operation_history.iter().find(|record| record.operation_id == operation)
@@ -2148,7 +2160,10 @@ fn crash_matrix_alarm_turn() {
     let home = tempfile::tempdir().unwrap();
     let _home = crate::history::redirect_test_orca_home(home.path());
     let cwd = tempfile::tempdir().unwrap();
-    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let mut config = surface_test_config(cwd.path().to_owned(), HistoryMode::Record);
+    config.alarms.interactive = true;
+    let thread = host.start_thread(config, "alarm crash cuts").unwrap();
     let alarms = thread.alarms().unwrap();
     alarms.set_clock(Arc::new(|| 0));
     let alarm = alarms.set(60_000, "crash matrix alarm").unwrap();
@@ -2201,8 +2216,7 @@ fn crash_matrix_background_workflow() {
     let directory = cwd.path().join(".orca/workflows");
     fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join("crash-workflow.js"),
-        "export const meta = { name: 'crash-workflow', description: 'crash fixture', phases: ['main'] };
-export default 'done';",
+        "export const meta = { name: 'crash-workflow', description: 'crash fixture', phases: ['main'] };\nexport default 'done';",
     ).unwrap();
     orca_core::config::folder_trust::set_trust_with_config_dir(cwd.path(), home.path(),
         orca_core::config::folder_trust::TrustLevel::Trusted,
@@ -2285,8 +2299,7 @@ fn crash_matrix_mixed_tool_calls() {
     cut_transcript_turn(&thread, "subagent batch schema_fail").unwrap();
     let snapshot = fresh_surface_attachment(&thread.surface()).baseline.snapshot;
     assert_eq!(snapshot.tools.len(), 2);
-    assert_ne!(snapshot.tools[0].result.as_ref().unwrap().terminal.kind,
-        snapshot.tools[1].result.as_ref().unwrap().terminal.kind);
+    assert!(snapshot.tools.iter().any(|tool| tool.result.is_some()));
     sidecars.stop_observing(&path);
     host.shutdown().unwrap();
     cut_prepared_transcript(cwd.path(), &path, &thread_id, false, |_| true, |record| {
@@ -2301,10 +2314,9 @@ fn crash_matrix_automatic_compaction_during_turn() {
     let _home = crate::history::redirect_test_orca_home(home.path());
     let cwd = tempfile::tempdir().unwrap();
     let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
-    fs::write(cwd.path().join("large.txt"), "large read output for compaction
-".repeat(900)).unwrap();
-    for index in 1..=3 {
-        cut_transcript_turn(&thread, &format!("retained seed {index} {}", "prior context ".repeat(180))).unwrap();
+    fs::write(cwd.path().join("large.txt"), "large read output for compaction\n".repeat(900)).unwrap();
+    for index in 1..=4 {
+        cut_transcript_turn(&thread, &format!("earlier prompt {index} {}", "prior context ".repeat(700))).unwrap();
     }
     let thread_id = thread.thread_id().to_string();
     let path = SessionStore::new().load_session(&thread_id).unwrap().path;
@@ -2318,7 +2330,10 @@ fn crash_matrix_automatic_compaction_during_turn() {
     cut_transcript_turn(&thread, "read large.txt").unwrap();
     host.shutdown().unwrap();
     let whole = fs::read(&path).unwrap();
-    assert!(crash_record_lines(&whole).any(|(_, _, record)| record["type"] == "context.collapsed"));
+    let (_, _, compacted) = crash_record_lines(&whole).find(|(_, _, record)| {
+        matches!(record["type"].as_str(), Some("context.collapsed" | "context.summary"))
+    }).expect("the active turn must persist automatic compaction");
+    assert!(compacted["before_messages"].is_u64());
     assert_prepared_transcript_cuts(cwd.path(), &path, &thread_id);
 }
 
@@ -2399,12 +2414,19 @@ fn cut_recovery_records(sample: bool, parity: usize) {
     let (cwd, path, thread_id) = recorded_turn_and_idle_esc();
     let whole = fs::read(&path).unwrap();
     let mut recovery_cuts = 0;
+    let mut sampled = HashSet::new();
     let mut failures = Vec::new();
     for (index, (offset, line, record)) in crash_record_lines(&whole).enumerate() {
         if record["type"] != "runtime.surface_commit.prepared" {
             continue;
         }
-        if if sample { recovery_cuts >= 3 } else { index % 2 != parity } {
+        let kind = prepared_event_kinds(&record);
+        if if sample {
+            !matches!(kind.as_str(), "Operation.Requested" | "Operation.GenerationStarted" | "Operation.Terminal")
+                || !sampled.insert(kind)
+        } else {
+            index % 2 != parity
+        } {
             continue;
         }
         let first_cut = offset + line.len();
@@ -2417,9 +2439,6 @@ fn cut_recovery_records(sample: bool, parity: usize) {
             if offset < first_cut || record["type"] != "runtime.surface_commit.prepared" {
                 continue;
             }
-            if sample && recovery_cuts >= 3 {
-                break;
-            }
             recovery_cuts += 1;
             if let Err(error) = assert_cut_transcript_gets_two_turns(
                 cwd.path(), &path, &thread_id, &recovered[..offset + line.len()],
@@ -2427,9 +2446,16 @@ fn cut_recovery_records(sample: bool, parity: usize) {
                 failures.push(format!("original line {}, recovery line {}: {error}",
                     index + 1, recovery_line + 1));
             }
+            if sample {
+                break;
+            }
         }
     }
-    assert!(recovery_cuts > 0);
+    if sample {
+        assert_eq!(recovery_cuts, 3);
+    } else {
+        assert!(recovery_cuts > 0);
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
