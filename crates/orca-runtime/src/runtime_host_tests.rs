@@ -2073,6 +2073,63 @@ fn a_cut_between_surface_and_history_keeps_the_foreground_response_and_result() 
 
 type CrashSidecarContents = Vec<Option<Vec<u8>>>;
 
+fn foreground_history_fixture(cwd: &Path, prompt: &str) -> (String, PathBuf, Vec<u8>) {
+    let (host, thread) = open_cut_transcript(cwd, HistoryMode::Record).unwrap();
+    let id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&id).unwrap().path;
+    cut_transcript_turn(&thread, "keep this earlier turn").unwrap();
+    cut_transcript_turn(&thread, prompt).unwrap();
+    host.shutdown().unwrap();
+    let whole = fs::read(&path).unwrap();
+    (id, path, whole)
+}
+
+fn foreground_history_cut<'a>(whole: &'a [u8], family: &str, kind: &str) -> &'a [u8] {
+    let (start, line, _) = crash_record_lines(whole).filter(|(_, _, record)| {
+        record["type"] == "runtime.surface_commit.prepared"
+            && record["batch"]["events"].as_array().unwrap().iter()
+                .any(|event| !event["event"][family][kind].is_null())
+    }).last().unwrap();
+    &whole[..start + line.len()]
+}
+
+#[test]
+fn restored_history_precedes_changed_prompt_sections_on_every_open() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let instructions = home.path().join("AGENTS.md");
+    fs::write(&instructions, "Use the original runbook.").unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    let (id, path, whole) = foreground_history_fixture(cwd.path(), "read fixture.txt");
+    fs::write(&instructions, "Use the replacement runbook.").unwrap();
+    for (family, kind) in [("Item", "InputResolved"), ("Assistant", "ResponseCompleted"), ("Tool", "Completed")] {
+        fs::write(&path, foreground_history_cut(&whole, family, kind)).unwrap();
+        let mut first_request = None;
+        for open in 1..=3 {
+            let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+            let recovered = fs::read(&path).unwrap();
+            let requests = crate::provider_turn::observe_provider_requests(&path);
+            cut_transcript_turn(&thread, "inspect the recovered history").unwrap();
+            let (_, sent) = requests.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+            host.shutdown().unwrap();
+            fs::write(&path, recovered).unwrap();
+            assert!(sent.iter().any(|m| m.is_system_prompt_update()
+                && m.content_str().unwrap_or_default().contains("replacement runbook")));
+            if family == "Tool" {
+                assert!(sent.iter().any(|m| matches!(m, Message::Tool { content, .. }
+                    if content.contains("saved tool output"))), "lost tool result on open {open}");
+            }
+            let sent = sent.iter().map(|message| format!("{message:?}")).collect::<Vec<_>>();
+            if let Some(first) = &first_request {
+                assert_eq!(&sent, first, "provider messages for {family}.{kind} on open {open}");
+            } else {
+                first_request = Some(sent);
+            }
+        }
+    }
+}
+
 struct CrashSidecars {
     paths: Vec<PathBuf>,
     snapshots: Arc<Mutex<HashMap<surface::SurfaceCommitId, CrashSidecarContents>>>,
