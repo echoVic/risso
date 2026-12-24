@@ -11270,6 +11270,8 @@ fn assert_kept_reply_with_transcript(
     }
     let snapshot = snapshot();
     assert!(snapshot.tools.is_empty());
+    // A background terminal can arrive before the idle actor journals the reply.
+    thread.snapshot().expect("the idle actor has settled history");
     let transcript = SessionStore::new()
         .load_session(thread.thread_id())
         .unwrap();
@@ -12005,6 +12007,7 @@ fn the_background_reply_waits_to_be_saved_until_the_foreground_turn_ends() {
             if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
         ));
     }
+    thread.snapshot().expect("the idle actor has settled history");
     let saved = saved();
     let foreground = saved.iter().position(|message| message.content_str() == Some(&foreground_prompt)).unwrap();
     let kept = &saved[foreground + 1..];
