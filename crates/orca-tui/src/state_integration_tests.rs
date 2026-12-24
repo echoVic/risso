@@ -7015,12 +7015,17 @@ fn a_foreground_delta_starts_a_new_row_after_a_background_reply() {
             2,
             vec![ChatMessage::Assistant("Second background answer.".into())],
         ));
-        let rows = state.transcript.messages.iter().map(|row| match row {
-            ChatMessage::Assistant(text)
-            | ChatMessage::ProposedPlan(text)
-            | ChatMessage::Reasoning { text, .. } => text.as_str(),
-            row => panic!("unexpected row {row:?}"),
-        }).collect::<Vec<_>>();
+        let rows = state
+            .transcript
+            .messages
+            .iter()
+            .map(|row| match row {
+                ChatMessage::Assistant(text)
+                | ChatMessage::ProposedPlan(text)
+                | ChatMessage::Reasoning { text, .. } => text.as_str(),
+                row => panic!("unexpected row {row:?}"),
+            })
+            .collect::<Vec<_>>();
         assert_eq!(rows, [background, "Second background answer.", foreground]);
     }
 }
@@ -7042,18 +7047,23 @@ fn background_replies_from_separate_observers_follow_surface_order() {
                 .unwrap(),
             id: SurfaceItemId::new(),
             position,
-            label: Some(crate::surface_projection::background_reply_label(Some(prompt))),
+            label: Some(crate::surface_projection::background_reply_label(Some(
+                prompt,
+            ))),
             rows: vec![ChatMessage::Assistant(answer.into())],
         })));
     }
-    assert_eq!(transcript_lines(&state), [
-        "user: Foreground question.",
-        "notice: ── Reply to “First question.” ──",
-        "assistant: First answer.",
-        "notice: ── Reply to “Second question.” ──",
-        "assistant: Second answer.",
-        "assistant: Foreground answer.",
-    ]);
+    assert_eq!(
+        transcript_lines(&state),
+        [
+            "user: Foreground question.",
+            "notice: ── Reply to “First question.” ──",
+            "assistant: First answer.",
+            "notice: ── Reply to “Second question.” ──",
+            "assistant: Second answer.",
+            "assistant: Foreground answer.",
+        ]
+    );
 }
 
 #[test]
