@@ -10,6 +10,9 @@ pub(crate) fn directory(id: &str) -> Option<PathBuf> {
     } else {
         std::env::current_dir().ok()?.join(home)
     };
+    // The files are opened without following links, but the home may be one.
+    #[cfg(unix)]
+    let home = home.canonicalize().unwrap_or(home);
     Some(
         home.join("session-results")
             .join(id.to_string())

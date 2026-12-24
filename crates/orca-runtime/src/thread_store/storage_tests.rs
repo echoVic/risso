@@ -739,6 +739,37 @@ fn spill_files_are_removed_with_their_session() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn a_linked_home_saves_results_and_deletes_them_with_their_session() {
+    let root = tempfile::tempdir().unwrap();
+    let account = root.path().join("disk/account");
+    fs::create_dir_all(account.join("home")).unwrap();
+    let linked_account = root.path().join("account");
+    std::os::unix::fs::symlink(&account, &linked_account).unwrap();
+    let linked_home = root.path().join("linked-home");
+    std::os::unix::fs::symlink(account.join("home"), &linked_home).unwrap();
+    for home in [linked_account.join("home"), linked_home] {
+        crate::history::with_test_orca_home(&home, |home| {
+            let store = JsonlThreadStore::new();
+            for archive_first in [false, true] {
+                let writer = SessionWriter::start(home, "mock", None, "linked home").unwrap();
+                let id = writer.session_id().unwrap();
+                drop(writer);
+                let result = super::spill::directory(&id).unwrap().join("call.txt");
+                orca_platform::fs::write_confined_private(&result, b"saved result").unwrap();
+                assert!(result.exists());
+                if archive_first {
+                    store.archive_session(&id).unwrap();
+                }
+                store.delete_session(&id).unwrap();
+                assert!(!result.exists());
+                assert!(store.load_session(&id).is_err());
+            }
+        });
+    }
+}
+
 #[test]
 fn spill_deletion_can_be_retried_after_image_cleanup_fails() {
     crate::history::with_redirected_orca_home("spill-delete-retry", |home| {
