@@ -12376,7 +12376,7 @@ fn bootstrap_recorded_surface(
     })?;
     thread
         .session_mut()
-        .finish_runtime_resume()
+        .append_runtime_resume_usage()
         .map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: format!("failed to reopen history: {error}"),
         })?;
@@ -12397,6 +12397,12 @@ fn bootstrap_recorded_surface(
             })?;
     }
     reconcile_foreground_history_on_start(thread, &coordinator)?;
+    thread
+        .session_mut()
+        .finish_runtime_resume()
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to reopen history: {error}"),
+        })?;
     let mut cold_recovery_owners = HashMap::new();
     let mut cold_recovery_permission_owners = HashMap::new();
     let mut continuation_turn_owners = HashMap::new();

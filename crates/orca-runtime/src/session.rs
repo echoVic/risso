@@ -599,7 +599,9 @@ impl InteractiveSession {
             &current_prompt,
             resume_boundary,
         );
-        conversation.messages.extend(prompt_updates.iter().cloned());
+        if !defer_resume_writes {
+            conversation.messages.extend(prompt_updates.iter().cloned());
+        }
         let usage_baseline = if matches!(
             config.history_mode,
             HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. }
@@ -801,12 +803,23 @@ impl InteractiveSession {
         self.writer.as_mut()
     }
 
+    pub(crate) fn append_runtime_resume_usage(&self) -> io::Result<()> {
+        if let Some(writer) = self.writer.as_ref()
+            && self.deferred_resume_updates.is_some()
+        {
+            writer.append_usage_baseline()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish_runtime_resume(&mut self) -> io::Result<()> {
         if let (Some(writer), Some(updates)) =
             (&mut self.writer, self.deferred_resume_updates.take())
         {
-            writer.append_usage_baseline()?;
-            persist_resume_prompt_updates(writer, &updates);
+            for update in &updates {
+                writer.append_message(update)?;
+            }
+            self.conversation.messages.extend(updates);
         }
         Ok(())
     }
