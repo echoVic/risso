@@ -2672,31 +2672,31 @@ impl AppState {
                 },
             );
         }
-        // Items of an open foreground response commit after this reply. Keep
-        // its live reasoning, text, plan and receiving call rows together.
-        let exists_since_call = self
-            .transcript
-            .call_start
-            .min(self.transcript.messages.len());
-        let at = if self.transcript.assistant_reply_open {
-            self.transcript
-                .messages
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(index, row)| {
-                    (index < exists_since_call || !matches!(row,
-                    ChatMessage::Assistant(_) | ChatMessage::AssistantChunk { .. }
-                    | ChatMessage::Reasoning { .. } | ChatMessage::ProposedPlan(_)
-                ) && !matches!(row, ChatMessage::ToolCall { status, .. } if status == "receiving"))
-                    .then_some(index + 1)
-                })
-                .unwrap_or(exists_since_call)
-        } else {
+        let reply_open = self.transcript.assistant_reply_open;
+        if !reply_open {
             self.flush_proposed_plan_parser();
             self.finish_assistant_stream();
-            self.transcript.messages.len()
-        };
+        }
+        // The surface records a tool row at its result and a streamed
+        // response at completion. Insert before rows still awaiting either.
+        let tail = self
+            .transcript
+            .messages
+            .iter()
+            .skip(self.transcript.call_start)
+            .rev()
+            .take_while(|row| match row {
+                ChatMessage::ToolCall { status, .. } => {
+                    matches!(status.as_str(), "receiving" | "running")
+                }
+                ChatMessage::Assistant(_)
+                | ChatMessage::AssistantChunk { .. }
+                | ChatMessage::Reasoning { .. }
+                | ChatMessage::ProposedPlan(_) => reply_open,
+                _ => false,
+            })
+            .count();
+        let at = self.transcript.messages.len() - tail;
         self.splice_background_reply_rows(at, reply.rows);
         self.scroll_to_bottom();
     }

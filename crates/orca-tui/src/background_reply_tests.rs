@@ -802,6 +802,48 @@ fn the_background_reply_lands_during_a_later_turn_and_the_next_request_keeps_too
 }
 
 #[test]
+fn a_background_reply_keeps_its_place_when_a_foreground_call_is_waiting() {
+    use crate::transcript_state::ChatMessage;
+
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Later question.");
+    model
+        .next()
+        .call("bash", serde_json::json!({"command": "echo later"}), 120);
+    tui.until("the foreground call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until(
+        "the background reply while the foreground call waits",
+        background_answer_is_visible,
+    );
+    assert!(a_card_in_the_conversation(&tui.state).is_some());
+    answer(&mut tui, ApprovalOption::Once);
+    finish_later_turn(&mut tui, model.next(), LATER_ANSWER);
+
+    let order = |rows: &[ChatMessage]| {
+        rows.iter()
+            .filter_map(|row| match row {
+                ChatMessage::Assistant(text) if text == BACKGROUND_ANSWER => {
+                    Some(BACKGROUND_ANSWER)
+                }
+                ChatMessage::ToolCall { id, .. } if id == "call-1" => Some("foreground call"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order(&tui.state.transcript.messages),
+        order(&crate::rewound_rows_tests::read_back_rows(&tui))
+    );
+    assert_eq!(
+        order(&tui.state.transcript.messages),
+        [BACKGROUND_ANSWER, "foreground call"]
+    );
+}
+
+#[test]
 fn the_queued_turn_reads_the_background_reply_after_the_running_turn() {
     use orca_runtime::prompt_queue::PromptQueueAction;
 
