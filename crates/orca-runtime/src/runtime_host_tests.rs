@@ -8403,6 +8403,16 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                         if text.as_str() == RELEASE_MARKER_REPLY_COMPLETE
                 )
             }));
+            let transcript = SessionStore::new().load_session(thread.thread_id()).unwrap();
+            assert_eq!(
+                transcript.messages.iter().filter(|message| matches!(
+                    message,
+                    orca_core::conversation::Message::Assistant { content: Some(text), .. }
+                        if text == RELEASE_MARKER_REPLY_COMPLETE
+                )).count(),
+                1,
+                "the durable reply must reach the saved conversation exactly once",
+            );
         }
         "approval" | "approval-finalizing" | "approval-mcp" | "approval-two-calls" => {
             assert!(
@@ -8732,7 +8742,12 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
         "approval-refused",
         "approval-invalid",
     ] {
-        for phase in ["seed", "recover"] {
+        let phases: &[_] = if mode == "completed" {
+            &["seed", "recover", "recover"]
+        } else {
+            &["seed", "recover"]
+        };
+        for phase in phases {
             let phase = format!("{phase}-{mode}");
             let status = Command::new(std::env::current_exe().unwrap())
                 .arg("--exact")
@@ -10381,6 +10396,65 @@ fn older_incomplete_background_completion_cannot_orphan_a_new_transfer() {
 const RELEASE_MARKER_REPLY_PREFIX: &str = "Mock release-marker stream started.";
 const RELEASE_MARKER_REPLY_COMPLETE: &str =
     "Mock release-marker stream started.Mock release-marker stream completed.";
+
+#[test]
+fn the_background_reply_waits_to_be_saved_until_the_foreground_turn_ends() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(
+        surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+        "background reply order",
+    ).unwrap();
+    let handle = thread.surface();
+    let attachment = fresh_surface_attachment(&handle);
+    let background_release = ReleaseMarker(cwd.path().join("release-background"));
+    let foreground_release = ReleaseMarker(cwd.path().join("release-foreground"));
+    let background_prompt = format!("mock_stream_release_marker {}", background_release.0.display());
+    let foreground_prompt = format!("mock_stream_release_marker {}", foreground_release.0.display());
+    let (background, fence) = admit_surface_turn(&handle, &attachment, &background_prompt);
+    let _ = committed_surface_value(attachment.client.transfer_background(
+        surface_request_id(), surface::BackgroundTarget::ActiveGeneration { fence },
+    ).unwrap());
+    let (foreground, fence) = admit_surface_turn(&handle, &attachment, &foreground_prompt);
+    wait_for_background_cancel_race_prefix(&handle, &fence);
+    background_release.release();
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let attached = fresh_surface_attachment_with_capabilities(
+            &handle, BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        );
+        let landed = attached.baseline.snapshot.items.iter().any(|item| matches!(
+            item, surface::SurfaceItem::AssistantMessage { text, .. }
+            if text.as_str() == RELEASE_MARKER_REPLY_COMPLETE
+        ));
+        detach_surface_attachment(&handle, &attached);
+        if landed {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the surface did not show the background reply");
+        std::thread::yield_now();
+    }
+    let saved = || SessionStore::new().load_session(thread.thread_id()).unwrap().messages;
+    assert!(!saved().iter().any(|message| matches!(message, Message::Assistant { .. })));
+    foreground_release.release();
+    for operation in [foreground, background] {
+        assert!(matches!(attachment.client.wait_operation_terminal(surface_request_id(), operation).unwrap(),
+            surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+        ));
+    }
+    let saved = saved();
+    let foreground = saved.iter().position(|message| message.content_str() == Some(&foreground_prompt)).unwrap();
+    let kept = &saved[foreground + 1..];
+    assert!(matches!(kept, [Message::Assistant { .. }, Message::System { .. }, Message::Assistant { .. }]));
+    assert_eq!(kept[0].content_str(), Some(RELEASE_MARKER_REPLY_COMPLETE));
+    assert_eq!(kept[2].content_str(), Some(RELEASE_MARKER_REPLY_COMPLETE));
+    let prompt: String = background_prompt.chars().take(80).collect();
+    assert_eq!(kept[1].content_str(), Some(format!(
+        "[The next message is your reply to an earlier message of the user: \"{prompt}\". That turn ran in the background while the conversation went on.]"
+    ).as_str()));
+    host.shutdown().unwrap();
+}
 
 // Dropping the sender lets the worker report the already durable outcome.
 fn hold_provider_completion_notification(

@@ -83,6 +83,25 @@ pub fn is_drawn(message: &Message) -> bool {
     }
 }
 
+/// The prompt named by a background reply's saved context, when present.
+/// An inner `None` names a turn started by the runtime.
+pub fn background_reply_prompt(message: &Message) -> Option<Option<&str>> {
+    use crate::runtime_host::{
+        BACKGROUND_REPLY_CONTEXT_PREFIX, BACKGROUND_REPLY_CONTEXT_SUFFIX,
+        BACKGROUND_REPLY_WITHOUT_PROMPT,
+    };
+    let Message::System { content, .. } = message else {
+        return None;
+    };
+    if content == BACKGROUND_REPLY_WITHOUT_PROMPT {
+        return Some(None);
+    }
+    content
+        .strip_prefix(BACKGROUND_REPLY_CONTEXT_PREFIX)?
+        .strip_suffix(BACKGROUND_REPLY_CONTEXT_SUFFIX)
+        .map(Some)
+}
+
 /// The part of the saved conversation `transcript` that comes before the
 /// first message saved in a turn `shown` holds: what no item of the surface
 /// stands for, such as the turns a fork took over, or those of a

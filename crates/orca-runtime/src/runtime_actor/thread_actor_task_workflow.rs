@@ -436,6 +436,34 @@ impl ThreadActor {
         }
     }
 
+    pub(super) fn flush_deferred_provider_replies(&mut self) {
+        if self.state.is_none() {
+            return;
+        }
+        while let Some(mut pending) = self.deferred_provider_replies.pop_front() {
+            if let Err(error) = self.settle_typed_provider_completion(&mut pending) {
+                pending.retry_at =
+                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+                self.background_controller
+                    .retain_provider_completion(pending.operation_id.clone(), pending);
+                self.operation_recovery.terminal_blocked = Some(error.to_string());
+                break;
+            }
+        }
+    }
+
+    pub(super) fn flush_provider_replies_before_continuation(
+        &mut self,
+        state: ThreadActorState,
+    ) -> ThreadActorState {
+        debug_assert!(self.state.is_none());
+        self.state = Some(state);
+        self.flush_deferred_provider_replies();
+        self.state
+            .take()
+            .expect("the continuation owns its conversation")
+    }
+
     pub(super) fn prepare_typed_provider_completion(
         &mut self,
         typed: TypedProviderBackground,
@@ -866,7 +894,7 @@ impl ThreadActor {
             finalize_intent_id,
             terminal_commit_id,
             completion_batch,
-            kept_response: response.filter(|response| response.cut_short.is_some()),
+            reply: background_provider_reply(response.as_ref()).cloned(),
             terminal,
             usage,
             terminal_batch: None,
@@ -957,12 +985,18 @@ impl ThreadActor {
             })?;
             pending.stage = TypedProviderCompletionStage::Terminal;
         }
-        if let Some((events, writer)) = &pending.typed.reply_journal {
-            journal_kept_background_provider_reply(
-                Some(writer),
-                &mut events.fork(),
-                pending.kept_response.as_ref(),
+        if let Some(reply) = pending.reply.as_ref() {
+            let Some(state) = self.state.as_mut() else {
+                self.deferred_provider_replies.push_back(pending.clone());
+                return Ok(());
+            };
+            journal_background_provider_reply(
+                &mut state.thread,
+                &mut state.events,
+                self.resident_surface.coordinator.state().snapshot(),
+                reply,
             )?;
+            pending.reply = None;
         }
         if let Some(prepared) = pending.background_approval.take() {
             self.resident_surface.interactions.insert(
@@ -1912,6 +1946,10 @@ impl ThreadActor {
         reason: surface::SurfaceShutdownReason,
         command_rx: &mut tokio_mpsc::Receiver<ThreadCommand>,
     ) -> Result<(), RuntimeHostError> {
+        self.flush_deferred_provider_replies();
+        while let Some(task_id) = self.background_controller.try_recv_completion() {
+            self.reap_background_task(&task_id).await;
+        }
         let tasks = self.background_controller.begin_shutdown();
         let mut first_error = None;
         for task in tasks {
