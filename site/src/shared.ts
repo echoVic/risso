@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.6";
+export const releaseVersion = "v0.6.7";
 
 export const releases = [
+  {
+    version: "v0.6.7",
+    date: "2026-12-25",
+    title: "Background turns keep their replies",
+    body: "A turn moved to the background with Ctrl+B keeps its reply: it is shown when it arrives, and the model reads it on its next turn. The reply to your next message is shown in full while another turn runs in the background. A conversation opens again after Risso was killed while it saved a turn, and the model reads the replies and tool results saved just before the crash.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.7",
+  },
   {
     version: "v0.6.6",
     date: "2026-12-24",
