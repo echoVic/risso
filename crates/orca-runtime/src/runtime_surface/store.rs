@@ -1917,16 +1917,14 @@ struct StoredSurfaceEventEnvelopeV1 {
     external_tool_history: Option<StoredExternalToolHistory>,
 }
 
+/// Where the text of a tool result came from, so that a result restored after
+/// a crash is marked as the live one was.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum StoredExternalToolHistory {
-    Source {
-        source: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        span: Option<Range<usize>>,
-    },
-    // Round 4 saved the marked result as a string. Keep reading those files.
-    Legacy(String),
+pub(crate) struct StoredExternalToolHistory {
+    source: String,
+    /// The part that came from outside, when it is not the whole text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    span: Option<Range<usize>>,
 }
 
 impl StoredExternalToolHistory {
@@ -1954,21 +1952,16 @@ impl StoredExternalToolHistory {
                 .filter(|rest| rest.starts_with(&after))
                 .map(|_| before.len()..before.len() + external.len())
         });
-        Some(Self::Source { source, span })
+        Some(Self { source, span })
     }
 
     pub(crate) fn into_model_text(self, text: &str, is_error: bool) -> String {
-        match self {
-            Self::Source { source, span } => {
-                let source = ExternalSource::from_saved_label(&source);
-                let marked = crate::agent_common::mark_external_tool_text(&source, text, span);
-                if is_error {
-                    crate::agent_common::format_tool_error_for_model(marked)
-                } else {
-                    marked
-                }
-            }
-            Self::Legacy(text) => text,
+        let source = ExternalSource::from_saved_label(&self.source);
+        let marked = crate::agent_common::mark_external_tool_text(&source, text, self.span);
+        if is_error {
+            crate::agent_common::format_tool_error_for_model(marked)
+        } else {
+            marked
         }
     }
 }
@@ -2013,15 +2006,6 @@ mod external_tool_history_tests {
             );
             assert_eq!(marked_sources(&recovered), [source.clone()]);
         }
-    }
-
-    #[test]
-    fn round_four_marked_results_still_decode() {
-        let source = ExternalSource::new("read_mcp_resource", None);
-        let marked = orca_core::external_content::mark(&source, "saved result");
-        let history: StoredExternalToolHistory =
-            serde_json::from_value(serde_json::json!(marked)).unwrap();
-        assert_eq!(history.into_model_text("saved result", false), marked);
     }
 }
 

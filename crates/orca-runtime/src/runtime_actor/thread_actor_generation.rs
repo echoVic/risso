@@ -2506,17 +2506,7 @@ impl ThreadActor {
             source,
             invocation_started,
         };
-        let output = if result.external.is_some() {
-            result.output.as_deref().map(|output| {
-                surface_persisted_display_text(&crate::agent_common::render_tool_output(
-                    result,
-                    output,
-                    str::to_owned,
-                ))
-            })
-        } else {
-            result.output_preview().map(surface_persisted_display_text)
-        };
+        let output = result.output_preview().map(surface_persisted_display_text);
         let error = result.error.as_deref().map(surface_persisted_display_text);
         let content = output
             .clone()

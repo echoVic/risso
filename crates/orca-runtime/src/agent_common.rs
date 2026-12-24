@@ -498,24 +498,6 @@ pub(crate) fn mark_external_tool_text(
     }
 }
 
-pub(crate) fn render_tool_output(
-    result: &ToolResult,
-    output: &str,
-    render_text: impl FnOnce(&str) -> String,
-) -> String {
-    if let Some(spill) = result
-        .spill
-        .as_ref()
-        .filter(|spill| spill.matches_call(&result.id))
-    {
-        spill.render(&render_text(spill.preview(output)))
-    } else if result.truncated {
-        format!("{}\n[output truncated]", render_text(output))
-    } else {
-        render_text(output)
-    }
-}
-
 pub(crate) fn format_tool_error_for_model(error: String) -> String {
     format!("ERROR: {error}")
 }
@@ -529,7 +511,19 @@ pub fn format_tool_result_for_model(result: &ToolResult) -> String {
         None => text.to_owned(),
     };
     match (&result.output, &result.error) {
-        (Some(output), _) => render_tool_output(result, output, mark),
+        (Some(output), _) => {
+            if let Some(spill) = result
+                .spill
+                .as_ref()
+                .filter(|spill| spill.matches_call(&result.id))
+            {
+                spill.render(&mark(spill.preview(output)))
+            } else if result.truncated {
+                format!("{}\n[output truncated]", mark(output))
+            } else {
+                mark(output)
+            }
+        }
         (_, Some(error)) => format_tool_error_for_model(mark(error)),
         _ => "(no output)".to_string(),
     }
