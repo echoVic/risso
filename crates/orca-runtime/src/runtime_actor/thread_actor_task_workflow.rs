@@ -441,6 +441,10 @@ impl ThreadActor {
     }
 
     fn flush_background_reply_history(&mut self, closing: bool) {
+        // A thread without a surface has no snapshot, and no replies either.
+        if self.deferred_provider_replies.is_empty() {
+            return;
+        }
         let Some(state) = &mut self.state else {
             return;
         };
