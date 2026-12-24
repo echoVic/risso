@@ -97,6 +97,8 @@ static MANUAL_COMPACTION_SNAPSHOT_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = 
 #[cfg(test)]
 static MANUAL_COMPACTION_SNAPSHOT_POST_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> =
     OnceLock::new();
+#[cfg(test)]
+static BACKGROUND_REPLY_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 pub(crate) fn read_manual_compaction_snapshot(
     path: &Path,
@@ -151,6 +153,19 @@ pub(crate) fn write_prompt_queue_snapshot(
 }
 
 impl SessionWriter {
+    #[cfg(test)]
+    pub(crate) fn fail_background_reply_writes(path: &Path, fail: bool) {
+        let mut failures = BACKGROUND_REPLY_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap();
+        if fail {
+            failures.insert(path.to_path_buf());
+        } else {
+            failures.remove(path);
+        }
+    }
+
     pub(crate) fn read_alarms_snapshot(path: &Path) -> io::Result<Option<AlarmsRecord>> {
         let mut latest = None;
         for record in iter_records(path, HydrateImages::NotToolMessages)? {
@@ -3596,6 +3611,15 @@ impl SessionWriter {
         event: &EventEnvelope,
         context: Option<&str>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        if BACKGROUND_REPLY_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .contains(&self.path)
+        {
+            return Err(io::Error::other("injected background reply write failure"));
+        }
         let reply = conversation_record_from_semantic_event(event)?.expect("background response");
         let mut records = self
             .conversation_records

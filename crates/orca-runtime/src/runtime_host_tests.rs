@@ -9304,6 +9304,40 @@ type DurableProviderOutcomeRecoveryFixture = (
     String,
 );
 
+#[test]
+fn a_background_history_write_failure_allows_the_next_turn() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host.start_thread(
+        surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+        "background history write failure",
+    ).unwrap();
+    let path = SessionStore::new().load_session(thread.thread_id()).unwrap().path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let release = ReleaseMarker(cwd.path().join("release-background"));
+    let (operation, fence) = admit_surface_turn(&surface, &attachment,
+        &format!("mock_stream_release_marker {}", release.0.display()));
+    committed_surface_value(attachment.client.transfer_background(
+        surface_request_id(), surface::BackgroundTarget::ActiveGeneration { fence },
+    ).unwrap());
+    crate::thread_store::SessionWriter::fail_background_reply_writes(&path, true);
+    release.release();
+    assert!(matches!(
+        attachment.client.wait_operation_terminal(surface_request_id(), operation).unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { .. },
+    ));
+    // A legacy StartTurn entered the global terminal recovery guard.
+    let next = thread.start_turn(HostedTurnRequest::new("Next question."), io::sink());
+    crate::thread_store::SessionWriter::fail_background_reply_writes(&path, false);
+    next.expect("the next message must start while a background history write is failing").wait();
+    let snapshot = thread.snapshot().unwrap();
+    assert_eq!(snapshot.messages().iter().filter(|message| {
+        message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
+    }).count(), 1, "the retried reply must appear in memory exactly once");
+    host.shutdown().unwrap();
+}
+
 fn durable_provider_outcome_recovery_fixture_path() -> PathBuf {
     PathBuf::from(
         std::env::var_os("ORCA_HOME").expect("ORCA_HOME for durable provider outcome child"),

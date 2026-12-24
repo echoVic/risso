@@ -16990,7 +16990,6 @@ impl ScheduledBackgroundRetry for PendingTypedProviderPreparation {
 enum TypedProviderCompletionStage {
     Completion,
     Terminal,
-    History,
 }
 
 #[derive(Clone)]
@@ -19272,7 +19271,6 @@ impl ThreadActor {
     fn can_wake_idle_thread(&self) -> bool {
         self.handle.parent_thread_id.is_none()
             && self.active.is_none()
-            && self.operation_recovery.terminal_blocked.is_none()
             && !self.goal_controller.is_blocking()
             && self
                 .handle
@@ -19567,9 +19565,6 @@ impl ThreadActor {
 
         let queue = self.prompt_queue.snapshot();
         if self.active.is_some() || self.goal_controller.is_blocking() || queue.closed.is_some() {
-            return QueuedPromptDrain::Done;
-        }
-        if self.task_prompt_queue.is_none() && self.operation_recovery.terminal_blocked.is_some() {
             return QueuedPromptDrain::Done;
         }
         if self.close_stopped_idle_task_queue() {
@@ -20373,10 +20368,10 @@ impl ThreadActor {
         let _ = self.publish_mcp_catalog();
         loop {
             if self.active.is_none() {
-                self.flush_deferred_provider_replies();
                 while let Some(task_id) = self.background_controller.try_recv_completion() {
                     self.reap_background_task(&task_id).await;
                 }
+                self.flush_deferred_provider_replies();
                 self.close_stopped_idle_task_queue();
                 self.resume_recovered_continuation_turns();
                 self.try_drain_prompt_queue();
@@ -22502,12 +22497,6 @@ impl ThreadActor {
                 config,
                 reply,
             } => {
-                if let Some(message) = self.operation_recovery.terminal_blocked.as_ref() {
-                    let _ = reply.send(Err(RuntimeHostError::ThreadStartFailed {
-                        message: message.clone(),
-                    }));
-                    return;
-                }
                 let Some(mut state) = self.state.take() else {
                     let _ = reply.send(Err(RuntimeHostError::ThreadUnavailable));
                     return;
@@ -25922,14 +25911,6 @@ impl ThreadActor {
                     active.execution_policy.clone(),
                 );
                 let state = self.flush_provider_replies_before_continuation(result.state);
-                if let Some(error) = self.operation_recovery.terminal_blocked.clone() {
-                    self.complete_failed_legacy_goal_operation(
-                        active,
-                        state,
-                        io::Error::other(error),
-                    );
-                    return;
-                }
                 active.generation = self.spawn_generation(
                     state,
                     &active.request,

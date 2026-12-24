@@ -440,15 +440,27 @@ impl ThreadActor {
         if self.state.is_none() {
             return;
         }
-        while let Some(mut pending) = self.deferred_provider_replies.pop_front() {
-            if let Err(error) = self.settle_typed_provider_completion(&mut pending) {
-                pending.retry_at =
-                    tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
-                self.background_controller
-                    .retain_provider_completion(pending.operation_id.clone(), pending);
-                self.operation_recovery.terminal_blocked = Some(error.to_string());
-                break;
+        while let Some(pending) = self.deferred_provider_replies.front_mut() {
+            let state = self.state.as_mut().expect("history has its conversation");
+            let reply = pending.reply.as_ref().expect("queued background reply");
+            if let Err(error) = journal_background_provider_reply(
+                &mut state.thread,
+                &mut state.events,
+                self.resident_surface.coordinator.state().snapshot(),
+                reply,
+            ) {
+                if let Some(writer) = state.thread.session_mut().writer_mut() {
+                    writer.mark_degraded();
+                }
+                if pending.retry_at <= tokio::time::Instant::now() {
+                    tracing::warn!(%error, "Background reply history write failed; keeping it for retry");
+                    pending.retry_at =
+                        tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+                }
+                return;
             }
+            Self::clear_mirrored_provider_outcome(&pending.typed);
+            self.deferred_provider_replies.pop_front();
         }
     }
 
@@ -985,9 +997,6 @@ impl ThreadActor {
             })?;
             pending.stage = TypedProviderCompletionStage::Terminal;
         }
-        if pending.stage == TypedProviderCompletionStage::History {
-            return self.journal_typed_provider_reply(pending);
-        }
         if let Some(prepared) = pending.background_approval.take() {
             self.resident_surface.interactions.insert(
                 prepared.interaction_id.clone(),
@@ -1104,32 +1113,11 @@ impl ThreadActor {
                 surface::OperationTerminal::Cancelled { .. }
             ),
         );
-        pending.stage = TypedProviderCompletionStage::History;
-        if pending.reply.is_some() && self.state.is_none() {
+        if pending.reply.is_some() {
             self.deferred_provider_replies.push_back(pending.clone());
-            return Ok(());
+        } else {
+            Self::clear_mirrored_provider_outcome(&pending.typed);
         }
-        self.journal_typed_provider_reply(pending)
-    }
-
-    fn journal_typed_provider_reply(
-        &mut self,
-        pending: &mut PendingTypedProviderCompletion,
-    ) -> Result<(), RuntimeHostError> {
-        if let Some(reply) = pending.reply.as_ref() {
-            let Some(state) = self.state.as_mut() else {
-                self.deferred_provider_replies.push_back(pending.clone());
-                return Ok(());
-            };
-            journal_background_provider_reply(
-                &mut state.thread,
-                &mut state.events,
-                self.resident_surface.coordinator.state().snapshot(),
-                reply,
-            )?;
-            pending.reply = None;
-        }
-        Self::clear_mirrored_provider_outcome(&pending.typed);
         Ok(())
     }
 
@@ -2025,6 +2013,7 @@ impl ThreadActor {
         command_rx.close();
         Self::drain_closed_thread_commands(command_rx);
         for _ in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
+            self.flush_deferred_provider_replies();
             if !self.background_controller.has_pending_completion() {
                 return Ok(());
             }
