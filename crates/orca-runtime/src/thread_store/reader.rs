@@ -470,12 +470,10 @@ impl Iterator for SessionRecords {
                 }
                 Err(_) => return self.fail("invalid_utf8", start),
             };
-            let record = if has_repeated_key(text) {
-                Err("malformed_record")
-            } else {
-                parse_session_record(text)
-            };
-            return match record {
+            if has_repeated_key(text) {
+                return self.fail("malformed_record", start);
+            }
+            return match parse_session_record(text) {
                 Ok(record) => self.check_record_version(record, start),
                 Err(code) => self.handle_parse_error(code, start, terminated),
             };
