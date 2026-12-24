@@ -500,6 +500,8 @@ pub enum TuiEvent {
     #[doc(hidden)]
     BackgroundReplyHandoff(orca_runtime::surface::SurfaceOperationId),
     #[doc(hidden)]
+    BackgroundReplyDiscarded(orca_runtime::surface::SurfaceOperationId),
+    #[doc(hidden)]
     BackgroundReplySnapshot(orca_runtime::surface::SurfaceCursor),
     TurnStarted {
         turn: u32,

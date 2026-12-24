@@ -3852,6 +3852,13 @@ fn monitor_background_presentation(
         }
         if snapshot_operation_is_terminal(&attachment.baseline.snapshot, operation_id) {
             // It ended while nothing looked, as on a reattach after a gap.
+            discard_unsaved_background_reply(
+                operation_id,
+                &shown_replies,
+                controller,
+                event_tx,
+                cancellation,
+            );
             if let Some(ended) = projection.calls_ended_with(operation_id) {
                 let _ =
                     send_background_presentation_event(event_tx, controller, cancellation, ended);
@@ -3920,6 +3927,13 @@ fn monitor_background_presentation(
                         last_task = Some(current_task);
                     }
                     if terminal {
+                        discard_unsaved_background_reply(
+                            operation_id,
+                            &shown_replies,
+                            controller,
+                            event_tx,
+                            cancellation,
+                        );
                         // The calls of a reply that waited end with it: the
                         // runtime commits no end for them.
                         if let Some(ended) = projection.calls_ended_with(operation_id) {
@@ -3942,6 +3956,23 @@ fn monitor_background_presentation(
         if !reattach {
             return Ok(());
         }
+    }
+}
+
+fn discard_unsaved_background_reply(
+    operation: &SurfaceOperationId,
+    shown_replies: &BTreeSet<orca_runtime::surface::SurfaceItemId>,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    cancellation: &SurfacePresentationCancellation,
+) {
+    if shown_replies.is_empty() {
+        let _ = send_background_presentation_event(
+            event_tx,
+            controller,
+            cancellation,
+            TuiEvent::BackgroundReplyDiscarded(operation.clone()),
+        );
     }
 }
 

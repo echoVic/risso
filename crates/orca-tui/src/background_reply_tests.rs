@@ -1468,6 +1468,41 @@ fn replacing_handed_off_rows_in_the_view_keeps_the_readers_place() {
 }
 
 #[test]
+fn a_failed_background_turn_discards_unsaved_partial_rows() {
+    let home = crate::test_support::isolate_orca_home();
+    let mut run = config(home.path(), Vec::new());
+    let model = HeldModel::serve(&mut run);
+    let mut tui = Tui::start(run);
+    tui.send("A turn that fails.");
+    let mut request = model.next();
+    request.start_text("Partial reply discarded.\n\n");
+    tui.until("a visible partial reply", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row == "Partial reply discarded.")
+    });
+    move_the_turn_to_the_background(&mut tui);
+    request.fail_stream();
+    tui.until_event(
+        "the background terminal's unsaved reply to be discarded",
+        |event| matches!(event, TuiEvent::BackgroundReplyDiscarded(_)),
+    );
+    tui.until("the failed task in the dock", |state| {
+        the_turn_is(state, TaskStatus::Failed)
+    });
+    let saved = reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui));
+    assert!(
+        !saved.iter().any(|row| row == "Partial reply discarded."),
+        "fixture must discard the partial reply"
+    );
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages),
+        saved,
+        "the failed turn left unsaved partial text on screen"
+    );
+}
+
+#[test]
 fn a_background_plan_is_folded_into_the_reply_and_does_not_open_approval() {
     use crate::transcript_state::ChatMessage;
     let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
