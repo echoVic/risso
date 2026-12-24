@@ -770,6 +770,20 @@ fn a_linked_home_saves_results_and_deletes_them_with_their_session() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_home_below_a_system_alias_keeps_the_path_older_sessions_saved() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    crate::history::with_test_orca_home(root.path(), |home| {
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(home.starts_with("/tmp"));
+        assert_eq!(
+            super::spill::directory(&id).unwrap(),
+            home.join("session-results").join(&id).join("spill")
+        );
+    });
+}
+
 #[test]
 fn spill_deletion_can_be_retried_after_image_cleanup_fails() {
     crate::history::with_redirected_orca_home("spill-delete-retry", |home| {

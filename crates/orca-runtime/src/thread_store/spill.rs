@@ -11,8 +11,12 @@ pub(crate) fn directory(id: &str) -> Option<PathBuf> {
         std::env::current_dir().ok()?.join(home)
     };
     // The files are opened without following links, but the home may be one.
+    // `/tmp` and `/var` on macOS open as they are, and saved sessions name them.
     #[cfg(unix)]
-    let home = home.canonicalize().unwrap_or(home);
+    let home = match home.canonicalize() {
+        Ok(real) if real != Path::new("/private").join(home.strip_prefix("/").ok()?) => real,
+        _ => home,
+    };
     Some(
         home.join("session-results")
             .join(id.to_string())
