@@ -8345,6 +8345,13 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
     .unwrap();
     assert_eq!(fixture_mode, mode);
     let cwd = tempfile::tempdir().unwrap();
+    // Reopen the completed fixtures in their original workspace so a new
+    // cwd system-prompt update does not add a message after the prompt.
+    let recovery_cwd = if matches!(mode, "completed" | "completed-projected") {
+        PathBuf::from(SessionStore::new().load_session(&thread_id).unwrap().meta.cwd)
+    } else {
+        cwd.path().to_path_buf()
+    };
     let host = RuntimeHost::start().expect("start durable provider outcome recovery host");
     if mode == "approval-refused" {
         crate::background_turn::refuse_parking_for_test(&thread_id);
@@ -8356,7 +8363,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
             None,
         );
     }
-    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id));
+    let config = surface_test_config(recovery_cwd, HistoryMode::Resume(thread_id));
     let thread = if mode == "approval-mcp" {
         #[cfg(unix)]
         {
