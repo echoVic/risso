@@ -393,6 +393,56 @@ fn esc_takes_back_the_background_reply_with_its_prompt() {
 }
 
 #[test]
+fn a_rewound_snapshot_supersedes_a_late_background_reply_event() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Question to remove.");
+    finish_later_turn(&mut tui, model.next(), "Answer to remove.");
+    let control = tui.control();
+    let thread = control.runtime_thread().unwrap();
+    assert!(thread.backtrack_last_user().unwrap().is_some());
+    request.say(BACKGROUND_ANSWER, 150);
+    // Hold back its presentation event while the rewind reads the new snapshot.
+    let actions = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (snapshot, reply) = loop {
+        let snapshot = actions.read_snapshot().unwrap();
+        if let Some(reply) = crate::surface_projection::background_replies(&snapshot, None).pop() {
+            break (snapshot, reply);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background reply must reach the surface"
+        );
+        std::thread::yield_now();
+    };
+    let (_, conversation) = crate::hosted_session::hosted_projection_batch_from_snapshot(
+        &thread,
+        &snapshot,
+        crate::hosted_session::HistoryTarget::Conversation,
+    );
+    tui.state
+        .update(conversation.into_rewound_event(snapshot.cursor));
+    let count = |state: &AppState| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .filter(|text| text.as_str() == BACKGROUND_ANSWER)
+            .count()
+    };
+    assert_eq!(
+        count(&tui.state),
+        1,
+        "the rewind already rendered the background reply"
+    );
+    tui.state
+        .update(TuiEvent::BackgroundReplyLanded(Box::new(reply)));
+    assert_eq!(
+        count(&tui.state),
+        1,
+        "the delayed event must not render the reply twice"
+    );
+}
+
+#[test]
 fn esc_takes_back_the_background_reply_that_landed_during_the_later_turn() {
     cut_background_reply(ReplyRewind::Esc, Some(true));
 }

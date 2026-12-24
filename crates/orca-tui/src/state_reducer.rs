@@ -760,10 +760,14 @@ impl AppState {
                 plan,
             } => self.show_reprojected_conversation(agent_lines, messages, plan),
             TuiEvent::ConversationRewound {
+                cursor,
                 agent_lines,
                 messages,
                 plan,
-            } => self.show_rewound_conversation(agent_lines, messages, plan),
+            } => {
+                self.transcript.background_reply_snapshot = Some(cursor);
+                self.show_rewound_conversation(agent_lines, messages, plan);
+            }
             TuiEvent::TurnStarted { started_at_ms, .. } => {
                 self.begin_main_turn_usage(started_at_ms);
                 self.invalidate_recap();

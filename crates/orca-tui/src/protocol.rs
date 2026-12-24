@@ -685,6 +685,7 @@ pub enum TuiEvent {
     /// The conversation a rewind or Esc kept, read again from the surface
     /// after the runtime removed the turns it cut.
     ConversationRewound {
+        cursor: orca_runtime::surface::SurfaceCursor,
         agent_lines: crate::subagent_lines::AnnouncedAgentLines,
         messages: Vec<ChatMessage>,
         plan: Option<(Option<String>, Vec<PlanItem>)>,

@@ -280,7 +280,7 @@ fn read_rewound_conversation(
             thread,
             crate::hosted_session::HistoryTarget::Conversation,
         )
-        .map(|(_, conversation)| conversation.into_rewound_event())
+        .map(|(projection, conversation)| conversation.into_rewound_event(projection.cursor))
         .map_err(|error| {
             format!("the conversation could not be read again after the rewind: {error}")
         }),
