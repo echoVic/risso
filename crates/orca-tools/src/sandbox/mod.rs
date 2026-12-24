@@ -19,13 +19,18 @@ fn linux_sensitive_denied_roots_in(
             ]
         })
         .unwrap_or_default();
-    if let Some(config_dir) = config_dir
-        && !roots.contains(&config_dir)
-    {
-        roots.push(config_dir);
+    roots.extend(config_dir);
+    // The other roots of a policy are real paths too, and bubblewrap cannot
+    // mount over a path that goes through a link (a home that is one).
+    let mut real = Vec::new();
+    for root in roots {
+        if let Ok(root) = root.canonicalize()
+            && !real.contains(&root)
+        {
+            real.push(root);
+        }
     }
-    roots.retain(|path| path.exists());
-    roots
+    real
 }
 
 #[cfg(test)]
@@ -38,9 +43,11 @@ fn linux_sensitive_roots_include_both_product_homes_and_the_override() {
         .map(|name| {
             let path = account.path().join(name);
             std::fs::create_dir(&path).unwrap();
-            path
+            path.canonicalize().unwrap()
         })
-        .chain(std::iter::once(override_home.path().to_path_buf()))
+        .chain(std::iter::once(
+            override_home.path().canonicalize().unwrap(),
+        ))
         .collect();
     assert_eq!(
         linux_sensitive_denied_roots_in(
@@ -48,6 +55,23 @@ fn linux_sensitive_roots_include_both_product_homes_and_the_override() {
             Some(override_home.path().to_path_buf())
         ),
         expected
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn linux_sensitive_roots_of_a_linked_home_name_the_real_directories() {
+    let parent = tempfile::tempdir().unwrap();
+    let real = parent.path().canonicalize().unwrap().join("real-home");
+    std::fs::create_dir_all(real.join(".ssh")).unwrap();
+    std::fs::create_dir(real.join(".risso")).unwrap();
+    let linked = parent.path().join("home");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+
+    // bubblewrap cannot mount over a path that goes through a link.
+    assert_eq!(
+        linux_sensitive_denied_roots_in(Some(&linked), Some(linked.join(".risso"))),
+        [real.join(".ssh"), real.join(".risso")]
     );
 }
 
@@ -59,6 +83,7 @@ fn merge_backup_credentials_remain_under_the_denied_risso_home() {
     let backup_auth = home.join("merge-backups/20261207-120000/auth.json");
     std::fs::create_dir_all(backup_auth.parent().unwrap()).unwrap();
     std::fs::write(&backup_auth, b"secret").unwrap();
+    let backup_auth = backup_auth.canonicalize().unwrap();
     let denied = linux_sensitive_denied_roots_in(Some(account.path()), None);
     assert!(denied.iter().any(|root| backup_auth.starts_with(root)));
 }
