@@ -12262,11 +12262,11 @@ fn bootstrap_recorded_surface(
     let ledger = surface::JsonlSurfaceCommitLedger::new(path, snapshot.cursor.clone());
     // Archive moves and older compressed resumes can leave the epoch sidecar
     // behind. Keep the acquired lock and fence the epochs in the transcript.
-    let recorded_epoch = ledger.latest_recorded_owner_epoch().map_err(|error| {
-        RuntimeHostError::ThreadStartFailed {
+    let recorded_epoch = ledger
+        .latest_recorded_owner_epoch(owner_lease.owner_epoch())
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: format!("failed to recover typed runtime surface: {error:?}"),
-        }
-    })?;
+        })?;
     owner_lease
         .advance_past_recorded_epoch(recorded_epoch)
         .map_err(|error| RuntimeHostError::ThreadStartFailed {

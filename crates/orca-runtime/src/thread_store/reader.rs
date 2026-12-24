@@ -105,29 +105,39 @@ pub(crate) fn iter_records(path: &Path, images: HydrateImages) -> io::Result<Ses
 }
 
 fn has_repeated_key(text: &str) -> bool {
+    repeated_keys(text).is_some()
+}
+
+fn repeated_keys(text: &str) -> Option<bool> {
     struct RepeatedKey;
 
     impl<'de> Visitor<'de> for RepeatedKey {
-        type Value = bool;
+        type Value = (bool, bool);
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a session record object")
         }
 
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut keys = HashSet::new();
             let mut repeated = false;
+            let mut repeated_type = false;
             while let Some(key) = map.next_key::<String>()? {
-                repeated |= !keys.insert(key);
+                let is_type = key == "type";
+                if !keys.insert(key) {
+                    repeated = true;
+                    repeated_type |= is_type;
+                }
                 map.next_value::<IgnoredAny>()?;
             }
-            Ok(repeated)
+            Ok((repeated, repeated_type))
         }
     }
 
     serde_json::Deserializer::from_str(text)
         .deserialize_map(RepeatedKey)
-        .unwrap_or(false)
+        .ok()
+        .and_then(|(repeated, repeated_type)| repeated.then_some(repeated_type))
 }
 
 /// Raw search matches have not passed through the transcript iterator.
@@ -470,7 +480,15 @@ impl Iterator for SessionRecords {
                 }
                 Err(_) => return self.fail("invalid_utf8", start),
             };
-            if has_repeated_key(text) {
+            if let Some(repeated_type) = repeated_keys(text) {
+                if !repeated_type
+                    && serde_json::from_str::<serde_json::Value>(text)
+                        .is_ok_and(|record| record["type"] == "runtime.surface_commit.prepared")
+                {
+                    return Some(Ok(SessionRecord::MalformedSurfacePrepare(std::mem::take(
+                        &mut self.line,
+                    ))));
+                }
                 return self.fail("malformed_record", start);
             }
             return match parse_session_record(text) {

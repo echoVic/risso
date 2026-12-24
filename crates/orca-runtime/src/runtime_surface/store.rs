@@ -3628,15 +3628,23 @@ impl JsonlSurfaceCommitLedger {
         }
     }
 
-    pub(crate) fn latest_recorded_owner_epoch(&self) -> Result<u64, SurfaceLedgerError> {
+    pub(crate) fn latest_recorded_owner_epoch(
+        &self,
+        acquired_epoch: u64,
+    ) -> Result<u64, SurfaceLedgerError> {
         let index = self.commit_index.as_ref().map_err(Clone::clone)?;
         Ok(index
             .ordered
             .iter()
+            // A prepare ahead of the acquired fence has not passed recovery
+            // validation and cannot advance the durable owner epoch.
             .filter_map(|entry| match entry.header.commit_class {
                 CommitClass::Recorded {
                     thread_owner_epoch, ..
-                } => Some(thread_owner_epoch.get()),
+                } if entry.committed || thread_owner_epoch.get() <= acquired_epoch => {
+                    Some(thread_owner_epoch.get())
+                }
+                CommitClass::Recorded { .. } => None,
                 CommitClass::Ephemeral { .. } => None,
             })
             .max()
