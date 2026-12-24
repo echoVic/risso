@@ -271,6 +271,37 @@ fn background_answer_is_visible(state: &AppState) -> bool {
         .any(|row| row == BACKGROUND_ANSWER)
 }
 
+fn complete_background_operation(
+    thread: &orca_runtime::runtime_host::RuntimeThreadHandle,
+    request: HeldRequest,
+) {
+    use orca_runtime::surface::{
+        AttachResult, FreshAttachRequest, SurfaceAttachmentRole, SurfaceCapability,
+        SurfaceRequestId, WaitOperationTerminalResult,
+    };
+
+    let surface = thread.surface();
+    let AttachResult::FreshAttached { attachment } = surface.attach_fresh(FreshAttachRequest {
+        request_id: SurfaceRequestId::new(),
+        role: SurfaceAttachmentRole::Tui,
+        requested_capabilities: [SurfaceCapability::ReadSnapshot].into(),
+        interaction_capabilities: Default::default(),
+    }) else {
+        panic!("expected a surface attachment for the background operation");
+    };
+    let operation = attachment.baseline.snapshot.background_operations[0]
+        .operation_id
+        .clone();
+    request.say(BACKGROUND_ANSWER, 150);
+    assert!(matches!(
+        attachment
+            .client
+            .wait_operation_terminal(SurfaceRequestId::new(), operation)
+            .unwrap(),
+        WaitOperationTerminalResult::Terminal { .. }
+    ));
+}
+
 #[derive(Clone, Copy)]
 enum ReplyRewind {
     Esc,
@@ -451,7 +482,8 @@ fn a_fork_keeps_the_background_reply_once_and_uses_its_context() {
     let (home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
     tui.send("Later question.");
     finish_later_turn(&mut tui, model.next(), LATER_ANSWER);
-    background.say(BACKGROUND_ANSWER, 150);
+    let thread = tui.control().runtime_thread().unwrap();
+    complete_background_operation(&thread, background);
     tui.until("the background reply", background_answer_is_visible);
     let shown = reply_rows(&tui.state.transcript.messages);
     let parent = session_of(&tui);
@@ -495,24 +527,20 @@ fn compact_keeps_the_rows_and_sends_the_compacted_background_reply() {
         a_first_turn_in_the_background_with(ApprovalMode::Suggest, |config| {
             config.model_runtime.soft_compact_token_limit = Some(20_000)
         });
+    tui.send("Later question.");
+    let later = model.next();
     background.say(BACKGROUND_ANSWER, 150);
     tui.until("the background reply", background_answer_is_visible);
-    tui.send("Later question.");
     let long_reply = format!("{LATER_ANSWER} {}", "and more words ".repeat(6_000));
-    finish_later_turn(&mut tui, model.next(), &long_reply);
+    finish_later_turn(&mut tui, later, &long_reply);
+    tui.until("the background reply to be saved", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
     let shown = reply_rows(&tui.state.transcript.messages);
     tui.command("/compact");
     let summary = model.next();
-    assert!(
-        summary.body["messages"]
-            .to_string()
-            .contains(BACKGROUND_ANSWER)
-    );
-    finish_later_turn(
-        &mut tui,
-        summary,
-        "An earlier background answer was discussed.",
-    );
+    assert!(summary.body["messages"].to_string().contains(LATER_ANSWER));
+    finish_later_turn(&mut tui, summary, "An earlier question was discussed.");
     assert_eq!(reply_rows(&tui.state.transcript.messages), shown);
     assert_eq!(
         reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
@@ -520,21 +548,131 @@ fn compact_keeps_the_rows_and_sends_the_compacted_background_reply() {
     );
     tui.send("Next question.");
     let next = model.next();
-    let messages = next.body["messages"].to_string();
-    assert!(messages.contains("An earlier background answer was discussed."));
-    assert!(!messages.contains(BACKGROUND_ANSWER));
+    assert_compacted_messages(&next.body, &long_reply);
     finish_later_turn(&mut tui, next, "Next answer.");
     let session = session_of(&tui);
     let shown = reply_rows(&tui.state.transcript.messages);
     tui.quit();
     drop(model);
+    let (model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |config| {
+        config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    });
+    tui.until_event("the compacted conversation on reopen", |event| {
+        matches!(event, TuiEvent::HistoryLoaded { .. })
+    });
+    assert_eq!(reply_rows(&tui.state.transcript.messages), shown);
+    tui.send("Question after reopen.");
+    let next = model.next();
+    assert_compacted_messages(&next.body, &long_reply);
+    finish_later_turn(&mut tui, next, "Reopened answer.");
+}
+
+fn assert_compacted_messages(body: &serde_json::Value, long_reply: &str) {
+    let messages = body["messages"].as_array().unwrap();
+    assert!(
+        messages.iter().any(|message| message["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("An earlier question was discussed."))),
+        "next request did not use the summary"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message["content"] == long_reply)
+    );
+    assert!(messages.windows(2).any(|pair| {
+        pair[0]["content"] == REPLY_CONTEXT && pair[1]["content"] == BACKGROUND_ANSWER
+    }));
+}
+
+#[test]
+fn two_background_replies_to_the_same_first_line_each_get_their_own_context() {
+    let (_home, model, first, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Look at the files.\nSecond request.");
+    let second = model.next();
+    move_the_turn_to_the_background(&mut tui);
+    tui.until("both turns to move to the background", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .filter(|task| task.is_backgrounded)
+            .count()
+            == 2
+    });
+    tui.send("Later question.");
+    let later = model.next();
+    first.say(BACKGROUND_ANSWER, 150);
+    tui.until("the first background answer", background_answer_is_visible);
+    second.say("Second background answer.", 150);
+    tui.until("the second background answer", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row == "Second background answer.")
+    });
+    finish_later_turn(&mut tui, later, LATER_ANSWER);
+    let shown = reply_rows(&tui.state.transcript.messages);
     assert_eq!(
-        reply_rows(&crate::rewound_rows_tests::reopened_rows(
-            home.path(),
-            session
-        )),
+        shown
+            .iter()
+            .filter(|row| row.as_str() == REPLY_RULE)
+            .count(),
+        2
+    );
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
         shown
     );
+    tui.send("Next question.");
+    let next = model.next();
+    let messages = next.body["messages"].as_array().unwrap();
+    let replies: Vec<_> = messages
+        .windows(2)
+        .filter(|pair| pair[0]["content"] == REPLY_CONTEXT)
+        .map(|pair| pair[1]["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(replies, [BACKGROUND_ANSWER, "Second background answer."]);
+    finish_later_turn(&mut tui, next, "Next answer.");
+}
+
+#[test]
+fn a_background_reply_that_arrives_in_the_side_conversation_appears_once_on_return() {
+    let (_home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let main = tui
+        .control()
+        .runtime_thread()
+        .expect("the main conversation");
+    tui.command("/side");
+    tui.until("the side conversation", |state| {
+        state.side_conversation_active()
+    });
+    tui.until_event("the side runtime", |event| {
+        matches!(event, TuiEvent::MentionRuntimeReady(_))
+    });
+    complete_background_operation(&main, background);
+    assert!(!background_answer_is_visible(&tui.state));
+    tui.state
+        .event_tx
+        .send(UserAction::ToggleSideConversation)
+        .unwrap();
+    tui.until("the main conversation and its background reply", |state| {
+        !state.side_conversation_active() && background_answer_is_visible(state)
+    });
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages),
+        ["Look at the files.", BACKGROUND_ANSWER]
+    );
+    tui.send("Next question.");
+    let next = model.next();
+    assert_eq!(
+        next.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["content"] == BACKGROUND_ANSWER)
+            .count(),
+        1
+    );
+    finish_later_turn(&mut tui, next, "Next answer.");
 }
 
 #[test]
@@ -687,6 +825,34 @@ fn a_cut_short_background_reply_reaches_the_screen_and_the_next_request() {
             .any(|m| m["role"] == "assistant" && m["content"] == BACKGROUND_ANSWER)
     );
     next.say("Next answer.", 150);
+}
+
+#[test]
+fn a_background_reply_keeps_its_text_when_the_provider_spend_exhausts_the_budget() {
+    let (_home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, |config| {
+            config.budget.max_cost_usd_micros = Some(1)
+        });
+    request.say(BACKGROUND_ANSWER, 10_000);
+    tui.until("the text and stopped task", |state| {
+        background_answer_is_visible(state) && the_turn_is(state, TaskStatus::Stopped)
+    });
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages),
+        ["Look at the files.", BACKGROUND_ANSWER]
+    );
+    tui.send("Next question.");
+    let next = model.next();
+    assert_eq!(
+        next.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["content"] == BACKGROUND_ANSWER)
+            .count(),
+        1
+    );
+    finish_later_turn(&mut tui, next, "Next answer.");
 }
 
 #[test]
@@ -1771,7 +1937,31 @@ fn allowing_a_parked_call_says_nothing_about_the_background() {
     tui.until("the turn to end", |state| {
         the_turn_is(state, TaskStatus::Completed)
     });
-    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    tui.until("the approved turn's answer", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row == "Done.")
+    });
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages)
+            .iter()
+            .filter(|row| row.as_str() == "Done.")
+            .count(),
+        1
+    );
+    tui.send("Next question.");
+    let next = model.next();
+    each_call_has_one_result(&next.body, &["call-1"]);
+    assert_eq!(
+        next.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["content"] == "Done.")
+            .count(),
+        1
+    );
+    finish_later_turn(&mut tui, next, "Next answer.");
     let said = notices(&tui.state);
     assert!(
         !said
