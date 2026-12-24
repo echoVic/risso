@@ -52,6 +52,8 @@ use super::projection::{
 };
 use super::reducer::{canonical_batch_digest, preflight_batch};
 use crate::thread_store::JsonlThreadStore;
+use orca_core::external_content::ExternalSource;
+use orca_core::tool_types::ToolResult;
 use orca_platform::PlatformError;
 use orca_platform::fs::ExclusiveFileLock;
 use orca_platform::fs::{AtomicWritePolicy, atomic_write};
@@ -318,7 +320,7 @@ impl RuntimeSurfaceCommitLedger {
     pub(crate) fn set_prepared_tool_history(
         &mut self,
         batch: &SurfaceCommitBatch,
-        history: Vec<(SurfaceToolCallId, String)>,
+        history: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
     ) {
         if let Self::Recorded(ledger) = self {
             ledger.prepared_tool_history = (!history.is_empty()).then(|| PreparedToolHistory {
@@ -1910,9 +1912,117 @@ struct StoredSurfaceEventEnvelopeV1 {
     // Keep this outside the event so older readers compute the same digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cut_short: Option<orca_core::conversation::CutShort>,
-    // Model text is private to the transcript and outside the surface digest.
+    // History metadata stays outside the surface digest and client events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    external_tool_history: Option<String>,
+    external_tool_history: Option<StoredExternalToolHistory>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StoredExternalToolHistory {
+    Source {
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span: Option<Range<usize>>,
+    },
+    // Round 4 saved the marked result as a string. Keep reading those files.
+    Legacy(String),
+}
+
+impl StoredExternalToolHistory {
+    pub(crate) fn for_result(result: &ToolResult, saved: &str) -> Option<Self> {
+        use crate::agent_common::tool_external_span;
+        use crate::thread_store::redact_sensitive_text;
+
+        let source = result.external.as_ref()?.label().to_owned();
+        let text = result.output_preview().or(result.error.as_deref())?;
+        let span = tool_external_span(text, result.external_span.clone()).and_then(|span| {
+            if span == (0..text.len()) {
+                return None;
+            }
+            if saved.starts_with(text) {
+                return Some(span);
+            }
+            // The stored span is in redacted bytes. If redaction changed the
+            // framing across a span boundary, mark the entire saved text.
+            let before = redact_sensitive_text(&text[..span.start]);
+            let external = redact_sensitive_text(&text[span.clone()]);
+            let after = redact_sensitive_text(&text[span.end..]);
+            saved
+                .strip_prefix(&before)
+                .and_then(|rest| rest.strip_prefix(&external))
+                .filter(|rest| rest.starts_with(&after))
+                .map(|_| before.len()..before.len() + external.len())
+        });
+        Some(Self::Source { source, span })
+    }
+
+    pub(crate) fn into_model_text(self, text: &str, is_error: bool) -> String {
+        match self {
+            Self::Source { source, span } => {
+                let source = ExternalSource::from_saved_label(&source);
+                let marked = crate::agent_common::mark_external_tool_text(&source, text, span);
+                if is_error {
+                    crate::agent_common::format_tool_error_for_model(marked)
+                } else {
+                    marked
+                }
+            }
+            Self::Legacy(text) => text,
+        }
+    }
+}
+
+#[cfg(test)]
+mod external_tool_history_tests {
+    use super::*;
+    use crate::agent_common::format_tool_result_for_model;
+    use orca_core::approval_types::ActionKind;
+    use orca_core::external_content::{marked_sources, outside_marked_blocks, unmark};
+    use orca_core::tool_types::{ToolName, ToolRequest};
+
+    #[test]
+    fn recovered_external_errors_keep_the_prefix_and_span() {
+        let request = ToolRequest {
+            id: "read".into(),
+            name: ToolName::ReadMcpResource,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let source = ExternalSource::new("read_mcp_resource", Some("memo://example"));
+        let external = "the server said 世界";
+        let error = format!("warning: risky\n{external}\ntry again");
+        for span in [None, Some(15..15 + external.len())] {
+            let result = match span.clone() {
+                Some(span) => ToolResult::failed(&request, &error, None)
+                    .with_external_span(source.clone(), span),
+                None => ToolResult::failed(&request, &error, None).with_external(source.clone()),
+            };
+            let history = StoredExternalToolHistory::for_result(&result, &error).unwrap();
+            let saved = serde_json::to_value(history).unwrap();
+            assert_eq!(saved["source"], source.label());
+            assert_eq!(saved["span"], serde_json::json!(span));
+            let history: StoredExternalToolHistory = serde_json::from_value(saved).unwrap();
+            let recovered = history.into_model_text(&error, true);
+            let live = format_tool_result_for_model(&result);
+            assert_eq!(unmark(&recovered), unmark(&live));
+            assert_eq!(
+                outside_marked_blocks(&recovered),
+                outside_marked_blocks(&live)
+            );
+            assert_eq!(marked_sources(&recovered), [source.clone()]);
+        }
+    }
+
+    #[test]
+    fn round_four_marked_results_still_decode() {
+        let source = ExternalSource::new("read_mcp_resource", None);
+        let marked = orca_core::external_content::mark(&source, "saved result");
+        let history: StoredExternalToolHistory =
+            serde_json::from_value(serde_json::json!(marked)).unwrap();
+        assert_eq!(history.into_model_text("saved result", false), marked);
+    }
 }
 
 impl StoredSurfaceEventEnvelopeV1 {
@@ -1956,17 +2066,23 @@ pub(crate) struct StoredSurfaceCommitBatchV1 {
 }
 
 impl StoredSurfaceCommitBatchV1 {
-    fn add_external_tool_history(&mut self, history: &[(SurfaceToolCallId, String)]) {
+    fn add_external_tool_history(
+        &mut self,
+        history: &[(SurfaceToolCallId, StoredExternalToolHistory)],
+    ) {
         for event in &mut self.events {
             if let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
-                && let Some((_, text)) = history.iter().find(|(id, _)| *id == result.tool_call_id)
+                && let Some((_, provenance)) =
+                    history.iter().find(|(id, _)| *id == result.tool_call_id)
             {
-                event.external_tool_history = Some(text.clone());
+                event.external_tool_history = Some(provenance.clone());
             }
         }
     }
 
-    fn take_external_tool_history(&mut self) -> Vec<(SurfaceToolCallId, String)> {
+    fn take_external_tool_history(
+        &mut self,
+    ) -> Vec<(SurfaceToolCallId, StoredExternalToolHistory)> {
         self.events
             .iter_mut()
             .filter_map(|event| {
@@ -3084,14 +3200,14 @@ pub struct JsonlSurfaceCommitLedger {
 
 struct PreparedToolHistory {
     commit_id: SurfaceCommitId,
-    results: Vec<(SurfaceToolCallId, String)>,
+    results: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
 }
 
 pub(crate) struct PositionedSurfaceBatch {
     pub(crate) committed: bool,
     pub(crate) batch: SurfaceCommitBatch,
     pub(crate) offset: u64,
-    pub(crate) tool_history: Vec<(SurfaceToolCallId, String)>,
+    pub(crate) tool_history: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
 }
 
 #[derive(Clone)]

@@ -287,6 +287,6 @@ pub use store::{
     SurfaceBatchReceipt, SurfaceCommitLedger, SurfaceLedgerError, reconcile_finalize_intent,
 };
 pub(crate) use store::{
-    RuntimeSurfaceCommitLedger, StoredShutdownBarrierRecordV1, StoredSurfaceCommitBatchV1,
-    saved_tool_diffs,
+    RuntimeSurfaceCommitLedger, StoredExternalToolHistory, StoredShutdownBarrierRecordV1,
+    StoredSurfaceCommitBatchV1, saved_tool_diffs,
 };

@@ -2260,7 +2260,13 @@ fn recovered_tool_completion_keeps_its_external_read() {
     )));
     host.shutdown().unwrap();
     let whole = fs::read(&path).unwrap();
-    fs::write(&path, foreground_history_cut(&whole, "Tool", "Completed")).unwrap();
+    let cut = foreground_history_cut(&whole, "Tool", "Completed");
+    let (_, _, prepare) = crash_record_lines(cut).last().unwrap();
+    let history = prepare["batch"]["events"].as_array().unwrap().iter()
+        .find_map(|event| event.get("external_tool_history")).unwrap();
+    assert_eq!(history, &serde_json::json!({"source": source.label()}),
+        "the prepare should save external provenance without a copy of the result");
+    fs::write(&path, cut).unwrap();
     for _ in 0..2 {
         let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
         let snapshot = thread.snapshot().unwrap();

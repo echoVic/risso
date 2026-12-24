@@ -9137,9 +9137,11 @@ fn reconcile_foreground_history_on_start(
                                 && &tool.request.turn_id == turn_id
                         })
                         .and_then(|tool| tool.result.as_ref());
-                    let Some(terminal) =
-                        result.and_then(|result| foreground_surface_tool_terminal(result).ok())
-                    else {
+                    let Some((result, terminal)) = result.and_then(|result| {
+                        foreground_surface_tool_terminal(result)
+                            .ok()
+                            .map(|terminal| (result, terminal))
+                    }) else {
                         tracing::warn!(
                             kind = "tool_result",
                             "Could not restore a foreground history item"
@@ -9156,7 +9158,12 @@ fn reconcile_foreground_history_on_start(
                                 .position(|(call, _)| call == tool_call_id)
                                 .map_or_else(
                                     || content.as_str().to_owned(),
-                                    |index| tool_history.swap_remove(index).1,
+                                    |index| {
+                                        tool_history.swap_remove(index).1.into_model_text(
+                                            content.as_str(),
+                                            result.output.is_none() && result.error.is_some(),
+                                        )
+                                    },
                                 ),
                             images: Vec::new(),
                             terminal: Some(terminal),

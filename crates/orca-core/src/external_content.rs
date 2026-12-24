@@ -16,7 +16,7 @@
 /// Where a tool result's text came from, when it came from outside the
 /// workspace: the tool and, where there is one, the URL or MCP server.
 ///
-/// It is decided when the result is made and is never serialized.
+/// It is decided when the result is made. The transcript can save its label.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternalSource {
     label: String,
@@ -46,6 +46,22 @@ impl ExternalSource {
     /// name it, such as `web_fetch https://example.com/page`.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Restore a saved label without applying the display limit to its
+    /// already escaped text again.
+    pub fn from_saved_label(label: &str) -> Self {
+        let without_redactions = label.replace("<redacted>", "");
+        if label.len() <= LABEL_MAX_CHARS * "<redacted>".len() + '…'.len_utf8()
+            && !without_redactions.contains(['"', '<', '>'])
+            && !label.chars().any(char::is_control)
+        {
+            Self {
+                label: crate::redaction::redact_sensitive_text(label),
+            }
+        } else {
+            Self::new(label, None)
+        }
     }
 }
 

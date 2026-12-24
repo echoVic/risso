@@ -2506,7 +2506,17 @@ impl ThreadActor {
             source,
             invocation_started,
         };
-        let output = result.output_preview().map(surface_persisted_display_text);
+        let output = if result.external.is_some() {
+            result.output.as_deref().map(|output| {
+                surface_persisted_display_text(&crate::agent_common::render_tool_output(
+                    result,
+                    output,
+                    str::to_owned,
+                ))
+            })
+        } else {
+            result.output_preview().map(surface_persisted_display_text)
+        };
         let error = result.error.as_deref().map(surface_persisted_display_text);
         let content = output
             .clone()
@@ -2612,13 +2622,10 @@ impl ThreadActor {
             }
             let (completed, content) =
                 Self::surface_completed_tool_result(tool, result, &snapshot.thread.cwd)?;
-            if result.external.is_some() {
-                external_history.push((
-                    tool_call_id.clone(),
-                    crate::thread_store::redact_sensitive_text(
-                        &crate::agent_common::format_tool_result_for_model(result),
-                    ),
-                ));
+            if let Some(provenance) =
+                surface::StoredExternalToolHistory::for_result(result, content.as_str())
+            {
+                external_history.push((tool_call_id.clone(), provenance));
             }
             let terminal = completed.terminal.clone();
             // What the tool wrote while it ran is recorded with its result,

@@ -472,50 +472,65 @@ Do not call update_goal unless the goal is complete or the strict blocked audit 
     )
 }
 
+pub(crate) fn tool_external_span(
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> Option<std::ops::Range<usize>> {
+    span.map(|span| span.start..span.end.min(text.len()))
+        .filter(|span| text.get(span.clone()).is_some())
+}
+
+pub(crate) fn mark_external_tool_text(
+    source: &orca_core::external_content::ExternalSource,
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> String {
+    use orca_core::external_content::mark;
+
+    match tool_external_span(text, span) {
+        Some(span) => format!(
+            "{}{}{}",
+            &text[..span.start],
+            mark(source, &text[span.clone()]),
+            &text[span.end..]
+        ),
+        None => mark(source, text),
+    }
+}
+
+pub(crate) fn render_tool_output(
+    result: &ToolResult,
+    output: &str,
+    render_text: impl FnOnce(&str) -> String,
+) -> String {
+    if let Some(spill) = result
+        .spill
+        .as_ref()
+        .filter(|spill| spill.matches_call(&result.id))
+    {
+        spill.render(&render_text(spill.preview(output)))
+    } else if result.truncated {
+        format!("{}\n[output truncated]", render_text(output))
+    } else {
+        render_text(output)
+    }
+}
+
+pub(crate) fn format_tool_error_for_model(error: String) -> String {
+    format!("ERROR: {error}")
+}
+
 pub fn format_tool_result_for_model(result: &ToolResult) -> String {
     // Text from outside the workspace is marked as data. Risso's own framing
     // (the error prefix, the truncation and spill notes) stays outside the
     // marker, so the model can tell the two apart.
     let mark = |text: &str| match &result.external {
-        Some(source) => {
-            // Only the span came from outside, when Risso wrote the rest; a
-            // span the text no longer holds marks all of it.
-            let span = result
-                .external_span
-                .clone()
-                .map(|span| span.start..span.end.min(text.len()))
-                .filter(|span| {
-                    span.start <= span.end
-                        && text.is_char_boundary(span.start)
-                        && text.is_char_boundary(span.end)
-                });
-            match span {
-                Some(span) => format!(
-                    "{}{}{}",
-                    &text[..span.start],
-                    orca_core::external_content::mark(source, &text[span.clone()]),
-                    &text[span.end..]
-                ),
-                None => orca_core::external_content::mark(source, text),
-            }
-        }
+        Some(source) => mark_external_tool_text(source, text, result.external_span.clone()),
         None => text.to_owned(),
     };
     match (&result.output, &result.error) {
-        (Some(output), _) => {
-            if let Some(spill) = result
-                .spill
-                .as_ref()
-                .filter(|spill| spill.matches_call(&result.id))
-            {
-                spill.render(&mark(spill.preview(output)))
-            } else if result.truncated {
-                format!("{}\n[output truncated]", mark(output))
-            } else {
-                mark(output)
-            }
-        }
-        (_, Some(error)) => format!("ERROR: {}", mark(error)),
+        (Some(output), _) => render_tool_output(result, output, mark),
+        (_, Some(error)) => format_tool_error_for_model(mark(error)),
         _ => "(no output)".to_string(),
     }
 }
