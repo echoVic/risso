@@ -93,6 +93,24 @@ impl SessionScan {
 }
 
 #[cfg(test)]
+static PREPARE_SYNC_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static PREPARE_ROLLBACK_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn fail_prepare_sync_and_rollback(path: PathBuf) {
+    PREPARE_SYNC_FAILURES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .insert(path.clone());
+    PREPARE_ROLLBACK_FAILURES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .insert(path);
+}
+#[cfg(test)]
 static MANUAL_COMPACTION_SNAPSHOT_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
 static MANUAL_COMPACTION_SNAPSHOT_POST_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> =
@@ -274,6 +292,24 @@ fn append_record(path: &Path, record: &SessionRecord) -> io::Result<bool> {
     Ok(true)
 }
 
+#[derive(Debug)]
+pub(crate) struct CommitAppendRollbackError {
+    write: io::Error,
+    rollback: io::Error,
+}
+
+impl std::fmt::Display for CommitAppendRollbackError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}. Could not roll back the commit append. {}",
+            self.write, self.rollback
+        )
+    }
+}
+
+impl std::error::Error for CommitAppendRollbackError {}
+
 pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -287,32 +323,59 @@ pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::R
         .truncate(false)
         .open(path)?;
     repair_incomplete_final_record(&mut file)?;
-    if matches!(record, SessionRecord::SurfaceCommitCommitted { .. }) {
+    let sync = |file: &mut File| {
+        file.flush()?;
+        #[cfg(test)]
+        if matches!(record, SessionRecord::SurfaceCommitPrepared { .. })
+            && PREPARE_SYNC_FAILURES
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .remove(path)
+        {
+            return Err(io::Error::other("injected prepare sync failure"));
+        }
+        file.sync_data()
+    };
+    if matches!(
+        record,
+        SessionRecord::SurfaceCommitPrepared { .. } | SessionRecord::SurfaceCommitCommitted { .. }
+    ) {
         let append_offset = file.stream_position()?;
-        if let Err(error) = append_and_sync(&mut file, &line) {
-            // A write can leave part of the receipt, and a failed sync can
-            // leave the whole receipt. Keep the prepared record retryable.
-            if let Err(rollback_error) = file.set_len(append_offset).and_then(|()| file.sync_data())
+        if let Err(error) = file.write_all(&line).and_then(|()| sync(&mut file)) {
+            // A failed sync can leave a whole record that the ledger never indexed.
+            let rollback = || file.set_len(append_offset).and_then(|()| file.sync_data());
+            #[cfg(test)]
+            let result = if PREPARE_ROLLBACK_FAILURES
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .remove(path)
             {
+                Err(io::Error::other("injected prepare rollback failure"))
+            } else {
+                rollback()
+            };
+            #[cfg(not(test))]
+            let result = rollback();
+            if let Err(rollback) = result {
                 return Err(io::Error::new(
                     error.kind(),
-                    format!("{error}. Could not roll back the checkpoint append. {rollback_error}"),
+                    CommitAppendRollbackError {
+                        write: error,
+                        rollback,
+                    },
                 ));
             }
             return Err(error);
         }
     } else {
-        append_and_sync(&mut file, &line)?;
+        file.write_all(&line)?;
+        sync(&mut file)?;
     }
     #[cfg(not(test))]
     let _ = session_index::touch_path(path);
     Ok(())
-}
-
-fn append_and_sync(file: &mut File, line: &[u8]) -> io::Result<()> {
-    file.write_all(line)?;
-    file.flush()?;
-    file.sync_data()
 }
 
 /// Remove a verified JSONL record while the caller holds the append lock.
@@ -3702,6 +3765,31 @@ fn append_usage_baseline(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_prepare_sync_leaves_no_unindexed_record() {
+        let (_dir, path, _writer) = new_transcript();
+        let prefix = fs::read(&path).unwrap();
+        PREPARE_SYNC_FAILURES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .insert(path.clone());
+        let prepare = SessionRecord::SurfaceCommitPrepared {
+            commit_id: uuid::Uuid::now_v7().to_string(),
+            event_count: 1,
+            batch_digest: vec![0; 32],
+            cursor_before: 0,
+            cursor_after: 1,
+            durable_revision: 2,
+            batch: None,
+        };
+        let error = write_durable_record(&path, &prepare).unwrap_err();
+        assert_eq!(error.to_string(), "injected prepare sync failure");
+        assert!(
+            fs::read(&path).unwrap() == prefix,
+            "the failed prepare remained in the transcript"
+        );
+    }
     use crate::alarms::Alarm;
     use orca_core::approval_rules::PermissionRules;
     use orca_core::event_schema::{EVENT_SCHEMA_VERSION, EventType};

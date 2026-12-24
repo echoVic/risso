@@ -71,10 +71,11 @@ pub(crate) use writer::{
     read_transcript_until_effective, saved_as, stored_session_health_error_details,
     truncate_transcript_at_boundary, write_durable_record, write_prompt_queue_snapshot,
 };
-pub(crate) use writer::{acquire_file_lock, remove_record_unlocked};
+pub(crate) use writer::{CommitAppendRollbackError, acquire_file_lock, remove_record_unlocked};
 #[cfg(test)]
 pub(crate) use writer::{
-    read_snapshot_retention, read_snapshots, read_transcript, skipped_rewind_warnings,
+    fail_prepare_sync_and_rollback, read_snapshot_retention, read_snapshots, read_transcript,
+    skipped_rewind_warnings,
 };
 pub(crate) use writer::{redact_fragment_metadata, redact_json_value, redact_prompt_record};
 

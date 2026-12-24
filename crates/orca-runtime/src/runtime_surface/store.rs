@@ -5018,18 +5018,26 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
             }));
         }
         let id = Self::id_string(&commit_id);
-        self.store
-            .append_surface_commit_prepared(
-                &self.path,
-                id,
-                batch.event_count,
-                batch.batch_digest.as_bytes().to_vec(),
-                batch.cursor_before.next_seq.get(),
-                batch.cursor_after.next_seq.get(),
-                durable_revision.get(),
-                StoredSurfaceCommitBatchV1::from_live(batch)?,
-            )
-            .map_err(Self::io_error)?;
+        if let Err(error) = self.store.append_surface_commit_prepared(
+            &self.path,
+            id,
+            batch.event_count,
+            batch.batch_digest.as_bytes().to_vec(),
+            batch.cursor_before.next_seq.get(),
+            batch.cursor_after.next_seq.get(),
+            durable_revision.get(),
+            StoredSurfaceCommitBatchV1::from_live(batch)?,
+        ) {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::thread_store::CommitAppendRollbackError>())
+            {
+                // Only a new owner can recover an append with an uncertain tail.
+                self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+                tracing::warn!(%error, "Could not restore the transcript after a failed prepare");
+            }
+            return Err(Self::io_error(error));
+        }
         index.insert_prepared(batch);
         index.snapshot = Some(
             crate::thread_store::SessionRecordSnapshot::open(&self.path).map_err(Self::io_error),
@@ -5161,6 +5169,12 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         #[cfg(not(test))]
         let result = write_checkpoint();
         result.map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::thread_store::CommitAppendRollbackError>())
+            {
+                self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+            }
             self.checkpoint_write_error = Some(error);
             SurfaceLedgerError::CheckpointFailed
         })?;
