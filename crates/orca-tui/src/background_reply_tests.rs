@@ -386,6 +386,157 @@ fn rewinding_to_the_later_prompt_takes_back_the_background_reply_that_landed_aft
     cut_background_reply(ReplyRewind::LaterPrompt, Some(false));
 }
 
+fn finish_later_turn(tui: &mut Tui, request: HeldRequest, text: &str) {
+    request.say(text, 150);
+    tui.until_event("the foreground turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+}
+
+fn summarize_with_background_reply(mode: orca_core::rewind::RewindMode, keeps_reply: bool) {
+    let (home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Later question.");
+    finish_later_turn(&mut tui, model.next(), LATER_ANSWER);
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until("the background reply and terminal task", |state| {
+        background_answer_is_visible(state) && the_turn_is(state, TaskStatus::Completed)
+    });
+    let shown = reply_rows(&tui.state.transcript.messages);
+    crate::rewound_rows_tests::summarize(&mut tui, &model, "Later question.", mode);
+    assert_eq!(reply_rows(&tui.state.transcript.messages), shown);
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
+        shown
+    );
+    let session = session_of(&tui);
+    tui.quit();
+    drop(model);
+    let (model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |config| {
+        config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    });
+    tui.until_event("the original rows on reopen", |event| {
+        matches!(event, TuiEvent::HistoryLoaded { .. })
+    });
+    assert_eq!(reply_rows(&tui.state.transcript.messages), shown);
+    tui.send("Next question.");
+    let next = model.next();
+    let messages = next.body["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("What was said so far."))
+    }));
+    for text in [BACKGROUND_ANSWER, REPLY_CONTEXT, LATER_ANSWER] {
+        assert_eq!(
+            messages.iter().any(|m| m["content"] == text),
+            keeps_reply,
+            "{text}"
+        );
+    }
+    finish_later_turn(&mut tui, next, "Next answer.");
+}
+
+#[test]
+fn summarizing_from_the_later_prompt_summarizes_the_background_reply() {
+    summarize_with_background_reply(orca_core::rewind::RewindMode::SummarizeFrom, false);
+}
+
+#[test]
+fn summarizing_up_to_the_later_prompt_keeps_the_background_reply_and_context() {
+    summarize_with_background_reply(orca_core::rewind::RewindMode::SummarizeUpTo, true);
+}
+
+#[test]
+fn a_fork_keeps_the_background_reply_once_and_uses_its_context() {
+    let (home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Later question.");
+    finish_later_turn(&mut tui, model.next(), LATER_ANSWER);
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until("the background reply", background_answer_is_visible);
+    let shown = reply_rows(&tui.state.transcript.messages);
+    let parent = session_of(&tui);
+    tui.command("/fork");
+    tui.until_event("the fork", |event| {
+        matches!(event, TuiEvent::MentionRuntimeReady(_))
+    });
+    tui.until_event("the fork's settings", |event| {
+        matches!(event, TuiEvent::SettingsUpdated { .. })
+    });
+    let fork = session_of(&tui);
+    assert_ne!(parent, fork);
+    assert_eq!(reply_rows(&tui.state.transcript.messages), shown);
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
+        shown
+    );
+    tui.send("Next question.");
+    let next = model.next();
+    let messages = next.body["messages"].as_array().unwrap();
+    let replies: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["content"] == BACKGROUND_ANSWER)
+        .collect();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(messages[replies[0].0 - 1]["content"], REPLY_CONTEXT);
+    finish_later_turn(&mut tui, next, "Next answer.");
+    let shown = reply_rows(&tui.state.transcript.messages);
+    tui.quit();
+    drop(model);
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::reopened_rows(home.path(), fork)),
+        shown
+    );
+}
+
+#[test]
+fn compact_keeps_the_rows_and_sends_the_compacted_background_reply() {
+    let (home, model, background, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, |config| {
+            config.model_runtime.soft_compact_token_limit = Some(20_000)
+        });
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until("the background reply", background_answer_is_visible);
+    tui.send("Later question.");
+    let long_reply = format!("{LATER_ANSWER} {}", "and more words ".repeat(6_000));
+    finish_later_turn(&mut tui, model.next(), &long_reply);
+    let shown = reply_rows(&tui.state.transcript.messages);
+    tui.command("/compact");
+    let summary = model.next();
+    assert!(
+        summary.body["messages"]
+            .to_string()
+            .contains(BACKGROUND_ANSWER)
+    );
+    finish_later_turn(
+        &mut tui,
+        summary,
+        "An earlier background answer was discussed.",
+    );
+    assert_eq!(reply_rows(&tui.state.transcript.messages), shown);
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
+        shown
+    );
+    tui.send("Next question.");
+    let next = model.next();
+    let messages = next.body["messages"].to_string();
+    assert!(messages.contains("An earlier background answer was discussed."));
+    assert!(!messages.contains(BACKGROUND_ANSWER));
+    finish_later_turn(&mut tui, next, "Next answer.");
+    let session = session_of(&tui);
+    let shown = reply_rows(&tui.state.transcript.messages);
+    tui.quit();
+    drop(model);
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::reopened_rows(
+            home.path(),
+            session
+        )),
+        shown
+    );
+}
+
 #[test]
 fn the_background_reply_lands_during_a_later_turn_and_the_next_request_keeps_tool_pairs() {
     let (home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
