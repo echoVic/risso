@@ -1296,13 +1296,14 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/state_reducer.rs:apply_background_reply:reply.rows.insert", 1],
   ["crates/orca-tui/src/surface_client.rs:publish_background_replies:shown.insert", 1],
   ["crates/orca-tui/src/surface_projection.rs:positioned_history_after_rewinds:rows.insert", 1],
-  ["crates/orca-tui/src/types.rs:splice_background_reply_rows:self.transcript.background_plan_revisions.insert", 1],
+  ["crates/orca-tui/src/types.rs:splice_background_reply_rows:self.transcript.background_reply_revisions.insert", 1],
   ["crates/orca-tui/src/types.rs:splice_background_reply_rows:self.transcript.render_cache.clear", 1],
   ["crates/orca-tui/src/types.rs:replace_rows:self.transcript.handed_off_reply_revisions.clear", 1],
-  ["crates/orca-tui/src/types.rs:replace_rows:self.transcript.background_plan_revisions.clear", 1],
+  ["crates/orca-tui/src/types.rs:reset_message_tracking:self.transcript.background_reply_revisions.clear", 1],
   ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.shown_background_replies.clear", 1],
   ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.handed_off_reply_revisions.clear", 1],
-  ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.background_plan_revisions.clear", 1],
+  ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.background_reply_revisions.clear", 1],
+  ["crates/orca-tui/src/types.rs:touch_message:self.transcript.background_reply_revisions.insert", 1],
   ["crates/orca-tui/src/rewound_view.rs:show_rewound_conversation:self.returned_queue_notices.clear", 1],
   ["crates/orca-tui/src/rewound_view.rs:carry_over_live_details:tools.insert", 1],
   [
@@ -1634,7 +1635,7 @@ const BASELINE_HARMLESS_ASSOCIATED_FUNCTION_SHA256 = new Map([
   ],
   [
     "crates/orca-tui/src/surface_client.rs:stop_task",
-    "6e02f810e4129c0b8afbe889d0efcf65eef88b2bc5eda1c2092aa276f2b28180",
+    "48622b931a8b00b98f0cad55fdfb19c665d1a70e0596feba00c75044d05f009e",
   ],
 ]);
 const BASELINE_UNRESOLVED_USER_ACTION_SEND_FUNCTION_SHA256 = new Map([]);
