@@ -1,5 +1,5 @@
 use crossbeam_channel as mpsc;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -3759,7 +3759,7 @@ fn monitor_background_presentation(
 ) -> io::Result<()> {
     let mut approval_notice_sent = false;
     let mut last_task = None;
-    let mut shown_replies = BTreeSet::new();
+    let mut shown_replies = BTreeMap::new();
     loop {
         if background_presentation_stopped(controller, cancellation) {
             return Ok(());
@@ -3852,8 +3852,10 @@ fn monitor_background_presentation(
         }
         if snapshot_operation_is_terminal(&attachment.baseline.snapshot, operation_id) {
             // It ended while nothing looked, as on a reattach after a gap.
-            discard_unsaved_background_reply(
+            publish_background_ending(
+                &projection,
                 operation_id,
+                projection.cursor().next_seq.get().saturating_sub(1),
                 &shown_replies,
                 controller,
                 event_tx,
@@ -3876,7 +3878,7 @@ fn monitor_background_presentation(
             };
             match item {
                 SurfaceSubscriptionItem::Batch { batch } => {
-                    let terminal = batch.events.as_slice().iter().any(|envelope| {
+                    let terminal = batch.events.as_slice().iter().find(|envelope| {
                         matches!(
                             &envelope.event,
                             SurfaceEvent::Operation(OperationPatch::Terminal { record })
@@ -3926,9 +3928,11 @@ fn monitor_background_presentation(
                         }
                         last_task = Some(current_task);
                     }
-                    if terminal {
-                        discard_unsaved_background_reply(
+                    if let Some(terminal) = terminal {
+                        publish_background_ending(
+                            &projection,
                             operation_id,
+                            batch.cursor_before.next_seq.get() + u64::from(terminal.ordinal),
                             &shown_replies,
                             controller,
                             event_tx,
@@ -3959,33 +3963,50 @@ fn monitor_background_presentation(
     }
 }
 
-fn discard_unsaved_background_reply(
+fn publish_background_ending(
+    projection: &TuiSurfaceProjection,
     operation: &SurfaceOperationId,
-    shown_replies: &BTreeSet<orca_runtime::surface::SurfaceItemId>,
+    position: u64,
+    shown_replies: &BTreeMap<orca_runtime::surface::SurfaceItemId, u64>,
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
     cancellation: &SurfacePresentationCancellation,
 ) {
-    if shown_replies.is_empty() {
-        let _ = send_background_presentation_event(
-            event_tx,
-            controller,
-            cancellation,
-            TuiEvent::BackgroundReplyDiscarded(operation.clone()),
-        );
+    let kept_reply_position = shown_replies.values().copied().max();
+    let event = if let Some(ending) =
+        projection.background_turn_diagnostic(operation, position, kept_reply_position)
+    {
+        if controller.surface_terminal_was_delivered(operation) {
+            return;
+        }
+        TuiEvent::BackgroundTurnDiagnostic(Box::new(ending))
+    } else if shown_replies.is_empty() {
+        TuiEvent::BackgroundReplyDiscarded(operation.clone())
+    } else {
+        return;
+    };
+    let diagnostic = matches!(event, TuiEvent::BackgroundTurnDiagnostic(_));
+    if send_background_presentation_event(
+        event_tx,
+        controller,
+        cancellation,
+        event.at_surface_cursor(controller.view().is_some(), projection.cursor()),
+    ) && diagnostic
+    {
+        controller.remember_surface_terminal_delivery(operation.clone());
     }
 }
 
 fn publish_background_replies(
     projection: &TuiSurfaceProjection,
     operation_id: &SurfaceOperationId,
-    shown: &mut BTreeSet<orca_runtime::surface::SurfaceItemId>,
+    shown: &mut BTreeMap<orca_runtime::surface::SurfaceItemId, u64>,
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
     cancellation: &SurfacePresentationCancellation,
 ) -> bool {
     for reply in projection.background_replies_for(operation_id) {
-        if shown.insert(reply.id.clone())
+        if shown.insert(reply.id.clone(), reply.position).is_none()
             && !send_background_presentation_event(
                 event_tx,
                 controller,
@@ -6793,7 +6814,7 @@ mod tests {
             .start_thread(config.clone(), "typed background restart source")
             .expect("runtime thread");
         let controller = TuiSurfaceTaskControl::isolated_for_test();
-        let (event_tx, _event_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
         let (result_tx, result_rx) = mpsc::bounded(1);
         let run_thread = thread.clone();
         let run_controller = controller.clone();
@@ -6826,8 +6847,29 @@ mod tests {
         let operation_id = before.background_operations[0].operation_id.clone();
         let thread_id = thread.thread_id().to_string();
 
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let event = event_rx
+                .recv_deadline(deadline)
+                .expect("background observer attached");
+            if matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.cursor.next_seq >= before.cursor.next_seq)
+            {
+                break;
+            }
+        }
         host.shutdown()
             .expect("host shutdown settles typed background owner");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let ending = loop {
+            let event = event_rx
+                .recv_deadline(deadline)
+                .expect("a runtime shutdown explains why the background turn stopped");
+            if let TuiEvent::BackgroundTurnDiagnostic(ending) = event {
+                break ending;
+            }
+        };
+        assert_eq!(ending.operation, operation_id);
+        assert_eq!(ending.diagnostic.code(), "runtime.host_shutdown");
 
         let mut resumed_config = config;
         resumed_config.history_mode = HistoryMode::Resume(thread_id);

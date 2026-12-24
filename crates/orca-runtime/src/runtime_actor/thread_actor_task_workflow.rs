@@ -585,14 +585,19 @@ impl ThreadActor {
                 message: "typed provider task revision is invalid".to_string(),
             })?;
         let usage = surface_usage_totals(outcome.usage.unwrap_or_default());
-        let failure_message = surface::SafeDiagnosticText::try_new(
-            if outcome.error.as_deref() == Some(TURN_THAT_CANNOT_PARK) {
-                TURN_THAT_CANNOT_PARK
-            } else {
-                "background provider failed"
-            },
-        )
-        .expect("fixed diagnostic is bounded");
+        let failure_message = outcome
+            .error
+            .as_deref()
+            .and_then(|error| {
+                surface::SafeDiagnosticText::try_new(orca_core::redaction::redact_sensitive_text(
+                    error,
+                ))
+                .ok()
+            })
+            .unwrap_or_else(|| {
+                surface::SafeDiagnosticText::try_new("background provider failed")
+                    .expect("fixed diagnostic is bounded")
+            });
         let approval_message =
             surface::SafeDiagnosticText::try_new("background provider requires approval")
                 .expect("fixed diagnostic is bounded");
@@ -681,17 +686,40 @@ impl ThreadActor {
                     usage: usage.clone(),
                 },
             ),
-            (None, RunStatus::Failed | RunStatus::VerificationFailed, None) => (
-                surface::SurfaceTaskStatus::Failed,
-                surface::GenerationStopReason::ExecutionFailed {
-                    class: surface::GenerationExecutionFailureClass::RuntimeInvariant,
-                    message: failure_message.clone(),
-                },
-                surface::OperationTerminal::Failed {
-                    class: surface::FailureClass::RuntimeInvariant,
-                    message: failure_message,
-                },
-            ),
+            (None, RunStatus::Failed | RunStatus::VerificationFailed, None) => {
+                let (stop_class, terminal_class) = if outcome
+                    .response
+                    .as_ref()
+                    .is_some_and(|response| response.response.error().is_some())
+                    || matches!(
+                        outcome.operation_terminal,
+                        Some(orca_core::budget::OperationTerminal::Failed {
+                            class: orca_core::budget::FailureClass::Provider,
+                            ..
+                        })
+                    ) {
+                    (
+                        surface::GenerationExecutionFailureClass::Provider,
+                        surface::FailureClass::Provider,
+                    )
+                } else {
+                    (
+                        surface::GenerationExecutionFailureClass::RuntimeInvariant,
+                        surface::FailureClass::RuntimeInvariant,
+                    )
+                };
+                (
+                    surface::SurfaceTaskStatus::Failed,
+                    surface::GenerationStopReason::ExecutionFailed {
+                        class: stop_class,
+                        message: failure_message.clone(),
+                    },
+                    surface::OperationTerminal::Failed {
+                        class: terminal_class,
+                        message: failure_message,
+                    },
+                )
+            }
         };
         let finalize_intent_id =
             surface::SurfaceFinalizeIntentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())

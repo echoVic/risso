@@ -1293,7 +1293,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   // Background replies update the local transcript and its render tracking.
   ["crates/orca-tui/src/state_reducer.rs:update:self.transcript.handed_off_reply_revisions.insert", 1],
   ["crates/orca-tui/src/state_reducer.rs:apply_background_reply:self.transcript.shown_background_replies.insert", 1],
-  ["crates/orca-tui/src/state_reducer.rs:apply_background_reply:reply.rows.insert", 1],
+  ["crates/orca-tui/src/state_reducer.rs:present_background_rows:rows.insert", 1],
   ["crates/orca-tui/src/surface_client.rs:publish_background_replies:shown.insert", 1],
   ["crates/orca-tui/src/surface_projection.rs:positioned_history_after_rewinds:rows.insert", 1],
   ["crates/orca-tui/src/types.rs:splice_background_reply_rows:self.transcript.background_reply_revisions.insert", 1],

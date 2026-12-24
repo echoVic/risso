@@ -502,6 +502,8 @@ pub enum TuiEvent {
     #[doc(hidden)]
     BackgroundReplyDiscarded(orca_runtime::surface::SurfaceOperationId),
     #[doc(hidden)]
+    BackgroundTurnDiagnostic(Box<crate::surface_projection::BackgroundTurnDiagnostic>),
+    #[doc(hidden)]
     BackgroundReplySnapshot(orca_runtime::surface::SurfaceCursor),
     TurnStarted {
         turn: u32,

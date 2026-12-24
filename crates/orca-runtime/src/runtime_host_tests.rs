@@ -11267,22 +11267,8 @@ fn assert_kept_reply_with_transcript(
         let surface::OperationTerminal::Failed { class, message } = value.terminal else {
             panic!("unexpected terminal: {:?}", value.terminal);
         };
-        assert_eq!(
-            class,
-            if background {
-                surface::FailureClass::RuntimeInvariant
-            } else {
-                surface::FailureClass::Provider
-            }
-        );
-        assert_eq!(
-            message.as_str(),
-            if background {
-                "background provider failed"
-            } else {
-                "DeepSeek provider error: Response truncated: model hit max_tokens limit (finish_reason=length); ask the model to continue in smaller chunks"
-            }
-        );
+        assert_eq!(class, surface::FailureClass::Provider);
+        assert!(message.as_str().contains("Response truncated: model hit max_tokens limit (finish_reason=length)"), "{message:?}");
     }
     let snapshot = snapshot();
     assert!(snapshot.tools.is_empty());

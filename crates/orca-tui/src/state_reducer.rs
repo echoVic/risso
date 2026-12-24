@@ -608,6 +608,18 @@ impl AppState {
             TuiEvent::BackgroundReplyDiscarded(operation) => {
                 self.remove_handed_off_reply(&operation);
             }
+            TuiEvent::BackgroundTurnDiagnostic(ending) => {
+                let ending = *ending;
+                if !self.background_reply_precedes_snapshot(ending.position) {
+                    self.present_background_rows(
+                        &ending.operation,
+                        ending.reply_position.unwrap_or(ending.position),
+                        ending.label,
+                        vec![ChatMessage::Diagnostic(ending.diagnostic)],
+                        ending.reply_position.is_some(),
+                    );
+                }
+            }
             TuiEvent::BackgroundReplyHandoff(operation) => {
                 if self
                     .lifecycle_cursor
@@ -2606,28 +2618,74 @@ impl AppState {
             })
     }
 
-    fn apply_background_reply(&mut self, mut reply: crate::surface_projection::BackgroundReply) {
-        if self
-            .transcript
+    fn background_reply_precedes_snapshot(&self, position: u64) -> bool {
+        self.transcript
             .background_reply_snapshot
             .as_ref()
-            .is_some_and(|cursor| reply.position < cursor.next_seq.get())
+            .is_some_and(|cursor| position < cursor.next_seq.get())
+    }
+
+    fn apply_background_reply(&mut self, reply: crate::surface_projection::BackgroundReply) {
+        if self.background_reply_precedes_snapshot(reply.position)
             || !self.transcript.shown_background_replies.insert(reply.id)
         {
             return;
         }
+        self.present_background_rows(
+            &reply.operation,
+            reply.position,
+            reply.label,
+            reply.rows,
+            false,
+        );
+    }
+
+    fn present_background_rows(
+        &mut self,
+        operation: &orca_runtime::surface::SurfaceOperationId,
+        position: u64,
+        label: Option<String>,
+        mut rows: Vec<ChatMessage>,
+        after_reply: bool,
+    ) {
         self.anchor_background_reply_view();
-        let partial_line = self.remove_handed_off_reply(&reply.operation);
-        let has_label = reply.label.is_some();
-        if let Some(text) = reply.label.take() {
-            reply.rows.insert(
-                0,
-                ChatMessage::System {
-                    text,
-                    expanded: false,
-                },
-            );
+        let partial_line = self.remove_handed_off_reply(operation);
+        let has_label = label.is_some();
+        if let Some(text) = label {
+            rows.insert(0, crate::surface_projection::background_reply_rule(text));
         }
+        let reply_end = after_reply
+            .then(|| {
+                self.transcript
+                    .message_revisions
+                    .iter()
+                    .rposition(|revision| {
+                        self.transcript.background_reply_revisions.get(revision) == Some(&position)
+                    })
+            })
+            .flatten();
+        let at = reply_end.map_or_else(
+            || self.background_reply_insertion_point(position),
+            |index| index + 1,
+        );
+        let count = rows.len();
+        self.splice_background_reply_rows(at, position, rows);
+        if let Some((line, text)) = partial_line {
+            let message = at + usize::from(has_label);
+            let previous = message
+                .checked_sub(1)
+                .and_then(|index| self.transcript.messages.get(index));
+            let separator = crate::ui::leading_blank(previous, &self.transcript.messages[message]);
+            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
+                message,
+                line: line + usize::from(separator),
+                messages: count - usize::from(has_label),
+                text,
+            });
+        }
+    }
+
+    fn background_reply_insertion_point(&mut self, position: u64) -> usize {
         let reply_open = self.transcript.assistant_reply_open;
         if !reply_open {
             self.flush_proposed_plan_parser();
@@ -2643,9 +2701,10 @@ impl AppState {
             .skip(self.transcript.call_start)
             .rev()
             .take_while(|(row, revision)| {
-                if let Some(position) = self.transcript.background_reply_revisions.get(revision) {
+                if let Some(row_position) = self.transcript.background_reply_revisions.get(revision)
+                {
                     // Independent observers can deliver replies in either order.
-                    *position > reply.position
+                    *row_position > position
                 } else {
                     match row {
                         ChatMessage::ToolCall { status, .. } => {
@@ -2660,22 +2719,7 @@ impl AppState {
                 }
             })
             .count();
-        let at = self.transcript.messages.len() - tail;
-        let count = reply.rows.len();
-        self.splice_background_reply_rows(at, reply.position, reply.rows);
-        if let Some((line, text)) = partial_line {
-            let message = at + usize::from(has_label);
-            let previous = message
-                .checked_sub(1)
-                .and_then(|index| self.transcript.messages.get(index));
-            let separator = crate::ui::leading_blank(previous, &self.transcript.messages[message]);
-            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
-                message,
-                line: line + usize::from(separator),
-                messages: count - usize::from(has_label),
-                text,
-            });
-        }
+        self.transcript.messages.len() - tail
     }
 
     fn remove_handed_off_reply(

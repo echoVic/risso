@@ -1386,6 +1386,13 @@ fn stopping_a_background_turn_preserves_its_partial_reply_without_completing_the
             .iter()
             .any(|row| row == REPLY_RULE)
     );
+    assert!(
+        tui.state
+            .transcript
+            .messages
+            .iter()
+            .all(|row| !matches!(row, crate::transcript_state::ChatMessage::Diagnostic(_)))
+    );
     assert_eq!(
         reply_rows(&tui.state.transcript.messages)
             .iter()
@@ -1577,37 +1584,167 @@ fn replacing_handed_off_rows_in_the_view_keeps_the_readers_place() {
 
 #[test]
 fn a_failed_background_turn_discards_unsaved_partial_rows() {
+    use crate::transcript_state::ChatMessage;
     let home = crate::test_support::isolate_orca_home();
-    let mut run = config(home.path(), Vec::new());
-    let model = HeldModel::serve(&mut run);
-    let mut tui = Tui::start(run);
-    tui.send("A turn that fails.");
-    let mut request = model.next();
-    request.start_text("Partial reply discarded.\n\n");
-    tui.until("a visible partial reply", |state| {
+    let mut failures = Vec::new();
+    for background in [true, false] {
+        let (model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |_| {});
+        tui.send("A turn that fails.");
+        let mut request = model.next();
+        request.start_text("Partial reply discarded.\n\n");
+        tui.until("a visible partial reply", |state| {
+            reply_rows(&state.transcript.messages)
+                .iter()
+                .any(|row| row == "Partial reply discarded.")
+        });
+        if background {
+            move_the_turn_to_the_background(&mut tui);
+        }
+        request.fail_stream();
+        if background {
+            tui.until_event(
+                "the failed background turn to replace its partial text",
+                |event| matches!(event, TuiEvent::BackgroundTurnDiagnostic(_)),
+            );
+            tui.until("the failed task in the dock", |state| {
+                the_turn_is(state, TaskStatus::Failed)
+            });
+            assert_eq!(
+                reply_rows(&tui.state.transcript.messages),
+                ["A turn that fails."]
+            );
+        } else {
+            tui.until_event_serving_model(
+                "the failed foreground terminal",
+                &model,
+                |mut retry| {
+                    retry.start_text("Partial reply discarded.\n\n");
+                    retry.fail_stream();
+                },
+                |event| matches!(event, TuiEvent::SessionCompleted { .. }),
+            );
+        }
+        let diagnostics = tui
+            .state
+            .transcript
+            .messages
+            .iter()
+            .filter_map(|row| match row {
+                ChatMessage::Diagnostic(diagnostic) => Some(diagnostic.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "the failed turn must explain why it ended"
+        );
+        assert!(diagnostics[0].detail().contains("Scripted stream failure"));
+        failures.push(diagnostics);
+        let session = session_of(&tui);
+        tui.quit();
+        drop(model);
+        let (_model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |run| {
+            run.history_mode = orca_core::config::HistoryMode::Resume(session);
+        });
+        tui.until_event("the failed turn's conversation on reopen", |event| {
+            matches!(event, TuiEvent::HistoryLoaded { .. })
+        });
+        assert!(
+            tui.state
+                .transcript
+                .messages
+                .iter()
+                .all(|row| !matches!(row, ChatMessage::Diagnostic(_)))
+        );
+        assert_eq!(
+            reply_rows(&tui.state.transcript.messages),
+            ["A turn that fails."]
+        );
+    }
+    assert_eq!(
+        failures[0], failures[1],
+        "a background failure must show the same diagnostic as a foreground failure"
+    );
+}
+
+#[test]
+fn a_separated_background_failure_keeps_the_readers_place_and_stays_off_the_next_request() {
+    use crate::transcript_state::ChatMessage;
+    let home = crate::test_support::isolate_orca_home();
+    let (model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |_| {});
+    tui.send("First question.\nMore details.");
+    let mut background = model.next();
+    background.start_text(&"Discarded paragraph.\n\n".repeat(10));
+    tui.until("the background prefix to stream", |state| {
         reply_rows(&state.transcript.messages)
             .iter()
-            .any(|row| row == "Partial reply discarded.")
+            .any(|row| row.contains("Discarded paragraph."))
     });
     move_the_turn_to_the_background(&mut tui);
-    request.fail_stream();
-    tui.until_event(
-        "the background terminal's unsaved reply to be discarded",
-        |event| matches!(event, TuiEvent::BackgroundReplyDiscarded(_)),
-    );
-    tui.until("the failed task in the dock", |state| {
-        the_turn_is(state, TaskStatus::Failed)
+    tui.send("Second question.");
+    let mut foreground = model.next();
+    let text = (0..12)
+        .map(|n| format!("Second line {n}.\n\n"))
+        .collect::<String>();
+    foreground.start_text(&text);
+    tui.until("the foreground prefix to stream", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row.contains("Second line 8."))
     });
-    let saved = reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui));
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 5)).unwrap();
+    let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+    let mut render_top = |state: &mut AppState| {
+        terminal
+            .draw(|frame| crate::ui::render_live_messages(frame, frame.area(), state, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..70).map(|x| buffer[(x, 0)].symbol()).collect::<String>()
+    };
+    render_top(&mut tui.state);
+    tui.state.scroll_to_top();
+    for _ in 0..tui.state.viewport.total_lines {
+        if render_top(&mut tui.state).contains("Second line 3.") {
+            break;
+        }
+        tui.state.scroll_down(1usize);
+    }
+    assert!(render_top(&mut tui.state).contains("Second line 3."));
+    let unseen = tui.state.viewport.unseen_messages;
+    background.fail_stream();
+    tui.until_event("the separated background diagnostic", |event| {
+        matches!(event, TuiEvent::BackgroundTurnDiagnostic(_))
+    });
+    assert!(render_top(&mut tui.state).contains("Second line 3."));
+    assert!(tui.state.viewport.unseen_messages > unseen);
+    let rows = &tui.state.transcript.messages;
+    let diagnostic = rows
+        .iter()
+        .position(|row| matches!(row, ChatMessage::Diagnostic(_)))
+        .unwrap();
     assert!(
-        !saved.iter().any(|row| row == "Partial reply discarded."),
-        "fixture must discard the partial reply"
+        matches!(&rows[diagnostic - 1], ChatMessage::System { text, .. } if text == "── Reply to “First question.” ──")
     );
-    assert_eq!(
-        reply_rows(&tui.state.transcript.messages),
-        saved,
-        "the failed turn left unsaved partial text on screen"
+    assert!(
+        reply_rows(&rows[diagnostic + 1..])
+            .iter()
+            .any(|row| row.contains("Second line 3."))
     );
+    assert!(
+        !reply_rows(rows)
+            .iter()
+            .any(|row| row.contains("Discarded paragraph."))
+    );
+
+    finish_later_turn(&mut tui, foreground, "Second reply ends.");
+    tui.send("Third question.");
+    let next = model.next();
+    let messages = next.body["messages"].to_string();
+    assert!(!messages.contains("Scripted stream failure"));
+    assert!(!messages.contains("Discarded paragraph."));
+    finish_later_turn(&mut tui, next, "Third reply.");
 }
 
 #[test]
@@ -1667,14 +1804,13 @@ fn a_cut_short_background_reply_reaches_the_screen_and_the_next_request() {
     use crate::transcript_state::ChatMessage;
     let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
     request.say_with_reasoning(BACKGROUND_ANSWER, "Thinking.", "length");
-    tui.until("the retained reply", |state| {
-        state.transcript.messages.iter().any(|row| {
-            matches!(
-                row,
-                ChatMessage::AssistantCutShort(orca_core::conversation::CutShort::OutputLimit)
-            )
-        })
+    tui.until_event("the retained reply's diagnostic", |event| {
+        matches!(event, TuiEvent::BackgroundTurnDiagnostic(_))
     });
+    assert!(matches!(tui.state.transcript.messages.as_slice(), [..,
+        ChatMessage::AssistantCutShort(orca_core::conversation::CutShort::OutputLimit),
+        ChatMessage::Diagnostic(diagnostic),
+    ] if diagnostic.detail().contains("finish_reason=length")));
     assert!(background_answer_is_visible(&tui.state));
     tui.send("Next question.");
     let next = model.next();
@@ -1695,9 +1831,13 @@ fn a_background_reply_keeps_its_text_when_the_provider_spend_exhausts_the_budget
             config.budget.max_cost_usd_micros = Some(1)
         });
     request.say(BACKGROUND_ANSWER, 10_000);
-    tui.until("the text and stopped task", |state| {
-        background_answer_is_visible(state) && the_turn_is(state, TaskStatus::Stopped)
+    tui.until_event("the exhausted budget diagnostic", |event| {
+        matches!(event, TuiEvent::BackgroundTurnDiagnostic(_))
     });
+    assert!(the_turn_is(&tui.state, TaskStatus::Stopped));
+    assert!(
+        matches!(tui.state.transcript.messages.last(), Some(crate::transcript_state::ChatMessage::Diagnostic(diagnostic)) if diagnostic.code() == "budget.cost")
+    );
     assert_eq!(
         reply_rows(&tui.state.transcript.messages),
         ["Look at the files.", BACKGROUND_ANSWER]
