@@ -2744,8 +2744,14 @@ impl SessionWriter {
     ) -> io::Result<(Option<Message>, bool)> {
         let records = self.conversation_records();
         let Some(prompt) = records.iter().find(|record| {
-            record.turn_id.as_ref() == Some(turn)
-                && starts_a_turn(&Message::from(record.message.clone()))
+            if record.turn_id.as_ref() != Some(turn) {
+                return false;
+            }
+            let message = Message::from(record.message.clone());
+            starts_a_turn(&message)
+                || matches!(message, Message::User { ref content, origin: UserOrigin::Risso, .. }
+                    if crate::runtime_host::runtime_wake_for_prompt(content).is_some()
+                        || crate::runtime_host::is_goal_continuation(content))
         }) else {
             return Ok((None, true));
         };
@@ -4515,6 +4521,32 @@ mod tests {
                 .map(|record| (record.item_id.clone(), record.turn_id.clone()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn background_reply_context_finds_the_prompt_of_a_runtime_wake() {
+        let (_directory, _path, mut writer) = new_transcript();
+        let turn = TurnId::new();
+        writer.enter_turn(turn.clone());
+        let prompt = Message::pinned_user(crate::runtime_host::ALARM_WAKE_PROMPT.to_owned())
+            .with_user_origin(UserOrigin::Risso);
+        writer.append_message(&prompt).unwrap();
+        let (actual, separated) = writer.background_reply_context(&turn).unwrap();
+        assert_eq!(
+            actual.as_ref().and_then(Message::content_str),
+            prompt.content_str()
+        );
+        assert!(!separated);
+        writer.enter_turn(TurnId::new());
+        writer
+            .append_message(&Message::user("Later message.".into()))
+            .unwrap();
+        let (actual, separated) = writer.background_reply_context(&turn).unwrap();
+        assert_eq!(
+            actual.as_ref().and_then(Message::content_str),
+            prompt.content_str()
+        );
+        assert!(separated);
     }
 
     #[test]
