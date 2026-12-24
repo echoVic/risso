@@ -2130,6 +2130,24 @@ fn restored_history_precedes_changed_prompt_sections_on_every_open() {
     }
 }
 
+#[test]
+fn a_cut_at_owner_takeover_opens_with_no_epoch_sidecar() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (id, path, _) = foreground_history_fixture(cwd.path(), "before owner takeover");
+    for _ in 0..2 {
+        let (host, _) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+        host.shutdown().unwrap();
+    }
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, foreground_history_cut(&whole, "Session", "OwnerEpochChanged")).unwrap();
+    fs::remove_file(path.with_extension("surface-owner.epoch")).unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id)).unwrap();
+    cut_transcript_turn(&thread, "after owner takeover").unwrap();
+    host.shutdown().unwrap();
+}
+
 struct CrashSidecars {
     paths: Vec<PathBuf>,
     snapshots: Arc<Mutex<HashMap<surface::SurfaceCommitId, CrashSidecarContents>>>,

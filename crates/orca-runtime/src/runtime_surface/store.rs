@@ -3054,10 +3054,24 @@ struct SurfaceCommitHeader {
     cursor_before: SurfaceCursor,
     cursor_after: SurfaceCursor,
     subagent_source_digest: Option<Sha256Digest>,
+    takeover_from_epoch: Option<ThreadOwnerEpoch>,
 }
 
 impl SurfaceCommitHeader {
     fn from_batch(batch: &SurfaceCommitBatch) -> Self {
+        let takeover_from_epoch = match batch.events.as_slice() {
+            [event] if batch.cursor_before.incarnation != batch.cursor_after.incarnation => {
+                match &event.event {
+                    SurfaceEvent::Session(SessionPatch::OwnerEpochChanged { previous, next })
+                        if matches!(batch.commit_class, CommitClass::Recorded { thread_owner_epoch, .. } if thread_owner_epoch == *next) =>
+                    {
+                        Some(*previous)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         Self {
             commit_class: batch.commit_class.clone(),
             event_count: batch.event_count,
@@ -3065,6 +3079,7 @@ impl SurfaceCommitHeader {
             cursor_before: batch.cursor_before.clone(),
             cursor_after: batch.cursor_after.clone(),
             subagent_source_digest: subagent_source_digest(batch),
+            takeover_from_epoch,
         }
     }
 
@@ -3660,22 +3675,44 @@ impl JsonlSurfaceCommitLedger {
         acquired_epoch: u64,
     ) -> Result<u64, SurfaceLedgerError> {
         let index = self.commit_index.as_ref().map_err(Clone::clone)?;
-        Ok(index
+        let committed_epoch = index
             .ordered
             .iter()
-            // A prepare ahead of the acquired fence has not passed recovery
-            // validation and cannot advance the durable owner epoch.
+            .filter(|entry| entry.committed)
             .filter_map(|entry| match entry.header.commit_class {
                 CommitClass::Recorded {
                     thread_owner_epoch, ..
-                } if entry.committed || thread_owner_epoch.get() <= acquired_epoch => {
-                    Some(thread_owner_epoch.get())
-                }
-                CommitClass::Recorded { .. } => None,
+                } => Some(thread_owner_epoch.get()),
                 CommitClass::Ephemeral { .. } => None,
             })
             .max()
-            .unwrap_or(0))
+            .unwrap_or(0);
+        let prepared = index
+            .prepared
+            .as_ref()
+            .and_then(|pending| index.get(pending.line.commit_id.as_ref()?));
+        let Some(prepared) = prepared else {
+            return Ok(committed_epoch);
+        };
+        let CommitClass::Recorded {
+            thread_owner_epoch, ..
+        } = prepared.header.commit_class
+        else {
+            return Ok(committed_epoch);
+        };
+        let epoch = thread_owner_epoch.get();
+        // A cut at the next takeover may outlive the sidecar that allocated it.
+        // Fence that epoch before replaying the prepare.
+        let previous_epoch = committed_epoch.max(1);
+        if epoch <= acquired_epoch
+            || (previous_epoch.checked_add(1) == Some(epoch)
+                && prepared.header.takeover_from_epoch
+                    == Some(ThreadOwnerEpoch::new(previous_epoch)))
+        {
+            Ok(committed_epoch.max(epoch))
+        } else {
+            Ok(committed_epoch)
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
