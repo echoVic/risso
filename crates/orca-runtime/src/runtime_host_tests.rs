@@ -2278,6 +2278,75 @@ fn recovered_tool_completion_keeps_its_external_read() {
     }
 }
 
+#[test]
+fn recovery_does_not_duplicate_an_unscoped_prompt_or_tool_result() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    let prompt = "read fixture.txt";
+    let (id, path, whole) = foreground_history_fixture(cwd.path(), prompt);
+    let mut cut = Vec::new();
+    let mut call_id = None;
+    for (_, line, mut row) in crash_record_lines(&whole) {
+        let message = &row["message"];
+        let is_prompt = message["role"] == "user" && message["content"] == prompt;
+        let is_result = message["role"] == "tool";
+        if row["type"] == "conversation.message" && (is_prompt || is_result) {
+            let record = row.as_object_mut().unwrap();
+            assert!(record.remove("id").is_some());
+            assert!(record.remove("turn_id").is_some());
+            serde_json::to_writer(&mut cut, &row).unwrap();
+            cut.push(b'\n');
+            if is_result {
+                call_id = Some(row["message"]["tool_call_id"].as_str().unwrap().to_owned());
+                break;
+            }
+        } else {
+            cut.extend_from_slice(line);
+        }
+    }
+    let call_id = call_id.expect("the cut includes the ordinary tool result");
+    fs::write(&path, cut).unwrap();
+    for _ in 0..2 {
+        let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let count = |role: &str, key: &str, value: &str| crash_record_lines(&saved)
+            .filter(|(_, _, row)| row["type"] == "conversation.message"
+                && row["message"]["role"] == role && row["message"][key] == value)
+            .count();
+        assert_eq!(count("tool", "tool_call_id", &call_id), 1, "saved tool result rows");
+        assert_eq!(count("user", "content", prompt), 1, "saved prompt rows");
+        let snapshot = thread.snapshot().unwrap();
+        assert!(snapshot.messages().iter().any(|message| matches!(message,
+            Message::Tool { content, .. } if content.contains("saved tool output"))));
+        host.shutdown().unwrap();
+    }
+
+    // The same text in an older unscoped row must not cover the missing
+    // prompt of the new operation.
+    let mut cut = Vec::new();
+    let source = foreground_history_cut(&whole, "Item", "InputResolved");
+    for (_, line, mut row) in crash_record_lines(source) {
+        if row["type"] == "conversation.message" && row["message"]["content"] == "keep this earlier turn" {
+            row["message"]["content"] = prompt.into();
+            let record = row.as_object_mut().unwrap();
+            record.remove("id");
+            record.remove("turn_id");
+            serde_json::to_writer(&mut cut, &row).unwrap();
+            cut.push(b'\n');
+        } else {
+            cut.extend_from_slice(line);
+        }
+    }
+    fs::write(&path, cut).unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id)).unwrap();
+    assert_eq!(thread.snapshot().unwrap().messages().iter().filter(|message| matches!(message,
+        Message::User { content, .. } if content == prompt
+    )).count(), 2, "an earlier identical prompt must not suppress the missing one");
+    host.shutdown().unwrap();
+}
+
 fn serve_crash_responses(content_type: &'static str, bodies: Vec<String>) -> (String, std::thread::JoinHandle<()>) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;

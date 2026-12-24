@@ -3206,7 +3206,7 @@ struct PreparedToolHistory {
 pub(crate) struct PositionedSurfaceBatch {
     pub(crate) committed: bool,
     pub(crate) batch: SurfaceCommitBatch,
-    pub(crate) offset: u64,
+    pub(crate) line: Range<u64>,
     pub(crate) tool_history: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
 }
 
@@ -5083,9 +5083,9 @@ impl JsonlSurfaceCommitLedger {
         let records = std::iter::from_fn(move || {
             let records = records.as_mut()?;
             let record = records.next()?;
-            Some((record, records.current_line_range().end))
+            Some((record, records.current_line_range()))
         });
-        Ok(records.filter_map(move |(record, offset)| {
+        Ok(records.filter_map(move |(record, line)| {
             let record = match record {
                 Ok(record) => record,
                 Err(error) => return Some(Err(Self::io_error(error))),
@@ -5134,7 +5134,7 @@ impl JsonlSurfaceCommitLedger {
             Some(Ok(PositionedSurfaceBatch {
                 committed: indexed.committed,
                 batch,
-                offset,
+                line,
                 tool_history,
             }))
         }))

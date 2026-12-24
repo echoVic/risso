@@ -8878,7 +8878,9 @@ fn reconcile_foreground_history_on_start(
     };
     let mut journaled_items = HashSet::new();
     let mut journaled_results = HashSet::new();
+    let mut unscoped_results = HashSet::new();
     let mut journaled_prompt_turns = HashSet::new();
+    let mut has_unscoped_prompts = false;
     let live_items = snapshot
         .items
         .iter()
@@ -8900,7 +8902,11 @@ fn reconcile_foreground_history_on_start(
         }
         match Message::from(record.message) {
             Message::Tool { tool_call_id, .. } => {
-                journaled_results.insert((record.turn_id, tool_call_id));
+                if let Some(turn) = record.turn_id {
+                    journaled_results.insert((turn, tool_call_id));
+                } else {
+                    unscoped_results.insert(tool_call_id);
+                }
             }
             Message::User {
                 origin: orca_core::conversation::UserOrigin::Steer,
@@ -8917,9 +8923,46 @@ fn reconcile_foreground_history_on_start(
                 }
             }
             Message::User { .. } => {
-                journaled_prompt_turns.extend(record.turn_id);
+                if let Some(turn) = record.turn_id {
+                    journaled_prompt_turns.insert(turn);
+                } else {
+                    has_unscoped_prompts = true;
+                }
             }
             _ => {}
+        }
+    }
+    // Legacy user rows have neither ID. Match them by their position among
+    // the journaled surface batches, so an earlier identical prompt cannot
+    // stand for the interrupted one. New files skip this additional scan.
+    let mut unscoped_prompts = VecDeque::new();
+    if has_unscoped_prompts {
+        use crate::thread_store::{
+            HydrateImages, SessionRecord, SessionRecordSnapshot, StoredMessage,
+        };
+        use orca_core::conversation::UserOrigin;
+
+        let transcript =
+            SessionRecordSnapshot::open(writer.path()).map_err(|error| startup_error(&error))?;
+        let mut records = transcript
+            .records(HydrateImages::NotToolMessages)
+            .map_err(|error| startup_error(&error))?;
+        while let Some(record) = records.next() {
+            if let SessionRecord::Message {
+                turn_id: None,
+                message:
+                    StoredMessage::User {
+                        content,
+                        origin,
+                        images,
+                        ..
+                    },
+                ..
+            } = record.map_err(|error| startup_error(&error))?
+                && origin != UserOrigin::Steer
+            {
+                unscoped_prompts.push_back((records.current_line_range().start, content, images));
+            }
         }
     }
     let mut calls = HashSet::new();
@@ -8930,12 +8973,13 @@ fn reconcile_foreground_history_on_start(
     let mut restored = Vec::new();
     let mut steers = Vec::new();
     let mut last_offset = 0;
-    for entry in replay {
+    let mut replay = replay.peekable();
+    while let Some(entry) = replay.next() {
         let entry = entry.map_err(|error| startup_error(&error))?;
         if !entry.committed {
             continue;
         }
-        let offset = entry.offset;
+        let offset = entry.line.end;
         let batch = entry.batch;
         let mut tool_history = entry.tool_history;
         let mut restore = |id, turn, message| {
@@ -9018,6 +9062,29 @@ fn reconcile_foreground_history_on_start(
                     } else {
                         orca_core::conversation::UserOrigin::Risso
                     };
+                    if !unscoped_prompts.is_empty() {
+                        let next_batch_offset = replay
+                            .peek()
+                            .and_then(|entry| entry.as_ref().ok())
+                            .map_or(u64::MAX, |next| next.line.start);
+                        while unscoped_prompts
+                            .front()
+                            .is_some_and(|(at, _, _)| *at < offset)
+                        {
+                            unscoped_prompts.pop_front();
+                        }
+                        if let Some(index) = unscoped_prompts
+                            .iter()
+                            .take_while(|(at, _, _)| *at < next_batch_offset)
+                            .position(|(_, saved, saved_images)| {
+                                *saved == content && saved_images.len() == images.len()
+                            })
+                        {
+                            unscoped_prompts.remove(index);
+                            journaled_prompt_turns.insert(generation.logical_turn_id.clone());
+                            continue;
+                        }
+                    }
                     journaled_items.insert(item_id.clone());
                     journaled_prompt_turns.insert(generation.logical_turn_id.clone());
                     restore(
@@ -9126,8 +9193,9 @@ fn reconcile_foreground_history_on_start(
                         },
                 }) if calls.contains(&(turn_id.clone(), tool_call_id.clone()))
                     && live_items.contains(id)
+                    && !unscoped_results.contains(tool_call_id.as_str())
                     && journaled_results
-                        .insert((Some(turn_id.clone()), tool_call_id.as_str().to_owned())) =>
+                        .insert((turn_id.clone(), tool_call_id.as_str().to_owned())) =>
                 {
                     let result = snapshot
                         .tools
