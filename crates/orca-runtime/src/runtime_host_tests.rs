@@ -1862,9 +1862,11 @@ fn a_cut_between_surface_and_history_keeps_the_foreground_response_and_result() 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+type CrashSidecarContents = Vec<Option<Vec<u8>>>;
+
 struct CrashSidecars {
     paths: Vec<PathBuf>,
-    snapshots: Arc<Mutex<HashMap<surface::SurfaceCommitId, Vec<Option<Vec<u8>>>>>>,
+    snapshots: Arc<Mutex<HashMap<surface::SurfaceCommitId, CrashSidecarContents>>>,
 }
 
 impl CrashSidecars {
@@ -2331,7 +2333,7 @@ fn crash_matrix_automatic_compaction_during_turn() {
     host.shutdown().unwrap();
     let whole = fs::read(&path).unwrap();
     let (_, _, compacted) = crash_record_lines(&whole).find(|(_, _, record)| {
-        matches!(record["type"].as_str(), Some("context.collapsed" | "context.summary"))
+        record["type"] == "context.manual_compaction_snapshot"
     }).expect("the active turn must persist automatic compaction");
     assert!(compacted["before_messages"].is_u64());
     assert_prepared_transcript_cuts(cwd.path(), &path, &thread_id);
