@@ -1476,9 +1476,17 @@ fn open_cut_transcript(
 }
 
 fn cut_transcript_turn(thread: &RuntimeThreadHandle, prompt: &str) -> Result<(), String> {
+    cut_transcript_turn_with_timeout(thread, prompt, Duration::from_secs(5))
+}
+
+fn cut_transcript_turn_with_timeout(
+    thread: &RuntimeThreadHandle,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let attachment = fresh_surface_attachment(&thread.surface());
     let mut events = thread.surface().claim_subscription(&attachment.subscription).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
     let request = surface_request_id();
     let intent = surface_user_turn_intent(&attachment.baseline.snapshot, prompt);
     let reserved = loop {
@@ -2336,8 +2344,14 @@ fn cut_queued_and_steered_turns(sample: bool) {
     let thread_id = thread.thread_id().to_string();
     let path = SessionStore::new().load_session(&thread_id).unwrap().path;
     host.shutdown().unwrap();
-    cut_prepared_transcript(cwd.path(), &path, &thread_id, sample, |record| {
-        !sample || sample_crash_kinds(record, &["Operation.ControlIntentCommitted", "Operation.ReservationQueueChanged"])
+    let whole = fs::read(&path).unwrap();
+    let admissions = crash_record_lines(&whole).filter(|(_, _, record)| {
+        record["type"] == "runtime.surface_commit.prepared"
+            && sample_crash_kinds(record, &["Operation.Admitted"])
+    }).count();
+    assert_eq!(admissions, 2);
+    cut_prepared_transcript(cwd.path(), &path, &thread_id, false, |record| {
+        !sample || sample_crash_kinds(record, &["Operation.Admitted"])
     }, |_| {});
 }
 
@@ -2449,7 +2463,7 @@ fn cut_reporting_agent(sample: bool) {
     let thread_id = thread.thread_id().to_string();
     let path = SessionStore::new().load_session(&thread_id).unwrap().path;
     let sidecars = CrashSidecars::observe(home.path(), &path, &thread_id, false);
-    cut_transcript_turn(&thread, "subagent sync mock_usage").unwrap();
+    cut_transcript_turn_with_timeout(&thread, "subagent sync mock_usage", SURFACE_TEST_TIMEOUT).unwrap();
     wait_for_kept_surface_effect(&thread, |snapshot| {
         snapshot.subagents.iter().any(|agent| agent.status == surface::SurfaceSubagentStatus::Completed).then_some(())
     });
