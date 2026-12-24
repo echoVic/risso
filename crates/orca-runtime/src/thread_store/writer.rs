@@ -246,7 +246,13 @@ fn append_record(path: &Path, record: &SessionRecord) -> io::Result<bool> {
         }
     }
     let line = encode_record_line(path, record)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    repair_incomplete_final_record(&mut file)?;
     file.write_all(&line)?;
     file.flush()?;
     #[cfg(not(test))]
@@ -276,6 +282,7 @@ pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::R
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
         .open(path)?;
     repair_incomplete_final_record(&mut file)?;
     file.write_all(&line)?;
@@ -338,7 +345,7 @@ fn repair_incomplete_final_record(file: &mut File) -> io::Result<()> {
             file.seek(SeekFrom::End(0))?;
             file.write_all(b"\n")?;
         }
-        Err(error) if error.classify() == serde_json::error::Category::Eof => {
+        Err(error) if error.is_eof() || super::reader::incomplete_utf8_json_tail(&line) => {
             file.set_len(line_start)?;
             file.seek(SeekFrom::End(0))?;
         }
@@ -3371,7 +3378,8 @@ impl SessionWriter {
                 ),
             ));
         }
-        let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
         write_record_line(
             &mut file,
             &SessionRecord::EventSequenceReserved { next_seq },

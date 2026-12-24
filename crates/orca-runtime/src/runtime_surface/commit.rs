@@ -440,6 +440,14 @@ enum BatchCommitAuthority<'permit> {
 
 enum RecoveredBatchAuthority {
     Single(SurfacePublisherPermit),
+    LiveGenerationStop {
+        generation: SurfacePublisherPermit,
+        finalizer: SurfacePublisherPermit,
+    },
+    LiveGenerationSuspend {
+        actor: SurfacePublisherPermit,
+        generation: SurfacePublisherPermit,
+    },
     ActiveTaskAdoption {
         actor: SurfacePublisherPermit,
     },
@@ -753,213 +761,12 @@ impl<'owner> RuntimeCommitCoordinator<'owner, JsonlSurfaceCommitLedger> {
             coordinator.next_sequence = batch.cursor_after.next_seq.get();
             coordinator.incomplete = Some(batch.clone());
             coordinator.recovered_prepared = Some(batch.clone());
-            match coordinator.issue_exact_recovered_authority(&batch)? {
-                RecoveredBatchAuthority::Single(permit) => {
-                    coordinator.commit_batch(&permit, &batch)?;
-                }
-                RecoveredBatchAuthority::ActiveTaskAdoption { actor } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::RecoveredActiveTaskAdoption { actor: &actor },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::TaskReconciliation { actor } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::RecoveredTaskReconciliation { actor: &actor },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ActorGoal { actor, goal } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ActorGoal {
-                            actor: &actor,
-                            goal: &goal,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ActorGoals {
-                    actor,
-                    first_goal,
-                    second_goal,
-                } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ActorGoals {
-                            actor: &actor,
-                            first_goal: &first_goal,
-                            second_goal: &second_goal,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ActorGenerationTerminalization { actor, generation } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ActorGenerationTerminalization {
-                            actor: &actor,
-                            generation: &generation,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ActorGenerationInterrupt { actor, generation } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ActorGenerationInterrupt {
-                            actor: &actor,
-                            generation: &generation,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ActorGenerationPermissionResolution {
-                    actor,
-                    generation,
-                } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ActorGenerationPermissionResolution {
-                            actor: &actor,
-                            generation: &generation,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ActorGenerationPermissionRequest { actor, generation } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ActorGenerationPermissionRequest {
-                            actor: &actor,
-                            generation: &generation,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ActorFinalizerTaskTerminal { actor, finalizer } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ActorFinalizerTaskTerminal {
-                            actor: &actor,
-                            finalizer: &finalizer,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ActorBackgroundControl { actor, background } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ActorBackgroundControl {
-                            actor: &actor,
-                            background: &background,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ProviderBackgroundSuspend { actor, background } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ProviderBackgroundSuspend {
-                            actor: &actor,
-                            background: &background,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ProviderBackgroundInteractionRoute {
-                    actor,
-                    background,
-                } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ProviderBackgroundInteractionRoute {
-                            actor: &actor,
-                            background: &background,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ProviderBackgroundInteractionResolution {
-                    actor,
-                    background,
-                } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ProviderBackgroundInteractionResolution {
-                            actor: &actor,
-                            background: &background,
-                            expected_safe_projection: None,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::ProviderBackgroundResume { actor, background } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::ProviderBackgroundResume {
-                            actor: &actor,
-                            background: &background,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::WorkflowBackgroundStop {
-                    actor,
-                    background,
-                    finalizer,
-                } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::WorkflowBackgroundStop {
-                            actor: &actor,
-                            background: &background,
-                            finalizer: &finalizer,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::GoalGenerationStop {
-                    finished_goal,
-                    verification_goal,
-                    decision_goal,
-                    generation,
-                    finalizer,
-                } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::GoalGenerationStop {
-                            finished_goal: &finished_goal,
-                            verification_goal: verification_goal.as_ref(),
-                            decision_goal: &decision_goal,
-                            generation: &generation,
-                            finalizer: &finalizer,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-                RecoveredBatchAuthority::GoalGenerationContinue {
-                    actor,
-                    finished_goal,
-                    verification_goal,
-                    decision_goal,
-                    predecessor,
-                } => {
-                    coordinator.commit_batch_with_authority(
-                        BatchCommitAuthority::GoalGenerationContinue {
-                            actor: &actor,
-                            finished_goal: &finished_goal,
-                            verification_goal: verification_goal.as_ref(),
-                            decision_goal: &decision_goal,
-                            predecessor: &predecessor,
-                        },
-                        &batch,
-                        None,
-                    )?;
-                }
-            }
+            coordinator.retry_incomplete_batch()?;
+            coordinator.cold_takeover_authority = recovered_cold_takeover_authority(
+                &coordinator.state,
+                current_owner_epoch,
+                coordinator.cold_takeover_authority.take(),
+            );
         }
         Ok(coordinator)
     }
@@ -999,6 +806,24 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
         let authority = self.issue_exact_recovered_authority(&batch)?;
         let applied = match authority {
             RecoveredBatchAuthority::Single(permit) => self.commit_batch(&permit, &batch)?,
+            RecoveredBatchAuthority::LiveGenerationStop { generation, finalizer } => self
+                .commit_batch_with_authority(
+                    BatchCommitAuthority::LiveGenerationStop {
+                        generation: &generation,
+                        finalizer: &finalizer,
+                    },
+                    &batch,
+                    None,
+                )?,
+            RecoveredBatchAuthority::LiveGenerationSuspend { actor, generation } => self
+                .commit_batch_with_authority(
+                    BatchCommitAuthority::LiveGenerationSuspend {
+                        actor: &actor,
+                        generation: &generation,
+                    },
+                    &batch,
+                    None,
+                )?,
             RecoveredBatchAuthority::ActiveTaskAdoption { actor } => self
                 .commit_batch_with_authority(
                     BatchCommitAuthority::RecoveredActiveTaskAdoption { actor: &actor },
@@ -1954,6 +1779,25 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                     ) if generation.phase == super::GenerationPhase::Reserved
                         && generation_fence == &generation.fence
                 );
+                // Earlier versions left a suspension in the foreground when recovery
+                // found an admission whose worker had never started.
+                if !resume_starting
+                    && materialization_class == RecoveryMaterialization::ColdOwnerTakeover
+                    && matches!(
+                        (&operation.phase, operation.generations.last()),
+                        (
+                            super::OperationPhase::Suspended {
+                                cause: super::SuspensionCause::RecoveryRequired { generation_id },
+                            },
+                            Some(generation),
+                        ) if generation.fence.generation_id == *generation_id
+                            && generation.stop_reason == Some(super::GenerationStopReason::NotStarted {
+                                reason: super::NotStartedReason::RuntimeRestart,
+                            })
+                    )
+                {
+                    return Some(RecoveryAction::FinalizeRecoveryAbort);
+                }
                 if resume_starting {
                     RecoverySourcePhase::ResumeStartingReserved
                 } else {
@@ -2800,6 +2644,15 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                         (
                             super::OperationFinalizationCause::Suspended(recovery_abort.clone()),
                             Some(recovery_abort),
+                        )
+                    } else if action == RecoveryAction::StopAndFinalizeRecoveryAbort
+                        && matches!(materialization, super::MaterializationCause::ColdOwnerTakeover { .. })
+                    {
+                        (
+                            super::OperationFinalizationCause::Reservation(
+                                super::ReservationFinalizerReason::RuntimeRestart,
+                            ),
+                            None,
                         )
                     } else {
                         (
@@ -4036,6 +3889,50 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                 return Ok(RecoveredBatchAuthority::ActorGenerationInterrupt { actor, generation });
             }
         }
+        if let Some(fence) = events.iter().find_map(|event| match (&event.scope, &event.event) {
+            (
+                SurfaceScope::Generation { fence },
+                super::SurfaceEvent::Operation(super::OperationPatch::GenerationStopped { .. }),
+            ) => Some(fence),
+            _ => None,
+        }) {
+            let generation = SurfacePublisherPermit::Generation {
+                permit_id: next_permit_id(),
+                fence: fence.clone(),
+            };
+            let mut issued = self.issued_permits.clone();
+            issued.push(generation.clone());
+            if live_generation_suspend_authorized(
+                &self.state, &issued, &actor, &generation, batch, self.owner_epoch,
+            ) {
+                return Ok(RecoveredBatchAuthority::LiveGenerationSuspend {
+                    actor,
+                    generation: self.register_permit(generation),
+                });
+            }
+            if let super::SurfaceEvent::Operation(super::OperationPatch::FinalizationStarted {
+                operation_id,
+                finalize_intent_id,
+                ..
+            }) = &events[events.len() - 1].event
+            {
+                let finalizer = SurfacePublisherPermit::Finalizer {
+                    permit_id: next_permit_id(),
+                    operation_id: operation_id.clone(),
+                    finalize_intent_id: finalize_intent_id.clone(),
+                    owner_epoch: self.owner_epoch,
+                };
+                issued.push(finalizer.clone());
+                if live_generation_stop_disposition_authorized(
+                    &self.state, &issued, &generation, &finalizer, batch, self.owner_epoch,
+                ) {
+                    return Ok(RecoveredBatchAuthority::LiveGenerationStop {
+                        generation: self.register_permit(generation),
+                        finalizer: self.register_permit(finalizer),
+                    });
+                }
+            }
+        }
         let first = &events[0];
         let candidate = match (&first.scope, &first.event) {
             (
@@ -5213,8 +5110,9 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
         historical_epoch: &ThreadOwnerEpoch,
     ) -> bool {
         self.recovered_prepared.as_ref() == Some(batch)
-            && self.state.snapshot().thread.owner_epoch == *historical_epoch
-            && historical_epoch.get() < self.owner_epoch.get()
+            && *historical_epoch < self.owner_epoch
+            && (self.state.snapshot().thread.owner_epoch == *historical_epoch
+                || materialized_takeover_authority(&self.state, batch, *historical_epoch).is_some())
     }
 
     pub fn retry_projection(
@@ -11977,7 +11875,10 @@ pub fn decide_post_materialization_recovery(
     );
     match phase {
         Requested => FinalizeRequested,
-        Reserved if current_live_capsule => StopAndSuspend,
+        Reserved if materialization == RecoveryMaterialization::SameProcessProjectionReset
+            && current_live_capsule => {
+            StopAndSuspend
+        }
         Reserved => StopAndFinalizeRecoveryAbort,
         StartedOrTransferred {
             exact_terminal_interaction_unavailable: true,

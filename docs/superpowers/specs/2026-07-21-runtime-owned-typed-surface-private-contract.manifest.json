@@ -12050,8 +12050,8 @@
     [
       "Admitted(latest=Reserved)",
       "Replayable",
-      "Any",
-      "AppendStopped(NotStarted(RuntimeRestart))+AppendSuspended(RecoveryRequired)"
+      "ColdOwnerTakeover",
+      "AppendStopped(NotStarted(RuntimeRestart))+AppendFinalizing(Reservation(RuntimeRestart))"
     ],
     [
       "Admitted(latest=Reserved)",

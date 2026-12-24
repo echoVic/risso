@@ -449,6 +449,9 @@ impl Iterator for SessionRecords {
             }
             let text = match std::str::from_utf8(&self.line) {
                 Ok(text) => text.trim_end_matches(['\r', '\n']),
+                Err(_) if !terminated && !self.compressed && incomplete_utf8_json_tail(&self.line) => {
+                    return self.handle_parse_error("incomplete_record", start, false);
+                }
                 Err(_) => return self.fail("invalid_utf8", start),
             };
             if has_repeated_key(text) {
@@ -461,6 +464,17 @@ impl Iterator for SessionRecords {
         }
         None
     }
+}
+
+/// A cut through a character is recoverable only at the end of an otherwise
+/// valid JSON prefix. A malformed character or earlier syntax error is corruption.
+pub(super) fn incomplete_utf8_json_tail(bytes: &[u8]) -> bool {
+    let Err(error) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    error.error_len().is_none()
+        && serde_json::from_slice::<serde_json::Value>(&bytes[..error.valid_up_to()])
+            .is_err_and(|error| error.is_eof())
 }
 
 #[cfg(test)]

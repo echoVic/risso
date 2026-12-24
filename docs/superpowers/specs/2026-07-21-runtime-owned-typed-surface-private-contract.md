@@ -1489,7 +1489,11 @@ MaterializationCause =
 PostMaterializationRecoveryDisposition =
   Requested
     -> AppendReservationTerminal(NotAdmitted(RuntimeRestart))
-  | Admitted { latest: Reserved, replayability: Replayable }
+  | Admitted { latest: Reserved, materialization: ColdOwnerTakeover }
+    -> AppendStopped(NotStarted(RuntimeRestart)) then
+       AppendFinalizing(Reservation(RuntimeRestart))
+  | Admitted { latest: Reserved, replayability: Replayable,
+               materialization: SameProcessProjectionReset }
     -> AppendStopped(NotStarted(RuntimeRestart)) then
        AppendSuspended(RecoveryRequired(latest.generation_id))
   | Admitted {
