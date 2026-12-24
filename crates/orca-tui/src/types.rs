@@ -1686,6 +1686,7 @@ impl AppState {
                 message,
                 line,
                 messages: 1,
+                text: None,
             });
         }
     }
@@ -2050,7 +2051,7 @@ impl AppState {
         let revisions = std::mem::take(&mut self.transcript.message_revisions);
         let active_tail = self.transcript.assistant_stream_tail;
         let anchor = self.viewport.background_reply_anchor.take();
-        let anchor_had_separator = anchor.is_some_and(|anchor| {
+        let anchor_had_separator = anchor.as_ref().is_some_and(|anchor| {
             messages.get(anchor.message).is_some_and(|message| {
                 let previous = anchor
                     .message
@@ -2073,7 +2074,7 @@ impl AppState {
             let retain = keep(&message);
             retained_mask.push(retain);
             if retain {
-                if let Some(mut anchor) = anchor
+                if let Some(mut anchor) = anchor.clone()
                     && anchor.message == index
                 {
                     let old_previous = retained_mask.get(index.wrapping_sub(1));

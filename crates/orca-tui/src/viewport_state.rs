@@ -42,12 +42,13 @@ pub(crate) struct ViewportState {
     pub(crate) unseen_messages: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct TranscriptAnchor {
     pub(crate) message: usize,
     pub(crate) line: usize,
     /// The completed reply can present several streamed rows as one block.
     pub(crate) messages: usize,
+    pub(crate) text: Option<String>,
 }
 
 impl Default for ViewportState {

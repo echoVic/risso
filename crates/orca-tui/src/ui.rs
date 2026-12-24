@@ -1383,10 +1383,19 @@ pub(crate) fn render_live_messages(
             && let Some(last) = cache.message_row_range(anchor.message + anchor.messages - 1)
             && let Some(base) = cache.message_row_range(live_start)
         {
-            requested_scroll = first
+            let fallback = first
                 .start
-                .saturating_add(anchor.line.min((last.end - first.start).saturating_sub(1)))
-                .saturating_sub(base.start);
+                .saturating_add(anchor.line.min((last.end - first.start).saturating_sub(1)));
+            let row = anchor.text.as_deref().and_then(|text| {
+                (first.start..last.end)
+                    .filter(|&row| {
+                        cache
+                            .row_text_at(row)
+                            .is_some_and(|line| line.trim_start_matches(['●', ' ']) == text)
+                    })
+                    .min_by_key(|row| row.abs_diff(fallback))
+            });
+            requested_scroll = row.unwrap_or(fallback).saturating_sub(base.start);
         }
     }
     state.refresh_transcript_search();

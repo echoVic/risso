@@ -2663,7 +2663,7 @@ impl AppState {
         let at = self.transcript.messages.len() - tail;
         let count = reply.rows.len();
         self.splice_background_reply_rows(at, reply.position, reply.rows);
-        if let Some(line) = partial_line {
+        if let Some((line, text)) = partial_line {
             let message = at + usize::from(has_label);
             let previous = message
                 .checked_sub(1)
@@ -2673,6 +2673,7 @@ impl AppState {
                 message,
                 line: line + usize::from(separator),
                 messages: count - usize::from(has_label),
+                text,
             });
         }
     }
@@ -2680,7 +2681,7 @@ impl AppState {
     fn remove_handed_off_reply(
         &mut self,
         operation: &orca_runtime::surface::SurfaceOperationId,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Option<String>)> {
         let mut partial_line = None;
         if let Some(handed_off) = self.transcript.handed_off_reply_revisions.remove(operation) {
             self.anchor_background_reply_view();
@@ -2694,7 +2695,7 @@ impl AppState {
                             | ChatMessage::ProposedPlan(_)
                     )
             };
-            if let Some(anchor) = self.viewport.background_reply_anchor
+            if let Some(anchor) = self.viewport.background_reply_anchor.as_ref()
                 && self
                     .transcript
                     .messages
@@ -2720,10 +2721,15 @@ impl AppState {
                         .and_then(|index| self.transcript.messages.get(index));
                     let separator =
                         crate::ui::leading_blank(previous, &self.transcript.messages[first]);
-                    partial_line = Some(
+                    let text = cache
+                        .row_text_at(anchor_rows.start + anchor.line)
+                        .map(|text| text.trim_start_matches(['●', ' ']).to_owned())
+                        .filter(|text| !text.trim().is_empty());
+                    partial_line = Some((
                         (anchor_rows.start - first_rows.start + anchor.line)
                             .saturating_sub(usize::from(separator)),
-                    );
+                        text,
+                    ));
                 }
             }
             let revisions = self.transcript.message_revisions.clone();
