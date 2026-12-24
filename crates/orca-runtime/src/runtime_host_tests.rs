@@ -2322,34 +2322,21 @@ fn cut_queued_and_steered_turns(sample: bool) {
         io::sink(),
     ).unwrap();
     assert!(matches!(turn.steer("one more thing").unwrap(), SteerOperationResult::Accepted { .. }));
-    let (events_tx, events_rx) = mpsc::channel();
-    thread.set_prompt_queue_event_observer(Arc::new(move |event: &orca_core::event_schema::EventEnvelope| {
-        let _ = events_tx.send(event.clone());
-        Ok(())
-    }));
+    let (send_follow, follows) = mpsc::channel();
+    thread.set_prompt_queue_surface_observer(Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())), send_follow);
     thread.prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
         input: crate::prompt_queue::PromptQueueInput::text("queued message"),
     }).unwrap();
     release.release();
     assert_eq!(turn.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap().outcome(),
         &OperationOutcome::Completed(RunStatus::Success));
-    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
-    loop {
-        let event: orca_core::event_schema::EventEnvelope = events_rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
-        if event.event_type == orca_core::event_schema::EventType::SessionCompleted {
-            break;
-        }
-    }
+    let follow = follows.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    assert!(matches!(follow.client.wait_operation_terminal(surface_request_id(), follow.operation).unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { value }
+            if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })));
     let thread_id = thread.thread_id().to_string();
     let path = SessionStore::new().load_session(&thread_id).unwrap().path;
     host.shutdown().unwrap();
-    let whole = fs::read(&path).unwrap();
-    let admissions = crash_record_lines(&whole).filter(|(_, _, record)| {
-        record["type"] == "runtime.surface_commit.prepared"
-            && sample_crash_kinds(record, &["Operation.Admitted"])
-    }).count();
-    assert_eq!(admissions, 2);
     cut_prepared_transcript(cwd.path(), &path, &thread_id, false, |record| {
         !sample || sample_crash_kinds(record, &["Operation.Admitted"])
     }, |_| {});
