@@ -605,6 +605,25 @@ impl AppState {
                     self.announce_visible_agent_lines();
                 }
             }
+            TuiEvent::BackgroundReplySnapshot(cursor) => {
+                self.transcript.background_reply_snapshot = Some(cursor);
+            }
+            TuiEvent::BackgroundReplyLanded(reply) => {
+                self.apply_background_reply(*reply);
+            }
+            TuiEvent::BackgroundReplyHandoff(operation) => {
+                let start = self.current_call_boundary().map_or(0, |row| row + 1);
+                self.flush_proposed_plan_parser();
+                self.finish_assistant_stream();
+                if let Some(revisions) = self.transcript.message_revisions.get(start..)
+                    && let (Some(first), Some(last)) =
+                        (revisions.iter().min(), revisions.iter().max())
+                {
+                    self.transcript
+                        .handed_off_reply_revisions
+                        .insert(operation, *first..=*last);
+                }
+            }
             TuiEvent::NewSessionStarted => {
                 crate::console::terminal::conversation_changed(self);
                 self.clear_command_surface();
@@ -1006,11 +1025,8 @@ impl AppState {
             }
             TuiEvent::AssistantStreamClosed => {
                 if !self.suppress_background_main_session_output {
-                    if !self.transcript.pending_deliveries.is_empty() {
-                        self.flush_proposed_plan_parser();
-                        self.finish_assistant_stream();
-                    }
-                    self.transcript.assistant_reply_open = false;
+                    self.flush_proposed_plan_parser();
+                    self.finish_assistant_stream();
                 }
             }
             TuiEvent::AssistantReplyKept(reason) => {
@@ -2600,18 +2616,74 @@ impl AppState {
     pub(crate) fn current_turn_proposed_plan(&self) -> Option<String> {
         self.transcript
             .messages
-            .get(
-                self.transcript
-                    .finalized_count
-                    .min(self.transcript.messages.len())..,
-            )
-            .into_iter()
-            .flatten()
+            .iter()
+            .zip(&self.transcript.message_revisions)
+            .skip(self.transcript.finalized_count)
             .rev()
-            .find_map(|message| match message {
-                ChatMessage::ProposedPlan(plan) if !plan.trim().is_empty() => Some(plan.clone()),
+            .find_map(|(message, revision)| match message {
+                ChatMessage::ProposedPlan(plan)
+                    if !plan.trim().is_empty()
+                        && !self.transcript.background_plan_revisions.contains(revision) =>
+                {
+                    Some(plan.clone())
+                }
                 _ => None,
             })
+    }
+
+    fn apply_background_reply(&mut self, mut reply: crate::surface_projection::BackgroundReply) {
+        if self
+            .transcript
+            .background_reply_snapshot
+            .as_ref()
+            .is_some_and(|cursor| reply.position < cursor.next_seq.get())
+            || !self.transcript.shown_background_replies.insert(reply.id)
+        {
+            return;
+        }
+        if let Some(handed_off) = self
+            .transcript
+            .handed_off_reply_revisions
+            .remove(&reply.operation)
+        {
+            let revisions = self.transcript.message_revisions.clone();
+            let mut revisions = revisions.into_iter();
+            self.retain_messages(|row| {
+                let revision = revisions.next();
+                !revision.is_some_and(|id| handed_off.contains(&id))
+                    || !matches!(
+                        row,
+                        ChatMessage::Assistant(_)
+                            | ChatMessage::AssistantChunk { .. }
+                            | ChatMessage::Reasoning { .. }
+                            | ChatMessage::ProposedPlan(_)
+                    )
+            });
+        }
+        if let Some(text) = reply.label.take() {
+            reply.rows.insert(
+                0,
+                ChatMessage::System {
+                    text,
+                    expanded: false,
+                },
+            );
+        }
+        // Items of an open foreground response commit after this reply. Keep
+        // its live reasoning, text, plan and receiving call rows together.
+        let at = if self.transcript.assistant_reply_open {
+            self.current_call_boundary()
+                .map_or(self.transcript.call_start, |row| row + 1)
+                .min(
+                    self.transcript
+                        .assistant_stream_tail
+                        .unwrap_or(self.transcript.messages.len()),
+                )
+        } else {
+            self.transcript.messages.len()
+        };
+        self.splice_background_reply_rows(at, reply.rows);
+        self.scroll_to_bottom();
     }
 
     /// Move the live plan out of the bottom panel and into the scrollback as an archived

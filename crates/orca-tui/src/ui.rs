@@ -3226,6 +3226,30 @@ fn append_system_lines(
     width: usize,
     theme: &Theme,
 ) {
+    if let Some(prompt) = text
+        .strip_prefix("── Reply to “")
+        .and_then(|text| text.strip_suffix("” ──"))
+    {
+        let available = width.saturating_sub(GUTTER_WIDTH);
+        let prompt = truncate_to_display_width(
+            prompt,
+            available.saturating_sub("── Reply to “” ──".chars().count()),
+        );
+        let rule = truncate_to_display_width(&format!("── Reply to “{prompt}” ──"), available);
+        lines.push(Line::from(vec![
+            Span::raw(GUTTER_CONTINUATION),
+            Span::styled(rule, theme.dim_style()),
+        ]));
+        return;
+    }
+    if text == "── Reply of a background turn ──" {
+        let rule = truncate_to_display_width(text, width.saturating_sub(GUTTER_WIDTH));
+        lines.push(Line::from(vec![
+            Span::raw(GUTTER_CONTINUATION),
+            Span::styled(rule, theme.dim_style()),
+        ]));
+        return;
+    }
     let notice = system_notice_lines(text, theme.muted_style(), true);
     let rows = notice_rows(&notice, width);
     if (rows <= 2 && !text.starts_with(recap_view::TRANSCRIPT_HEADER)) || expanded || force_expand {
@@ -3277,6 +3301,10 @@ fn notice_rows(lines: &[Line<'_>], width: usize) -> usize {
 /// Rows a notice takes in full once the transcript wraps it at `width`: what
 /// decides whether it collapses, for the renderer and the hit test alike.
 pub(crate) fn system_notice_rows(text: &str, width: usize) -> usize {
+    if text.starts_with("── Reply to “") || text == "── Reply of a background turn ──"
+    {
+        return 1;
+    }
     notice_rows(&system_notice_lines(text, Style::default(), true), width)
 }
 

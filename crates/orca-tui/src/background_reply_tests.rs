@@ -197,6 +197,371 @@ fn a_reply_with_two_calls_the_mode_runs_runs_both() {
     tui.quit();
 }
 
+#[test]
+fn the_next_request_includes_the_background_reply_after_its_prompt() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.say("**Background answer.**", 120);
+    tui.until("the background turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.send("Next question.");
+    let request = model.next();
+    let messages = request.body["messages"].as_array().unwrap();
+    let conversation: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(
+        conversation,
+        [
+            "Look at the files.",
+            "**Background answer.**",
+            "Next question."
+        ]
+    );
+    assert!(!messages.iter().any(|message| {
+        message["content"]
+            .as_str()
+            .is_some_and(|content| content.starts_with("[The next message is your reply"))
+    }));
+    request.say("Next answer.", 150);
+}
+
+#[test]
+fn the_background_reply_appears_once_after_its_prompt() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.say("**Background answer.**", 120);
+    tui.until("the background reply to appear", |state| {
+        crate::rewind_background_tests::rows(state)
+            .iter()
+            .any(|row| row == "assistant: **Background answer.**")
+    });
+    assert_eq!(
+        crate::rewind_background_tests::rows(&tui.state),
+        [
+            "user: Look at the files.",
+            "assistant: **Background answer.**"
+        ]
+    );
+}
+
+const BACKGROUND_ANSWER: &str = "Background answer.";
+const LATER_ANSWER: &str = "Later answer.";
+const REPLY_RULE: &str = "── Reply to “Look at the files.” ──";
+const REPLY_CONTEXT: &str = "[The next message is your reply to an earlier message of the user: \"Look at the files.\". That turn ran in the background while the conversation went on.]";
+
+fn reply_rows(messages: &[crate::transcript_state::ChatMessage]) -> Vec<String> {
+    use crate::transcript_state::ChatMessage;
+    messages
+        .iter()
+        .filter_map(|row| match row {
+            ChatMessage::User(text)
+            | ChatMessage::Assistant(text)
+            | ChatMessage::AssistantChunk { text, .. } => Some(text.trim().to_owned()),
+            ChatMessage::System { text, .. } if text == REPLY_RULE => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn background_answer_is_visible(state: &AppState) -> bool {
+    reply_rows(&state.transcript.messages)
+        .iter()
+        .any(|row| row == BACKGROUND_ANSWER)
+}
+
+#[derive(Clone, Copy)]
+enum ReplyRewind {
+    Esc,
+    EarlierPrompt,
+    LaterPrompt,
+}
+
+fn cut_background_reply(how: ReplyRewind, later: Option<bool>) {
+    use crate::rewind_background_tests::{esc, rewind_to};
+    let (home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let foreground = later.map(|_| {
+        tui.send("Later question.");
+        model.next()
+    });
+    let end_later = |tui: &mut Tui, request: HeldRequest| {
+        request.say(LATER_ANSWER, 150);
+        tui.until_event("the later turn to end", |event| {
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        });
+    };
+    let mut foreground = foreground;
+    if later == Some(false) {
+        end_later(&mut tui, foreground.take().unwrap());
+    }
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until("the background answer", background_answer_is_visible);
+    if let Some(request) = foreground {
+        end_later(&mut tui, request);
+    }
+    let event = match how {
+        ReplyRewind::Esc => esc(&mut tui),
+        ReplyRewind::EarlierPrompt => rewind_to(&mut tui, "Look at the files."),
+        ReplyRewind::LaterPrompt => rewind_to(&mut tui, "Later question."),
+    };
+    assert!(
+        matches!(
+            event,
+            TuiEvent::Backtracked { .. } | TuiEvent::RewindCompleted(_)
+        ),
+        "{event:?}"
+    );
+    let earlier_kept = later.is_some() && !matches!(how, ReplyRewind::EarlierPrompt);
+    let expected = if earlier_kept {
+        vec!["Look at the files."]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(reply_rows(&tui.state.transcript.messages), expected);
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
+        expected
+    );
+    let session = session_of(&tui);
+    tui.quit();
+    drop(model);
+    let (model, mut tui) = crate::rewind_background_tests::start_in(home.path(), |config| {
+        config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    });
+    tui.until_event("the rewound conversation on reopen", |event| {
+        matches!(event, TuiEvent::HistoryLoaded { .. })
+    });
+    assert_eq!(reply_rows(&tui.state.transcript.messages), expected);
+    tui.send("Next question.");
+    let next = model.next();
+    let messages = next.body["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .any(|m| m["content"] == "Look at the files."),
+        earlier_kept
+    );
+    for removed in [
+        BACKGROUND_ANSWER,
+        REPLY_CONTEXT,
+        "Later question.",
+        LATER_ANSWER,
+    ] {
+        assert!(
+            !messages.iter().any(|m| m["content"] == removed),
+            "{removed}"
+        );
+    }
+    next.say("Next answer.", 150);
+}
+
+#[test]
+fn esc_takes_back_the_background_reply_with_its_prompt() {
+    cut_background_reply(ReplyRewind::Esc, None);
+}
+
+#[test]
+fn esc_takes_back_the_background_reply_that_landed_during_the_later_turn() {
+    cut_background_reply(ReplyRewind::Esc, Some(true));
+}
+
+#[test]
+fn esc_takes_back_the_background_reply_that_landed_after_the_later_turn() {
+    cut_background_reply(ReplyRewind::Esc, Some(false));
+}
+
+#[test]
+fn rewinding_to_the_background_prompt_takes_back_its_delayed_reply() {
+    cut_background_reply(ReplyRewind::EarlierPrompt, Some(true));
+}
+
+#[test]
+fn rewinding_to_the_later_prompt_takes_back_the_background_reply_that_landed_during_it() {
+    cut_background_reply(ReplyRewind::LaterPrompt, Some(true));
+}
+
+#[test]
+fn rewinding_to_the_later_prompt_takes_back_the_background_reply_that_landed_after_it() {
+    cut_background_reply(ReplyRewind::LaterPrompt, Some(false));
+}
+
+#[test]
+fn the_background_reply_lands_during_a_later_turn_and_the_next_request_keeps_tool_pairs() {
+    let (home, model, background, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    tui.send("Later question.");
+    let foreground = model.next();
+    foreground.call("read_file", serde_json::json!({"path": "one.txt"}), 120);
+    let foreground = model.next();
+    each_call_has_one_result(&foreground.body, &["call-1"]);
+    background.say(BACKGROUND_ANSWER, 150);
+    tui.until(
+        "the background answer while the later turn is still running",
+        background_answer_is_visible,
+    );
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages),
+        [
+            "Look at the files.",
+            "Later question.",
+            REPLY_RULE,
+            BACKGROUND_ANSWER
+        ]
+    );
+    assert_eq!(tui.state.status, crate::types::AppStatus::Running);
+    foreground.say(LATER_ANSWER, 150);
+    tui.until_event("the later turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    let shown = reply_rows(&tui.state.transcript.messages);
+    assert_eq!(
+        shown,
+        [
+            "Look at the files.",
+            "Later question.",
+            REPLY_RULE,
+            BACKGROUND_ANSWER,
+            LATER_ANSWER
+        ]
+    );
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::read_back_rows(&tui)),
+        shown
+    );
+    tui.send("Next question.");
+    let next = model.next();
+    let messages = next.body["messages"].as_array().unwrap();
+    let tool = messages.iter().position(|m| m["role"] == "tool").unwrap();
+    assert_eq!(
+        messages[tool - 1]["tool_calls"][0]["id"],
+        messages[tool]["tool_call_id"]
+    );
+    let background = messages
+        .iter()
+        .position(|m| m["content"] == BACKGROUND_ANSWER)
+        .unwrap();
+    assert_eq!(messages[background - 2]["content"], LATER_ANSWER);
+    assert_eq!(messages[background - 1]["role"], "system");
+    assert_eq!(messages[background - 1]["content"], REPLY_CONTEXT);
+    next.say("Next answer.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    let session = session_of(&tui);
+    let shown = reply_rows(&tui.state.transcript.messages);
+    tui.quit();
+    drop(model);
+    assert_eq!(
+        reply_rows(&crate::rewound_rows_tests::reopened_rows(
+            home.path(),
+            session
+        )),
+        shown
+    );
+}
+
+#[test]
+fn a_background_plan_is_folded_into_the_reply_and_does_not_open_approval() {
+    use crate::transcript_state::ChatMessage;
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+    let text =
+        "Before the plan.\n<proposed_plan>\n1. Read the file.\n</proposed_plan>\nAfter the plan.";
+    request.say_with_reasoning(text, "I should read the file.", "stop");
+    tui.until("the background plan to land", |state| {
+        state.transcript.messages.iter().any(|row| {
+            matches!(row,
+        ChatMessage::ProposedPlan(plan) if plan.contains("1. Read the file."))
+        })
+    });
+    let rows: Vec<_> = tui
+        .state
+        .transcript
+        .messages
+        .iter()
+        .filter(|row| {
+            matches!(
+                row,
+                ChatMessage::Reasoning { .. }
+                    | ChatMessage::Assistant(_)
+                    | ChatMessage::ProposedPlan(_)
+            )
+        })
+        .collect();
+    assert!(
+        matches!(rows.as_slice(), [
+        ChatMessage::Reasoning { text, expanded: false }, ChatMessage::Assistant(before),
+        ChatMessage::ProposedPlan(_), ChatMessage::Assistant(after),
+    ] if text == "I should read the file." && before.trim() == "Before the plan." && after.trim() == "After the plan."),
+        "{rows:?}"
+    );
+    assert!(tui.state.plan_approval_dialog.is_none());
+    tui.send("Next question.");
+    let next = model.next();
+    let reply = next.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["content"] == text)
+        .unwrap();
+    assert_eq!(reply["role"], "assistant");
+    assert!(reply["reasoning_content"].is_null());
+    next.say("Next answer.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    assert!(tui.state.plan_approval_dialog.is_none());
+}
+
+#[test]
+fn a_cut_short_background_reply_reaches_the_screen_and_the_next_request() {
+    use crate::transcript_state::ChatMessage;
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.say_with_reasoning(BACKGROUND_ANSWER, "Thinking.", "length");
+    tui.until("the retained reply", |state| {
+        state.transcript.messages.iter().any(|row| {
+            matches!(
+                row,
+                ChatMessage::AssistantCutShort(orca_core::conversation::CutShort::OutputLimit)
+            )
+        })
+    });
+    assert!(background_answer_is_visible(&tui.state));
+    tui.send("Next question.");
+    let next = model.next();
+    assert!(
+        next.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == BACKGROUND_ANSWER)
+    );
+    next.say("Next answer.", 150);
+}
+
+#[test]
+fn a_reply_to_a_turn_brought_back_before_it_came_appears_once() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !task.is_backgrounded)
+    });
+    request.say(BACKGROUND_ANSWER, 120);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    assert_eq!(
+        reply_rows(&tui.state.transcript.messages),
+        ["Look at the files.", BACKGROUND_ANSWER]
+    );
+}
+
 /// The first call needs nobody, the second does: the person is still
 /// asked for the second, in the conversation.
 #[test]

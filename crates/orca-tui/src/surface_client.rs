@@ -1272,6 +1272,21 @@ pub(crate) fn foreground_task(
         let delivery_watermark = controller.surface_delivery_watermark(&operation_id);
         let terminal_status = projection.terminal_status_for_operation(&operation_id);
         let terminal_diagnostic = projection.terminal_diagnostic_for_operation(&operation_id);
+        if terminal_status.is_some() {
+            let replies = projection.background_replies_for(&operation_id);
+            if !replies.is_empty() {
+                for reply in replies {
+                    let _ = event_tx.send(
+                        TuiEvent::BackgroundReplyLanded(Box::new(reply))
+                            .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+                    );
+                }
+                controller.remember_surface_terminal_delivery(operation_id);
+                return Ok(SurfaceProjectionState::from_surface_snapshot(
+                    &attachment.baseline.snapshot,
+                ));
+            }
+        }
         if terminal_status.is_some() && controller.surface_terminal_was_delivered(&operation_id) {
             return Err(format!(
                 "surface task '{task_id}' terminal output was already delivered"
@@ -3172,6 +3187,7 @@ fn drain_operation_with_boundary(
                         operation_id.clone(),
                         projection.delivery_watermark(operation_id),
                     );
+                    let _ = event_tx.send(TuiEvent::BackgroundReplyHandoff(operation_id.clone()));
                     if let Err(error) = spawn_background_presentation(
                         surface,
                         operation_id.clone(),
@@ -3718,6 +3734,7 @@ pub(crate) fn follow_queue_operation_with_read(
             break;
         }
         if projection.operation_is_runtime_backgrounded(&follow.operation) {
+            let _ = sender.send(TuiEvent::BackgroundReplyHandoff(follow.operation.clone()));
             spawn_background_presentation(
                 &owner.surface(),
                 follow.operation,
@@ -3773,6 +3790,7 @@ fn monitor_background_presentation(
 ) -> io::Result<()> {
     let mut approval_notice_sent = false;
     let mut last_task = None;
+    let mut shown_replies = BTreeSet::new();
     loop {
         if background_presentation_stopped(controller, cancellation) {
             return Ok(());
@@ -3827,6 +3845,17 @@ fn monitor_background_presentation(
         };
         let mut projection =
             TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+        if !publish_background_replies(
+            &projection,
+            operation_id,
+            &mut shown_replies,
+            controller,
+            event_tx,
+            cancellation,
+        ) {
+            detach(surface, &attachment.client);
+            return Ok(());
+        }
         let baseline_projection =
             SurfaceProjectionState::from_surface_snapshot(&attachment.baseline.snapshot);
         if !send_background_presentation_event(
@@ -3889,6 +3918,16 @@ fn monitor_background_presentation(
                         .find(|event| matches!(event, TuiEvent::SurfaceProjectionSynced(_)));
                     let current_task =
                         projection.background_task_summary_for_operation(operation_id);
+                    if !publish_background_replies(
+                        &projection,
+                        operation_id,
+                        &mut shown_replies,
+                        controller,
+                        event_tx,
+                        cancellation,
+                    ) {
+                        break false;
+                    }
                     if let Some(event) = projection_sync
                         && !send_background_presentation_event(
                             event_tx,
@@ -3922,6 +3961,9 @@ fn monitor_background_presentation(
                                 ended,
                             );
                         }
+                        if !shown_replies.is_empty() {
+                            controller.remember_surface_terminal_delivery(operation_id.clone());
+                        }
                         break false;
                     }
                 }
@@ -3935,6 +3977,30 @@ fn monitor_background_presentation(
             return Ok(());
         }
     }
+}
+
+fn publish_background_replies(
+    projection: &TuiSurfaceProjection,
+    operation_id: &SurfaceOperationId,
+    shown: &mut BTreeSet<orca_runtime::surface::SurfaceItemId>,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    cancellation: &SurfacePresentationCancellation,
+) -> bool {
+    for reply in projection.background_replies_for(operation_id) {
+        if shown.insert(reply.id.clone())
+            && !send_background_presentation_event(
+                event_tx,
+                controller,
+                cancellation,
+                TuiEvent::BackgroundReplyLanded(Box::new(reply))
+                    .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+            )
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn publish_background_approval_notice(

@@ -686,8 +686,9 @@ impl AppState {
             .any(is_backgrounded_approval_main_session);
         let has_backgrounded_approval_main_session =
             tasks.iter().any(is_backgrounded_approval_main_session);
-        self.suppress_background_main_session_output = has_backgrounded_running_main_session;
-        if has_backgrounded_running_main_session {
+        self.suppress_background_main_session_output =
+            has_backgrounded_running_main_session && self.foreground_operation_id().is_none();
+        if self.suppress_background_main_session_output {
             self.set_status(AppStatus::Idle);
         }
         let should_reveal_background_task =

@@ -495,6 +495,12 @@ pub enum TuiEvent {
     },
     #[doc(hidden)]
     SurfaceProjectionSynced(Box<crate::surface_projection::SurfaceProjectionState>),
+    #[doc(hidden)]
+    BackgroundReplyLanded(Box<crate::surface_projection::BackgroundReply>),
+    #[doc(hidden)]
+    BackgroundReplyHandoff(orca_runtime::surface::SurfaceOperationId),
+    #[doc(hidden)]
+    BackgroundReplySnapshot(orca_runtime::surface::SurfaceCursor),
     TurnStarted {
         turn: u32,
         task: Option<TuiTaskLifecycle>,

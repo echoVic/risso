@@ -1689,6 +1689,12 @@ pub(crate) fn project_returned_main_with_label(
     .map_err(|error| error.to_string())?;
     send_attached_event(sender, attachment, conversation.into_event(label))
         .map_err(|error| error.to_string())?;
+    send_attached_event(
+        sender,
+        attachment,
+        TuiEvent::BackgroundReplySnapshot(snapshot.cursor.clone()),
+    )
+    .map_err(|error| error.to_string())?;
     if let Some(generation) = snapshot
         .foreground_operation
         .as_ref()

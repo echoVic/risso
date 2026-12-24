@@ -124,6 +124,12 @@ pub(crate) struct TranscriptState {
     pub(crate) assistant_stream: StreamingMarkdownAssembler,
     pub(crate) assistant_stream_tail: Option<usize>,
     pub(crate) assistant_reply_open: bool,
+    pub(crate) background_reply_snapshot: Option<orca_runtime::surface::SurfaceCursor>,
+    pub(crate) shown_background_replies:
+        std::collections::HashSet<orca_runtime::surface::SurfaceItemId>,
+    pub(crate) handed_off_reply_revisions:
+        HashMap<orca_runtime::surface::SurfaceOperationId, std::ops::RangeInclusive<u64>>,
+    pub(crate) background_plan_revisions: std::collections::HashSet<u64>,
     pub(crate) pending_deliveries: Vec<PresentedDelivery>,
 }
 

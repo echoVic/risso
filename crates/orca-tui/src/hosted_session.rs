@@ -11,6 +11,7 @@ use orca_core::config::HistoryMode;
 use orca_core::conversation::{ImageInput, Message, is_internal_image_analysis};
 use orca_core::event_schema::{EventEnvelope, EventType};
 use orca_core::plan_types::{PlanItem, PlanStatus};
+use orca_core::proposed_plan::{ProposedPlanSegment, ProposedPlanStreamParser};
 use orca_mcp::{
     McpElicitationHandler, McpElicitationMode, McpElicitationRequest, McpElicitationResponse,
 };
@@ -949,6 +950,7 @@ pub(crate) fn project_hosted_thread_attached(
     attachment: SessionAttachmentId,
     root_event_tx: &mpsc::Sender<TuiEvent>,
 ) -> Result<(), String> {
+    let cursor = projection.cursor.clone();
     send_attached_event(
         root_event_tx,
         attachment,
@@ -956,7 +958,13 @@ pub(crate) fn project_hosted_thread_attached(
     )
     .map_err(|error| error.to_string())?;
     send_attached_event(root_event_tx, attachment, conversation.into_event(label))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    send_attached_event(
+        root_event_tx,
+        attachment,
+        TuiEvent::BackgroundReplySnapshot(cursor),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn snapshot_plan(
@@ -1039,6 +1047,9 @@ fn emit_history_from_snapshot(
             plan,
             label: label.to_string(),
         })
+        .map_err(|error| error.to_string())?;
+    event_tx
+        .send(TuiEvent::BackgroundReplySnapshot(snapshot.cursor.clone()))
         .map_err(|error| error.to_string())?;
     event_tx
         .send(TuiEvent::SurfaceProjectionSynced(Box::new(
@@ -1492,6 +1503,7 @@ pub(crate) struct HistoryReplay {
     /// Whether a message the live conversation showed no row for gets none
     /// (see [`HistoryReplay::drawn_only`]).
     drawn_only: bool,
+    background_reply_label: Option<String>,
 }
 
 /// Reads a saved conversation in order for the finished workflows its
@@ -1677,6 +1689,49 @@ impl HistoryReplay {
             .enumerate()
             .flat_map(|(position, message)| {
                 if let Some(rows) = by_message.remove(&position) {
+                    return rows;
+                }
+                if let Some(prompt) = orca_runtime::saved_view::background_reply_prompt(&message) {
+                    self.background_reply_label =
+                        Some(crate::surface_projection::background_reply_label(prompt));
+                    return Vec::new();
+                }
+                if let Some(label) = self.background_reply_label.take()
+                    && let Message::Assistant {
+                        content: Some(content),
+                        reasoning_content,
+                        tool_calls,
+                        cut_short,
+                        ..
+                    } = &message
+                    && tool_calls.is_empty()
+                {
+                    let mut rows = vec![crate::surface_projection::background_reply_rule(label)];
+                    if let Some(text) = reasoning_content.as_ref().filter(|text| !text.is_empty()) {
+                        rows.push(ChatMessage::Reasoning {
+                            text: text.clone(),
+                            expanded: false,
+                        });
+                    }
+                    let mut parser = ProposedPlanStreamParser::default();
+                    let segments = parser.push(content);
+                    for segment in segments.into_iter().chain(parser.finish()) {
+                        match segment {
+                            ProposedPlanSegment::Agent(text) => match rows.last_mut() {
+                                Some(ChatMessage::Assistant(previous)) => previous.push_str(&text),
+                                _ => rows.push(ChatMessage::Assistant(text)),
+                            },
+                            ProposedPlanSegment::Plan(text) => match rows.last_mut() {
+                                Some(ChatMessage::ProposedPlan(previous)) => {
+                                    previous.push_str(&text)
+                                }
+                                _ => rows.push(ChatMessage::ProposedPlan(text)),
+                            },
+                        }
+                    }
+                    if let Some(reason) = cut_short {
+                        rows.push(ChatMessage::AssistantCutShort(*reason));
+                    }
                     return rows;
                 }
                 let drawn = !self.drawn_only || orca_runtime::saved_view::is_drawn(&message);

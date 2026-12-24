@@ -297,6 +297,14 @@ impl HeldRequest {
         self.answer(serde_json::json!({"content": text}), "stop", prompt_tokens);
     }
 
+    pub(crate) fn say_with_reasoning(self, text: &str, reasoning: &str, finish: &str) {
+        self.answer(
+            serde_json::json!({"content": text, "reasoning_content": reasoning}),
+            finish,
+            120,
+        );
+    }
+
     /// Answers with a call of tool `name` with `arguments`, having read
     /// `prompt_tokens` tokens.
     pub(crate) fn call(self, name: &str, arguments: serde_json::Value, prompt_tokens: u64) {

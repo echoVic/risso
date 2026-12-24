@@ -1673,6 +1673,38 @@ impl AppState {
         }
     }
 
+    pub(crate) fn splice_background_reply_rows(&mut self, at: usize, rows: Vec<ChatMessage>) {
+        self.reconcile_message_tracking();
+        let count = rows.len();
+        let mut revisions = Vec::with_capacity(count);
+        for row in &rows {
+            let revision = self.allocate_message_revision();
+            if matches!(row, ChatMessage::ProposedPlan(_)) {
+                self.transcript.background_plan_revisions.insert(revision);
+            }
+            revisions.push(revision);
+        }
+        self.transcript.messages.splice(at..at, rows);
+        self.transcript.message_revisions.splice(at..at, revisions);
+        self.transcript.render_cache.clear();
+        self.rebuild_tool_call_indices();
+        if let Some(tail) = &mut self.transcript.assistant_stream_tail
+            && *tail >= at
+        {
+            *tail += count;
+        }
+        if self.transcript.call_start >= at {
+            self.transcript.call_start += count;
+        }
+        if self.transcript.finalized_count >= at {
+            self.transcript.finalized_count += count;
+        }
+        if !self.viewport.auto_scroll {
+            self.viewport.unseen_messages = self.viewport.unseen_messages.saturating_add(count);
+        }
+        self.invalidate_selection();
+    }
+
     pub(crate) fn current_turn_has_diagnostic(&self) -> bool {
         self.turn_diagnostic_seen
     }
@@ -1707,6 +1739,8 @@ impl AppState {
     /// held back until the reply ends.
     pub(crate) fn replace_rows(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
         self.reset_assistant_stream();
+        self.transcript.handed_off_reply_revisions.clear();
+        self.transcript.background_plan_revisions.clear();
         // Local welcome notices are absent from authoritative history snapshots.
         self.transcript
             .messages
@@ -1733,6 +1767,10 @@ impl AppState {
 
     pub(crate) fn clear_messages(&mut self) {
         self.reset_assistant_stream();
+        self.transcript.background_reply_snapshot = None;
+        self.transcript.shown_background_replies.clear();
+        self.transcript.handed_off_reply_revisions.clear();
+        self.transcript.background_plan_revisions.clear();
         self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
         self.transcript.search.reset();
