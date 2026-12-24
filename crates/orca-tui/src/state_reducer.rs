@@ -1025,8 +1025,11 @@ impl AppState {
             }
             TuiEvent::AssistantStreamClosed => {
                 if !self.suppress_background_main_session_output {
-                    self.flush_proposed_plan_parser();
-                    self.finish_assistant_stream();
+                    if !self.transcript.pending_deliveries.is_empty() {
+                        self.flush_proposed_plan_parser();
+                        self.finish_assistant_stream();
+                    }
+                    self.transcript.assistant_reply_open = false;
                 }
             }
             TuiEvent::AssistantReplyKept(reason) => {
@@ -2690,6 +2693,8 @@ impl AppState {
                 })
                 .unwrap_or(exists_since_call)
         } else {
+            self.flush_proposed_plan_parser();
+            self.finish_assistant_stream();
             self.transcript.messages.len()
         };
         self.splice_background_reply_rows(at, reply.rows);
