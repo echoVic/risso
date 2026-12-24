@@ -8949,6 +8949,10 @@ fn reconcile_foreground_history_on_start(
                         .iter()
                         .find(|entry| &entry.fence == fence)
                     else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
                         continue;
                     };
                     if journaled_prompt_turns.contains(&generation.logical_turn_id) {
@@ -8960,12 +8964,24 @@ fn reconcile_foreground_history_on_start(
                         ..
                     } = &generation.replayability
                     else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
                         continue;
                     };
                     if saved_digest != request_digest {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
                         continue;
                     }
                     let Some(images) = surface_request_images(request) else {
+                        tracing::warn!(
+                            kind = "user_message",
+                            "Could not restore a foreground history item"
+                        );
                         continue;
                     };
                     let (content, typed) = surface_request_prompt(request);
@@ -8986,6 +9002,7 @@ fn reconcile_foreground_history_on_start(
                         orca_core::conversation::UserOrigin::Risso
                     };
                     journaled_items.insert(item_id.clone());
+                    journaled_prompt_turns.insert(generation.logical_turn_id.clone());
                     restored.push((
                         item_id.clone(),
                         generation.logical_turn_id.clone(),
@@ -9043,19 +9060,26 @@ fn reconcile_foreground_history_on_start(
                         .iter()
                         .find(|tool| &tool.request.tool_call_id == tool_call_id)
                         .and_then(|tool| tool.result.as_ref());
-                    if let Some(result) = result {
-                        restored.push((
-                            id.clone(),
-                            turn_id.clone(),
-                            Message::Tool {
-                                tool_call_id: tool_call_id.as_str().to_owned(),
-                                content: content.as_str().to_owned(),
-                                images: Vec::new(),
-                                terminal: Some(foreground_surface_tool_terminal(result)?),
-                                pinned: *pinned,
-                            },
-                        ));
-                    }
+                    let Some(terminal) =
+                        result.and_then(|result| foreground_surface_tool_terminal(result).ok())
+                    else {
+                        tracing::warn!(
+                            kind = "tool_result",
+                            "Could not restore a foreground history item"
+                        );
+                        continue;
+                    };
+                    restored.push((
+                        id.clone(),
+                        turn_id.clone(),
+                        Message::Tool {
+                            tool_call_id: tool_call_id.as_str().to_owned(),
+                            content: content.as_str().to_owned(),
+                            images: Vec::new(),
+                            terminal: Some(terminal),
+                            pinned: *pinned,
+                        },
+                    ));
                 }
                 _ => {}
             }

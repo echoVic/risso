@@ -618,6 +618,31 @@ fn snapshot_operation_ids(snapshot: &super::SurfaceSnapshot) -> Vec<super::Surfa
         .collect()
 }
 
+fn prepared_batch_kind(batch: &SurfaceCommitBatch) -> &'static str {
+    use super::SurfaceEvent;
+    match &batch.events.as_slice()[0].event {
+        SurfaceEvent::Operation(super::OperationPatch::GenerationStopped { .. }) => {
+            "GenerationStopped"
+        }
+        SurfaceEvent::Operation(_) => "Operation",
+        SurfaceEvent::Item(_) => "Item",
+        SurfaceEvent::Assistant(_) => "Assistant",
+        SurfaceEvent::Tool(_) => "Tool",
+        SurfaceEvent::Plan(_) => "Plan",
+        SurfaceEvent::Usage(_) => "Usage",
+        SurfaceEvent::Context(_) => "Context",
+        SurfaceEvent::Interaction(_) => "Interaction",
+        SurfaceEvent::Task(_) => "Task",
+        SurfaceEvent::Workflow(_) => "Workflow",
+        SurfaceEvent::Subagent(_) => "Subagent",
+        SurfaceEvent::Goal(_) => "Goal",
+        SurfaceEvent::Settings(_) => "Settings",
+        SurfaceEvent::McpCatalog(_) => "McpCatalog",
+        SurfaceEvent::PinnedContext(_) => "PinnedContext",
+        SurfaceEvent::Session(_) => "Session",
+    }
+}
+
 fn materialized_takeover_authority(
     state: &SurfaceReducerState,
     batch: &SurfaceCommitBatch,
@@ -717,7 +742,7 @@ impl<'owner> RuntimeCommitCoordinator<'owner, JsonlSurfaceCommitLedger> {
             return Err(SurfaceCommitError::StaleOwnerEpoch);
         }
         let mut replay = ledger
-            .replay_batches()
+            .replay_for_cold_open()
             .map_err(SurfaceCommitError::Ledger)?;
         let first = replay
             .next()
@@ -776,23 +801,36 @@ impl<'owner> RuntimeCommitCoordinator<'owner, JsonlSurfaceCommitLedger> {
         coordinator.recovered_publications = recovered_publications;
         coordinator.cold_takeover_authority = materialized_takeover;
         if let Some(batch) = prepared {
-            match reduce_batch(
-                SurfaceReduceMode::Rematerialization,
-                &coordinator.state,
-                &batch,
-            ) {
-                SurfaceReduceResult::Applied { .. } => {}
-                SurfaceReduceResult::AlreadyApplied { .. } => {
-                    return Err(SurfaceCommitError::CursorRangeAlreadyConsumed);
-                }
-                SurfaceReduceResult::Rejected { error } => {
-                    return Err(SurfaceCommitError::InvalidBatch(error));
-                }
-            }
-            coordinator.next_sequence = batch.cursor_after.next_seq.get();
+            let permit_count = coordinator.issued_permits.len();
             coordinator.incomplete = Some(batch.clone());
             coordinator.recovered_prepared = Some(batch.clone());
-            coordinator.retry_incomplete_batch()?;
+            if coordinator.retry_incomplete_batch().is_err() {
+                if coordinator
+                    .ledger
+                    .drop_prepared_on_cold_open()
+                    .map_err(SurfaceCommitError::Ledger)?
+                {
+                    coordinator.retry_incomplete_batch()?;
+                } else {
+                    coordinator.incomplete = None;
+                    coordinator.recovered_prepared = None;
+                    coordinator.next_sequence = coordinator.state.snapshot().cursor.next_seq.get();
+                    coordinator.issued_permits.truncate(permit_count);
+                    tracing::warn!(
+                        kind = prepared_batch_kind(&batch),
+                        "Dropped an unfinished surface batch on open"
+                    );
+                }
+            }
+        } else if coordinator.ledger.has_prepared_line() {
+            coordinator
+                .ledger
+                .drop_prepared_on_cold_open()
+                .map_err(SurfaceCommitError::Ledger)?;
+            tracing::warn!(
+                kind = "invalid",
+                "Dropped an unfinished surface batch on open"
+            );
         }
         coordinator.cold_takeover_authority = recovered_cold_takeover_authority(
             &coordinator.state,
@@ -2895,24 +2933,6 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
         &mut self,
         batch: &SurfaceCommitBatch,
     ) -> Result<RecoveredBatchAuthority, SurfaceCommitError> {
-        // A detached Started event is an admission boundary, not a replayable
-        // projection fact. Recovery has no TaskRegistry binding receipt in
-        // the surface batch, so refusing it here prevents a self-consistent
-        // prepared payload from inventing a child owner or parent fence.
-        if batch.events.as_slice().iter().any(|event| {
-            matches!(
-                &event.event,
-                super::SurfaceEvent::Subagent(super::SubagentPatch::Started {
-                    subagent,
-                    ..
-                }) if matches!(
-                    &subagent.as_subagent().owner,
-                    super::SurfaceSubagentOwner::DetachedTask { .. }
-                )
-            )
-        }) {
-            return Err(SurfaceCommitError::StalePublisherPermit);
-        }
         let actor = self.actor_control_permit.clone();
         if permit_authorizes(
             &self.state,
@@ -3123,11 +3143,6 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
                 super::SurfaceEvent::Interaction(super::InteractionPatch::Resolved { .. }),
             ) = (&resolution_event.scope, &resolution_event.event)
         {
-            // The live winner is process-local. The public receipt alone
-            // cannot prove that the client chose Allow or Deny.
-            if self.recovered_prepared.as_ref() == Some(batch) {
-                return Err(SurfaceCommitError::StalePublisherPermit);
-            }
             let background = SurfacePublisherPermit::Background {
                 permit_id: next_permit_id(),
                 fence: fence.clone(),

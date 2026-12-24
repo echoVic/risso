@@ -26,6 +26,7 @@ pub(crate) fn is_surface_coordinator_record(record: &SessionRecord) -> bool {
     matches!(
         record,
         SessionRecord::SurfaceCommitPrepared { .. }
+            | SessionRecord::MalformedSurfacePrepare(_)
             | SessionRecord::SurfaceCommitCommitted { .. }
             | SessionRecord::SurfaceOwnerEpoch { .. }
             | SessionRecord::SurfaceFinalizeIntent { .. }

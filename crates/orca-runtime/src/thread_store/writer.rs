@@ -3,6 +3,7 @@ use crate::schedules::delivery::{DeliveryKind, PresentedDelivery, report_body};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -293,6 +294,32 @@ pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::R
     Ok(())
 }
 
+/// Remove a verified JSONL record while the caller holds the append lock.
+pub(crate) fn remove_record_unlocked(path: &Path, bytes: Range<u64>) -> io::Result<()> {
+    let mut source = open_regular_history_file(path)?;
+    if bytes.end == source.metadata()?.len() {
+        drop(source);
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(bytes.start)?;
+        file.sync_all()?;
+    } else {
+        atomic_write_with(path, AtomicWritePolicy::NoFollow, |temporary| {
+            let copied = io::copy(&mut (&mut source).take(bytes.start), temporary)?;
+            if copied != bytes.start {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            source.seek(SeekFrom::Start(bytes.end))?;
+            io::copy(&mut source, temporary)?;
+            drop(source);
+            Ok(())
+        })
+        .map_err(io::Error::other)?;
+    }
+    #[cfg(not(test))]
+    let _ = session_index::touch_path(path);
+    Ok(())
+}
+
 fn repair_incomplete_final_record(file: &mut File) -> io::Result<()> {
     let file_len = file.metadata()?.len();
     if file_len == 0 {
@@ -360,7 +387,8 @@ fn repair_incomplete_final_record(file: &mut File) -> io::Result<()> {
 }
 
 pub(crate) fn write_record_line(mut writer: impl Write, record: &SessionRecord) -> io::Result<()> {
-    if let SessionRecord::Ignorable(bytes) = record {
+    if let SessionRecord::Ignorable(bytes) | SessionRecord::MalformedSurfacePrepare(bytes) = record
+    {
         return writer.write_all(bytes);
     }
     let redacted = redact_session_record(record);
@@ -488,7 +516,9 @@ fn write_records_to(
     records: impl IntoIterator<Item = io::Result<SessionRecord>>,
 ) -> io::Result<()> {
     let lines = records.into_iter().map(|record| match record? {
-        SessionRecord::Ignorable(bytes) => Ok(bytes),
+        SessionRecord::Ignorable(bytes) | SessionRecord::MalformedSurfacePrepare(bytes) => {
+            Ok(bytes)
+        }
         record => encode_record_line(target_path, &record),
     });
     if target_path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
@@ -542,7 +572,10 @@ fn scan_session_inner(path: &Path, collect_lines: bool) -> io::Result<SessionSca
         let Ok(record) = record else {
             break;
         };
-        let skipped = matches!(record, SessionRecord::Ignorable(_));
+        let skipped = matches!(
+            record,
+            SessionRecord::Ignorable(_) | SessionRecord::MalformedSurfacePrepare(_)
+        );
         if collect_lines {
             let line_number = reader.line_number as usize;
             scan.lines
@@ -1852,6 +1885,7 @@ fn fold_transcript(
                 semantic_events.push(event);
             }
             SessionRecord::SurfaceCommitPrepared { .. }
+            | SessionRecord::MalformedSurfacePrepare(_)
             | SessionRecord::SurfaceCommitCommitted { .. }
             | SessionRecord::SurfaceOwnerEpoch { .. }
             | SessionRecord::SurfaceFinalizeIntent { .. }
@@ -2183,7 +2217,9 @@ fn redact_session_record(record: &SessionRecord) -> SessionRecord {
         SessionRecord::SnapshotRetention(record) => {
             redact_string_in_place(&mut record.session_id);
         }
-        SessionRecord::Ignorable(_) | SessionRecord::Unrecognized => {}
+        SessionRecord::Ignorable(_)
+        | SessionRecord::MalformedSurfacePrepare(_)
+        | SessionRecord::Unrecognized => {}
     }
     redacted
 }

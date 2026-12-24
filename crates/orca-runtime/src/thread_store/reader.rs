@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -242,6 +243,14 @@ impl SessionRecords {
             .trim_end_matches(['\r', '\n'])
     }
 
+    pub(crate) fn line_bytes(&self) -> &[u8] {
+        &self.line
+    }
+
+    pub(crate) fn line_range(&self, length: usize) -> Range<u64> {
+        self.offset - length as u64..self.offset
+    }
+
     fn stop(&mut self, health: StoredSessionHealth, code: &str, offset: u64) {
         self.done = true;
         self.health = health;
@@ -300,6 +309,11 @@ impl SessionRecords {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(self.text()) else {
             return self.fail(code, offset);
         };
+        if value["type"] == "runtime.surface_commit.prepared" {
+            return Some(Ok(SessionRecord::MalformedSurfacePrepare(std::mem::take(
+                &mut self.line,
+            ))));
+        }
         if assets::is_asset_record(&value) {
             let record = assets::hydrate(&self.path, value, self.images)
                 .map_err(|_| "invalid_image_asset")

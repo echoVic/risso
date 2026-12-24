@@ -63,6 +63,7 @@ use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -3169,10 +3170,18 @@ pub(crate) fn saved_tool_diffs(
     (records.health == StoredSessionHealth::Healthy).then_some(diffs)
 }
 
-#[derive(Clone, Default)]
+#[derive(PartialEq, Eq)]
+struct PreparedSurfaceLine {
+    bytes: Range<u64>,
+    digest: Sha256Digest,
+    commit_id: Option<SurfaceCommitId>,
+}
+
+#[derive(Default)]
 struct SurfaceCommitIndex {
     ordered: Vec<IndexedSurfaceCommit>,
     by_id: BTreeMap<SurfaceCommitId, usize>,
+    prepared: Option<PreparedSurfaceLine>,
     snapshot: Option<Result<crate::thread_store::SessionRecordSnapshot, SurfaceLedgerError>>,
 }
 
@@ -3193,10 +3202,10 @@ impl SurfaceCommitIndex {
         }
         let snapshot =
             SessionRecordSnapshot::open(path).map_err(JsonlSurfaceCommitLedger::io_error)?;
-        for record in snapshot
+        let mut records = snapshot
             .records(crate::thread_store::HydrateImages::NotToolMessages)
-            .map_err(JsonlSurfaceCommitLedger::io_error)?
-        {
+            .map_err(JsonlSurfaceCommitLedger::io_error)?;
+        while let Some(record) = records.next() {
             match record.map_err(JsonlSurfaceCommitLedger::io_error)? {
                 SessionRecord::SurfaceCommitPrepared {
                     commit_id,
@@ -3207,24 +3216,31 @@ impl SurfaceCommitIndex {
                     durable_revision,
                     batch,
                 } => {
-                    let batch = batch.ok_or(SurfaceLedgerError::AppendFailed)?.into_live()?;
-                    let id = Self::commit_id(&batch);
-                    if canonical_id(id) != commit_id
-                        || event_count != batch.event_count
-                        || batch_digest != batch.batch_digest.as_bytes()
-                        || cursor_before != batch.cursor_before.next_seq.get()
-                        || cursor_after != batch.cursor_after.next_seq.get()
-                        || !matches!(batch.commit_class, CommitClass::Recorded { durable_revision: revision, .. } if revision.get() == durable_revision)
-                    {
-                        return Err(SurfaceLedgerError::CommitIdentityConflict);
-                    }
-                    if let Some(existing) = index.get(id) {
-                        if existing.header != SurfaceCommitHeader::from_batch(&batch) {
-                            return Err(SurfaceLedgerError::CommitIdentityConflict);
+                    let batch = batch.and_then(|batch| batch.into_live().ok()).filter(|batch| {
+                        canonical_id(Self::commit_id(batch)) == commit_id
+                            && event_count == batch.event_count
+                            && batch_digest == batch.batch_digest.as_bytes()
+                            && cursor_before == batch.cursor_before.next_seq.get()
+                            && cursor_after == batch.cursor_after.next_seq.get()
+                            && matches!(batch.commit_class, CommitClass::Recorded { durable_revision: revision, .. } if revision.get() == durable_revision)
+                    });
+                    let id = if let Some(batch) = batch {
+                        let id = Self::commit_id(&batch).clone();
+                        if let Some(existing) = index.get(&id) {
+                            if existing.header != SurfaceCommitHeader::from_batch(&batch) {
+                                return Err(SurfaceLedgerError::CommitIdentityConflict);
+                            }
+                            continue;
                         }
-                    } else {
                         index.insert_prepared(&batch);
-                    }
+                        Some(id)
+                    } else {
+                        None
+                    };
+                    index.note_prepared(&records, records.line_bytes(), id)?;
+                }
+                SessionRecord::MalformedSurfacePrepare(line) => {
+                    index.note_prepared(&records, &line, None)?;
                 }
                 SessionRecord::SurfaceCommitCommitted {
                     commit_id,
@@ -3235,6 +3251,12 @@ impl SurfaceCommitIndex {
                 } => {
                     let id = serde_json::from_value(serde_json::Value::String(commit_id))
                         .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)?;
+                    if let Some(prepared) = &index.prepared {
+                        if prepared.commit_id.as_ref() != Some(&id) {
+                            return Err(SurfaceLedgerError::CommitIdentityConflict);
+                        }
+                        index.prepared = None;
+                    }
                     let entry = index
                         .get_mut(&id)
                         .ok_or(SurfaceLedgerError::CommitIdentityConflict)?;
@@ -3251,8 +3273,26 @@ impl SurfaceCommitIndex {
                 _ => {}
             }
         }
+        drop(records);
         index.snapshot = Some(Ok(snapshot));
         Ok(index)
+    }
+
+    fn note_prepared(
+        &mut self,
+        records: &crate::thread_store::SessionRecords,
+        line: &[u8],
+        commit_id: Option<SurfaceCommitId>,
+    ) -> Result<(), SurfaceLedgerError> {
+        if self.prepared.is_some() {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        }
+        self.prepared = Some(PreparedSurfaceLine {
+            bytes: records.line_range(line.len()),
+            digest: Sha256Digest::digest(line),
+            commit_id,
+        });
+        Ok(())
     }
 
     fn get(&self, commit_id: &SurfaceCommitId) -> Option<&IndexedSurfaceCommit> {
@@ -3365,6 +3405,12 @@ static MANUAL_COMPACTION_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<Path
     OnceLock::new();
 #[cfg(test)]
 static WORKFLOW_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+type PreparedBatchObserver = Box<dyn Fn(&SurfaceCommitBatch) + Send>;
+#[cfg(test)]
+static PREPARED_BATCH_OBSERVERS: OnceLock<Mutex<HashMap<PathBuf, PreparedBatchObserver>>> =
     OnceLock::new();
 
 pub struct JsonlSurfaceControlLedger {
@@ -3532,6 +3578,22 @@ impl JsonlSurfaceCommitLedger {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_prepared_batches_for_test(
+        path: PathBuf,
+        observer: Option<PreparedBatchObserver>,
+    ) {
+        let mut observers = PREPARED_BATCH_OBSERVERS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap();
+        if let Some(observer) = observer {
+            observers.insert(path, observer);
+        } else {
+            observers.remove(&path);
+        }
     }
 
     pub(crate) fn latest_recorded_owner_epoch(&self) -> Result<u64, SurfaceLedgerError> {
@@ -4674,6 +4736,25 @@ impl JsonlSurfaceCommitLedger {
         impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
+        self.replay_index(false)
+    }
+
+    pub(crate) fn replay_for_cold_open(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
+        self.replay_index(true)
+    }
+
+    fn replay_index(
+        &self,
+        cold_open: bool,
+    ) -> Result<
+        impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
         use crate::thread_store::SessionRecord;
         let index = self.commit_index.as_ref().map_err(Clone::clone)?;
         let records = index
@@ -4687,46 +4768,88 @@ impl JsonlSurfaceCommitLedger {
                     .map_err(Self::io_error)
             })
             .transpose()?;
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut previous_cursor_after = None;
-        let mut has_prepared = false;
         Ok(records.into_iter().flatten().filter_map(move |record| {
             let record = match record {
                 Ok(record) => record,
                 Err(error) => return Some(Err(Self::io_error(error))),
             };
-            let SessionRecord::SurfaceCommitPrepared {
-                batch: Some(batch), ..
-            } = record
-            else {
-                return None;
+            let batch = match record {
+                SessionRecord::SurfaceCommitPrepared { batch, .. } => batch,
+                SessionRecord::MalformedSurfacePrepare(_) => None,
+                _ => return None,
             };
-            let batch = match batch.into_live() {
-                Ok(batch) => batch,
-                Err(error) => return Some(Err(error)),
+            // The index already validated every committed record. Leave an
+            // invalid last prepare for the cold owner to remove.
+            let invalid =
+                || (!cold_open).then_some(Err(SurfaceLedgerError::CommitIdentityConflict));
+            let Some(batch) = batch.and_then(|batch| batch.into_live().ok()) else {
+                return invalid();
             };
             let id = SurfaceCommitIndex::commit_id(&batch);
+            let Some(indexed) = index.get(id) else {
+                return invalid();
+            };
             if !seen.insert(id.clone()) {
                 return None;
             }
-            let Some(indexed) = index.get(id) else {
-                return Some(Err(SurfaceLedgerError::CommitIdentityConflict));
-            };
             if batch.cursor_before.thread_id != self.cursor_template.thread_id
                 || previous_cursor_after.as_ref().map_or_else(
                     || batch.cursor_before.incarnation != self.cursor_template.incarnation,
                     |cursor| cursor != &batch.cursor_before,
                 )
+                || indexed.header != SurfaceCommitHeader::from_batch(&batch)
             {
-                return Some(Err(SurfaceLedgerError::CommitIdentityConflict));
+                return if indexed.committed {
+                    Some(Err(SurfaceLedgerError::CommitIdentityConflict))
+                } else {
+                    invalid()
+                };
             }
             previous_cursor_after = Some(batch.cursor_after.clone());
-            if has_prepared || indexed.header != SurfaceCommitHeader::from_batch(&batch) {
-                return Some(Err(SurfaceLedgerError::CommitIdentityConflict));
-            }
-            has_prepared = !indexed.committed;
             Some(Ok((indexed.committed, batch)))
         }))
+    }
+
+    pub(crate) fn has_prepared_line(&self) -> bool {
+        self.commit_index
+            .as_ref()
+            .is_ok_and(|index| index.prepared.is_some())
+    }
+
+    /// Returns true if a checkpoint reported failure after writing its receipt.
+    pub(crate) fn drop_prepared_on_cold_open(&mut self) -> Result<bool, SurfaceLedgerError> {
+        let _lock = crate::thread_store::acquire_file_lock(&self.path).map_err(Self::io_error)?;
+        let prepared = self
+            .commit_index
+            .as_mut()
+            .map_err(|error| error.clone())?
+            .prepared
+            .take()
+            .ok_or(SurfaceLedgerError::CommitIdentityConflict)?;
+        // Release the old file before replacing it. Recheck the exact record
+        // and its commit status on the current file under the append lock.
+        self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+        let index = SurfaceCommitIndex::load(&self.path)?;
+        if index.prepared.as_ref() != Some(&prepared) {
+            if index.prepared.is_none()
+                && prepared
+                    .commit_id
+                    .as_ref()
+                    .and_then(|id| index.get(id))
+                    .is_some_and(|entry| entry.committed)
+            {
+                self.commit_index = Ok(index);
+                return Ok(true);
+            }
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        }
+        drop(index);
+        crate::thread_store::remove_record_unlocked(&self.path, prepared.bytes)
+            .map_err(Self::io_error)?;
+        self.commit_index = Ok(SurfaceCommitIndex::load(&self.path)?);
+        Ok(false)
     }
 }
 
@@ -4829,6 +4952,12 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         index.snapshot = Some(
             crate::thread_store::SessionRecordSnapshot::open(&self.path).map_err(Self::io_error),
         );
+        #[cfg(test)]
+        if let Some(observers) = PREPARED_BATCH_OBSERVERS.get()
+            && let Some(observer) = observers.lock().unwrap().get(&self.path)
+        {
+            observer(batch);
+        }
         let receipt = DurableBatchReceipt {
             commit_id,
             durable_revision,
@@ -4880,6 +5009,12 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         let SurfaceBatchReceipt::Recorded(receipt) = receipt else {
             return Err(SurfaceLedgerError::CommitIdentityConflict);
         };
+        if matches!(
+            self.probe_commit(&receipt.commit_id, &receipt.batch_digest),
+            CommitProbe::Present(_)
+        ) {
+            return Ok(());
+        }
         #[cfg(test)]
         if self.take_pending_terminal_checkpoint_failure() {
             return Err(SurfaceLedgerError::CheckpointFailed);
@@ -4940,6 +5075,7 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
             return Err(SurfaceLedgerError::CommitIdentityConflict);
         }
         indexed.committed = true;
+        index.prepared = None;
         index.snapshot = Some(
             crate::thread_store::SessionRecordSnapshot::open(&self.path).map_err(Self::io_error),
         );
