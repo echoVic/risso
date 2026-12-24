@@ -85,6 +85,20 @@ fn persist_resume_prompt_updates(writer: &mut SessionWriter, updates: &[Message]
     }
 }
 
+fn load_resumed_conversation(
+    transcript: &SessionTranscript,
+    system_prompt: String,
+    cwd: &Path,
+) -> Conversation {
+    let mut conversation =
+        crate::history::resume_conversation_in_cwd(transcript, system_prompt, cwd);
+    conversation.strip_legacy_pinned_volatile();
+    conversation.strip_legacy_summary_messages();
+    conversation.unpin_delivered_notices();
+    crate::instructions::refresh_nested_instructions(&mut conversation, cwd);
+    conversation
+}
+
 pub(crate) struct InteractiveSessionRuntimeParts<'a> {
     pub conversation: &'a mut Conversation,
     pub writer: Option<&'a mut SessionWriter>,
@@ -543,12 +557,7 @@ impl InteractiveSession {
                     Some(t) => t,
                     None => store.load_session(selector)?,
                 };
-                let mut conv =
-                    crate::history::resume_conversation_in_cwd(&transcript, system_prompt, &cwd);
-                conv.strip_legacy_pinned_volatile();
-                conv.strip_legacy_summary_messages();
-                conv.unpin_delivered_notices();
-                crate::instructions::refresh_nested_instructions(&mut conv, &cwd);
+                let conv = load_resumed_conversation(&transcript, system_prompt, &cwd);
                 (conv, Some(transcript))
             }
             HistoryMode::ResumeAt {
@@ -564,12 +573,7 @@ impl InteractiveSession {
                 // calls) are not replayed to the model.
                 let transcript =
                     crate::thread_store::truncate_transcript_at_boundary(&transcript, resume_at)?;
-                let mut conv =
-                    crate::history::resume_conversation_in_cwd(&transcript, system_prompt, &cwd);
-                conv.strip_legacy_pinned_volatile();
-                conv.strip_legacy_summary_messages();
-                conv.unpin_delivered_notices();
-                crate::instructions::refresh_nested_instructions(&mut conv, &cwd);
+                let conv = load_resumed_conversation(&transcript, system_prompt, &cwd);
                 (conv, Some(transcript))
             }
             HistoryMode::Record | HistoryMode::Disabled => {
@@ -821,6 +825,36 @@ impl InteractiveSession {
             }
             self.conversation.messages.extend(updates);
         }
+        Ok(())
+    }
+
+    pub(crate) fn reload_runtime_resume_history(&mut self, config: &RunConfig) -> io::Result<()> {
+        let Some(path) = self.writer_path() else {
+            return Ok(());
+        };
+        let transcript = match &config.history_mode {
+            HistoryMode::ResumeAt { resume_at, .. } => {
+                crate::thread_store::read_transcript_until(path, resume_at)?
+            }
+            _ => crate::thread_store::read_transcript(path)?,
+        };
+        let cwd = config
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let prompt = self
+            .conversation
+            .compaction_system_prompt
+            .as_ref()
+            .or_else(|| self.conversation.messages.first())
+            .and_then(Message::content_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut conversation = load_resumed_conversation(&transcript, prompt, &cwd);
+        conversation.compaction_system_prompt = self.conversation.compaction_system_prompt.take();
+        self.replace_conversation(conversation);
+        self.mcp_registry =
+            crate::mcp_startup::restore_tool_scope(self.mcp_registry.clone(), &self.conversation);
         Ok(())
     }
 

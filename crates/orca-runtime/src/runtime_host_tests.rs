@@ -2131,6 +2131,67 @@ fn restored_history_precedes_changed_prompt_sections_on_every_open() {
 }
 
 #[test]
+fn resume_at_does_not_read_interrupted_history_after_the_boundary() {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let (id, path, whole) = foreground_history_fixture(cwd.path(), "unfinished prompt after boundary");
+    let boundary = crash_record_lines(&whole).find_map(|(_, _, row)| {
+        (row["type"] == "conversation.message" && row["message"]["content"] == "keep this earlier turn")
+            .then(|| row["id"].as_str().unwrap().to_owned())
+    }).unwrap();
+    for cut in [
+        foreground_history_cut(&whole, "Item", "InputResolved"),
+        foreground_history_cut(&whole, "Assistant", "ResponseCompleted"),
+    ] {
+        fs::write(&path, cut).unwrap();
+        let mut first_request = None;
+        for _ in 0..2 {
+            let mode = HistoryMode::ResumeAt { selector: id.clone(), resume_at: boundary.clone() };
+            let (host, thread) = open_cut_transcript(cwd.path(), mode).unwrap();
+            let saved = fs::read(&path).unwrap();
+            let requests = crate::provider_turn::observe_provider_requests(&path);
+            cut_transcript_turn(&thread, "continue at boundary").unwrap();
+            let (_, sent) = requests.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+            assert!(!sent.iter().any(|message| {
+                message.content_str() == Some("unfinished prompt after boundary")
+                    || matches!(message, Message::Assistant { .. })
+            }), "resume-at exposed a reply or prompt after its boundary");
+            let sent = format!("{sent:?}");
+            if let Some(first) = &first_request { assert_eq!(&sent, first); }
+            else { first_request = Some(sent); }
+            host.shutdown().unwrap();
+            fs::write(&path, saved).unwrap();
+        }
+        let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+        let snapshot = thread.snapshot().unwrap();
+        assert_eq!(snapshot.messages().iter().filter(|message| {
+            message.content_str() == Some("unfinished prompt after boundary")
+        }).count(), 1, "plain resume should read the recovered prompt once");
+        let replies = snapshot.messages().iter().filter(|message| matches!(message, Message::Assistant { .. })).count();
+        assert_eq!(replies, if cut == foreground_history_cut(&whole, "Item", "InputResolved") { 1 } else { 2 });
+        host.shutdown().unwrap();
+    }
+
+    // An ordinary boundary can already follow a missing message's surface row.
+    fs::write(&path, foreground_history_cut(&whole, "Item", "InputResolved")).unwrap();
+    let before = surface::SurfaceItemId::new();
+    crate::thread_store::SessionWriter::open_for_runtime_resume(path.clone()).unwrap()
+        .append_identified_message(before.clone(), TurnId::new(), &Message::user("later boundary".into())).unwrap();
+    for _ in 0..2 {
+        let mode = HistoryMode::ResumeAt { selector: id.clone(), resume_at: before.as_str().into() };
+        let (host, thread) = open_cut_transcript(cwd.path(), mode).unwrap();
+        let snapshot = thread.snapshot().unwrap();
+        let prompts = snapshot.messages().iter().filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(prompts, ["keep this earlier turn", "unfinished prompt after boundary", "later boundary"]);
+        host.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn a_cut_at_owner_takeover_opens_with_no_epoch_sidecar() {
     let home = tempfile::tempdir().unwrap();
     let _home = crate::history::redirect_test_orca_home(home.path());

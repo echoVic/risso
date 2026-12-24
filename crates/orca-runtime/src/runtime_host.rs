@@ -8863,7 +8863,8 @@ fn interrupted_background_provider_reply(
 
 fn reconcile_foreground_history_on_start(
     thread: &mut RuntimeThread,
-    coordinator: &surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+    coordinator: &mut surface::RuntimeCommitCoordinator<'static, surface::JsonlSurfaceCommitLedger>,
+    config: &RunConfig,
 ) -> Result<(), RuntimeHostError> {
     let snapshot = coordinator.state().snapshot();
     let Some(operation) = snapshot.foreground_operation.as_ref() else {
@@ -8883,6 +8884,11 @@ fn reconcile_foreground_history_on_start(
         .iter()
         .map(surface::surface_item_id)
         .collect::<HashSet<_>>();
+    let live_calls = snapshot
+        .tools
+        .iter()
+        .map(|tool| (&tool.request.turn_id, &tool.request.tool_call_id))
+        .collect::<HashSet<_>>();
     let mut legacy_steers = HashMap::new();
     for record in writer.conversation_records() {
         let has_surface_id = record
@@ -8894,7 +8900,7 @@ fn reconcile_foreground_history_on_start(
         }
         match Message::from(record.message) {
             Message::Tool { tool_call_id, .. } => {
-                journaled_results.insert(tool_call_id);
+                journaled_results.insert((record.turn_id, tool_call_id));
             }
             Message::User {
                 origin: orca_core::conversation::UserOrigin::Steer,
@@ -8916,29 +8922,31 @@ fn reconcile_foreground_history_on_start(
             _ => {}
         }
     }
-    let mut calls = thread
-        .session()
-        .conversation()
-        .messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::Assistant { tool_calls, .. } => Some(tool_calls),
-            _ => None,
-        })
-        .flatten()
-        .map(|call| call.id.clone())
-        .collect::<HashSet<_>>();
+    let mut calls = HashSet::new();
     let replay = coordinator
         .ledger()
-        .replay_batches()
+        .replay_batches_with_offsets()
         .map_err(|error| startup_error(&error))?;
     let mut restored = Vec::new();
     let mut steers = Vec::new();
+    let mut last_offset = 0;
     for entry in replay {
-        let (committed, batch) = entry.map_err(|error| startup_error(&error))?;
-        if !committed {
+        let entry = entry.map_err(|error| startup_error(&error))?;
+        if !entry.committed {
             continue;
         }
+        let offset = entry.offset;
+        let batch = entry.batch;
+        let mut restore = |id, turn, message| {
+            restored.push((
+                offset,
+                crate::thread_store::StoredConversationRecord::identified(
+                    id,
+                    turn,
+                    crate::thread_store::StoredMessage::from(&message),
+                ),
+            ));
+        };
         for event in batch.events.as_slice() {
             let surface::SurfaceScope::Generation { fence } = &event.scope else {
                 continue;
@@ -8946,6 +8954,7 @@ fn reconcile_foreground_history_on_start(
             if fence.operation_id != operation.operation_id {
                 continue;
             }
+            last_offset = offset;
             match &event.event {
                 surface::SurfaceEvent::Item(surface::ItemPatch::InputResolved {
                     item_id,
@@ -9010,7 +9019,7 @@ fn reconcile_foreground_history_on_start(
                     };
                     journaled_items.insert(item_id.clone());
                     journaled_prompt_turns.insert(generation.logical_turn_id.clone());
-                    restored.push((
+                    restore(
                         item_id.clone(),
                         generation.logical_turn_id.clone(),
                         Message::User {
@@ -9020,7 +9029,7 @@ fn reconcile_foreground_history_on_start(
                             origin,
                             typed,
                         },
-                    ));
+                    );
                 }
                 surface::SurfaceEvent::Item(surface::ItemPatch::Added {
                     item:
@@ -9061,11 +9070,37 @@ fn reconcile_foreground_history_on_start(
                     surface::AssistantPatch::ResponseCompleted { response }
                     | surface::AssistantPatch::ResponseKept { response, .. },
                 ) => {
+                    let visible = response
+                        .message_item
+                        .as_ref()
+                        .is_some_and(|item| live_items.contains(&item.id))
+                        || response
+                            .reasoning_item
+                            .as_ref()
+                            .is_some_and(|item| live_items.contains(&item.id))
+                        || response
+                            .plan_item
+                            .as_ref()
+                            .is_some_and(|item| live_items.contains(&item.id));
+                    if !visible
+                        && !response
+                            .tool_calls
+                            .iter()
+                            .any(|call| live_calls.contains(&(&response.turn_id, &call.id)))
+                    {
+                        continue;
+                    }
                     let id = surface::SurfaceItemId::parse(format!(
                         "item_{}",
                         uuid::Uuid::from_bytes(*response.response_id.as_bytes()),
                     ))
                     .expect("response identity is UUIDv7-backed");
+                    calls.extend(
+                        response
+                            .tool_calls
+                            .iter()
+                            .map(|call| (response.turn_id.clone(), call.id.clone())),
+                    );
                     if !journaled_items.insert(id.clone()) {
                         continue;
                     }
@@ -9076,13 +9111,7 @@ fn reconcile_foreground_history_on_start(
                         _ => None,
                     };
                     let message = foreground_surface_response_message(response, cut_short);
-                    calls.extend(
-                        response
-                            .tool_calls
-                            .iter()
-                            .map(|call| call.id.as_str().to_owned()),
-                    );
-                    restored.push((id, response.turn_id.clone(), message));
+                    restore(id, response.turn_id.clone(), message);
                 }
                 surface::SurfaceEvent::Item(surface::ItemPatch::Added {
                     item:
@@ -9094,13 +9123,18 @@ fn reconcile_foreground_history_on_start(
                             pinned,
                             ..
                         },
-                }) if calls.contains(tool_call_id.as_str())
-                    && journaled_results.insert(tool_call_id.as_str().to_owned()) =>
+                }) if calls.contains(&(turn_id.clone(), tool_call_id.clone()))
+                    && live_items.contains(id)
+                    && journaled_results
+                        .insert((Some(turn_id.clone()), tool_call_id.as_str().to_owned())) =>
                 {
                     let result = snapshot
                         .tools
                         .iter()
-                        .find(|tool| &tool.request.tool_call_id == tool_call_id)
+                        .find(|tool| {
+                            &tool.request.tool_call_id == tool_call_id
+                                && &tool.request.turn_id == turn_id
+                        })
                         .and_then(|tool| tool.result.as_ref());
                     let Some(terminal) =
                         result.and_then(|result| foreground_surface_tool_terminal(result).ok())
@@ -9111,7 +9145,7 @@ fn reconcile_foreground_history_on_start(
                         );
                         continue;
                     };
-                    restored.push((
+                    restore(
                         id.clone(),
                         turn_id.clone(),
                         Message::Tool {
@@ -9121,37 +9155,38 @@ fn reconcile_foreground_history_on_start(
                             terminal: Some(terminal),
                             pinned: *pinned,
                         },
-                    ));
+                    );
                 }
                 _ => {}
             }
         }
     }
-    // Pending inputs follow the interrupted turn’s tool results.
-    restored.append(&mut steers);
+    // A live steer is journaled before the loop sends it to the provider.
+    // Anything still missing goes after the interrupted turn's tool groups.
+    restored.extend(steers.into_iter().map(|(id, turn, message)| {
+        (
+            last_offset,
+            crate::thread_store::StoredConversationRecord::identified(
+                id,
+                turn,
+                crate::thread_store::StoredMessage::from(&message),
+            ),
+        )
+    }));
     if restored.is_empty() {
         return Ok(());
     }
-    let messages = &mut thread.session_mut().conversation_mut().messages;
-    for (id, turn_id, message) in restored {
-        writer
-            .append_identified_message(id, turn_id, &message)
-            .map_err(|error| startup_error(&error))?;
-        if let Message::Tool {
-            tool_call_id: restored_id,
-            ..
-        } = &message
-            && let Some(existing) = messages.iter_mut().find(|existing| {
-                matches!(existing, Message::Tool { tool_call_id, .. } if tool_call_id == restored_id)
-            })
-        {
-            *existing = message;
-        } else {
-            messages.push(message);
-        }
-    }
-    orca_core::conversation::normalize_tool_boundaries(messages);
-    Ok(())
+    writer
+        .restore_conversation_messages(restored)
+        .map_err(|error| startup_error(&error))?;
+    coordinator
+        .ledger_mut()
+        .refresh_transcript_snapshot()
+        .map_err(|error| startup_error(&error))?;
+    thread
+        .session_mut()
+        .reload_runtime_resume_history(config)
+        .map_err(|error| startup_error(&error))
 }
 
 fn foreground_surface_response_message(
@@ -12442,6 +12477,7 @@ fn bootstrap_recorded_surface(
         .map_err(|error| RuntimeHostError::ThreadStartFailed {
             message: format!("failed to reopen history: {error}"),
         })?;
+    reconcile_foreground_history_on_start(thread, &mut coordinator, config)?;
     if let Some(replacement) = resume_scope_replacement {
         SessionStore::new()
             .update_thread_metadata(
@@ -12458,7 +12494,6 @@ fn bootstrap_recorded_surface(
                 message: format!("failed to persist replacement runtime scope: {error}"),
             })?;
     }
-    reconcile_foreground_history_on_start(thread, &coordinator)?;
     thread
         .session_mut()
         .finish_runtime_resume()
@@ -12726,15 +12761,24 @@ fn bootstrap_recorded_surface(
         unended_backtrack = error.unended;
     }
     reconcile_main_session_task_mirrors_on_start(thread, coordinator.state().snapshot());
-    hydrate_session_pinned_context_from_surface(
-        thread,
-        coordinator
-            .state()
-            .snapshot()
-            .pinned_context
-            .entries
-            .as_slice(),
-    );
+    if matches!(config.history_mode, HistoryMode::ResumeAt { .. }) {
+        thread
+            .session_mut()
+            .reload_runtime_resume_history(config)
+            .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                message: format!("failed to reload the saved message boundary: {error}"),
+            })?;
+    } else {
+        hydrate_session_pinned_context_from_surface(
+            thread,
+            coordinator
+                .state()
+                .snapshot()
+                .pinned_context
+                .entries
+                .as_slice(),
+        );
+    }
     persist_surface_settings_metadata(
         thread.thread_id(),
         &coordinator.state().snapshot().settings.effective,

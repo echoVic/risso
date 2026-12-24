@@ -93,6 +93,8 @@ impl SessionScan {
 }
 
 #[cfg(test)]
+static MANUAL_COMPACTION_SNAPSHOT_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
 static PREPARE_SYNC_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
 static PREPARE_ROLLBACK_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -110,8 +112,6 @@ pub(crate) fn fail_prepare_sync_and_rollback(path: PathBuf) {
         .unwrap()
         .insert(path);
 }
-#[cfg(test)]
-static MANUAL_COMPACTION_SNAPSHOT_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
 static MANUAL_COMPACTION_SNAPSHOT_POST_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> =
     OnceLock::new();
@@ -2894,6 +2894,95 @@ impl SessionWriter {
         ))
     }
 
+    /// Restore missing rows before the next saved message when one exists.
+    /// Byte offsets refer to the current plaintext transcript.
+    pub(crate) fn restore_conversation_messages(
+        &self,
+        restored: Vec<(u64, StoredConversationRecord)>,
+    ) -> io::Result<()> {
+        let mut insertions = Vec::new();
+        let mut restored = restored.into_iter().peekable();
+        let mut ledger = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut message_index = 0;
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut records = iter_records(&self.path, HydrateImages::NotToolMessages)?;
+        while restored.peek().is_some() {
+            let Some(record) = records.next().transpose()? else {
+                break;
+            };
+            let is_message = match &record {
+                SessionRecord::Message { .. } => true,
+                SessionRecord::SemanticEvent { event } => {
+                    conversation_record_from_semantic_event(event)?.is_some()
+                }
+                _ => false,
+            };
+            if !is_message
+                && !matches!(
+                    record,
+                    SessionRecord::SessionRewind(_)
+                        | SessionRecord::ContextCollapsed(_)
+                        | SessionRecord::ContextSummary(_)
+                        | SessionRecord::ManualCompactionSnapshot(_)
+                )
+            {
+                continue;
+            }
+            let offset = records.current_line_range().start;
+            while restored.peek().is_some_and(|(after, _)| *after <= offset) {
+                let (_, message) = restored.next().expect("peeked at restored message");
+                insertions.push((offset, message_index, message));
+            }
+            message_index += usize::from(is_message);
+        }
+        drop(records);
+        let inserted = !insertions.is_empty();
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        if inserted {
+            let end = file.stream_position()?;
+            insertions.extend(restored.map(|(_, record)| (end, ledger.len(), record)));
+            atomic_write_with(&self.path, AtomicWritePolicy::NoFollow, |temporary| {
+                file.seek(SeekFrom::Start(0))?;
+                let mut start = 0;
+                for (offset, _, record) in &insertions {
+                    let count = *offset - start;
+                    if io::copy(&mut (&mut file).take(count), temporary)? != count {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    temporary.write_all(&encode_record_line(
+                        &self.path,
+                        &record.as_session_record(),
+                    )?)?;
+                    start = *offset;
+                }
+                io::copy(&mut file, temporary)?;
+                drop(file);
+                Ok(())
+            })
+            .map_err(io::Error::other)?;
+            ledger.reserve(insertions.len());
+            for (added, (_, index, record)) in insertions.into_iter().enumerate() {
+                ledger.insert(index + added, record);
+            }
+        } else {
+            for (_, record) in restored {
+                file.write_all(&encode_record_line(
+                    &self.path,
+                    &record.as_session_record(),
+                )?)?;
+                ledger.push(record);
+            }
+            file.sync_data()?;
+        }
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        Ok(())
+    }
+
     pub(crate) fn background_reply_context(
         &self,
         turn: &TurnId,
@@ -3765,6 +3854,7 @@ fn append_usage_baseline(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn a_failed_prepare_sync_leaves_no_unindexed_record() {
         let (_dir, path, _writer) = new_transcript();

@@ -3038,6 +3038,12 @@ pub struct JsonlSurfaceCommitLedger {
     checkpoint_write_error: Option<std::io::Error>,
 }
 
+pub(crate) struct PositionedSurfaceBatch {
+    pub(crate) committed: bool,
+    pub(crate) batch: SurfaceCommitBatch,
+    pub(crate) offset: u64,
+}
+
 #[derive(Clone)]
 struct IndexedSurfaceCommit {
     committed: bool,
@@ -3646,6 +3652,16 @@ impl JsonlSurfaceCommitLedger {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// A history insertion preserves the batch index and replaces its file.
+    pub(crate) fn refresh_transcript_snapshot(&mut self) -> Result<(), SurfaceLedgerError> {
+        let index = self.commit_index.as_mut().map_err(|error| error.clone())?;
+        index.snapshot = Some(Ok(crate::thread_store::SessionRecordSnapshot::open(
+            &self.path,
+        )
+        .map_err(Self::io_error)?));
+        Ok(())
     }
 
     pub(crate) fn take_checkpoint_write_error(&mut self) -> Option<String> {
@@ -4849,6 +4865,17 @@ impl JsonlSurfaceCommitLedger {
         impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
+        Ok(self
+            .replay_index(false, false)?
+            .map(|entry| entry.map(|entry| (entry.committed, entry.batch))))
+    }
+
+    pub(crate) fn replay_batches_with_offsets(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
         self.replay_index(false)
     }
 
@@ -4858,19 +4885,21 @@ impl JsonlSurfaceCommitLedger {
         impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
-        self.replay_index(true)
+        Ok(self
+            .replay_index(true, false)?
+            .map(|entry| entry.map(|entry| (entry.committed, entry.batch))))
     }
 
     fn replay_index(
         &self,
         cold_open: bool,
     ) -> Result<
-        impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
+        impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
         use crate::thread_store::SessionRecord;
         let index = self.commit_index.as_ref().map_err(Clone::clone)?;
-        let records = index
+        let mut records = index
             .snapshot
             .as_ref()
             .map(|snapshot| {
@@ -4883,7 +4912,12 @@ impl JsonlSurfaceCommitLedger {
             .transpose()?;
         let mut seen = BTreeSet::new();
         let mut previous_cursor_after = None;
-        Ok(records.into_iter().flatten().filter_map(move |record| {
+        let records = std::iter::from_fn(move || {
+            let records = records.as_mut()?;
+            let record = records.next()?;
+            Some((record, records.current_line_range().end))
+        });
+        Ok(records.filter_map(move |(record, offset)| {
             let record = match record {
                 Ok(record) => record,
                 Err(error) => return Some(Err(Self::io_error(error))),
@@ -4921,7 +4955,11 @@ impl JsonlSurfaceCommitLedger {
                 };
             }
             previous_cursor_after = Some(batch.cursor_after.clone());
-            Some(Ok((indexed.committed, batch)))
+            Some(Ok(PositionedSurfaceBatch {
+                committed: indexed.committed,
+                batch,
+                offset,
+            }))
         }))
     }
 
