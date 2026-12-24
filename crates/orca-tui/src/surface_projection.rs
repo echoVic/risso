@@ -977,13 +977,14 @@ pub(crate) fn positioned_history_after_rewinds<'a>(
     }
     rows.extend(positioned_rows(snapshot, &snapshot.items[start..]));
     let mut rows = with_calls_ended_with_their_turn(snapshot, rows, cut_inside);
-    let mut replies = background_replies(snapshot, None).into_iter().peekable();
+    let mut labels = background_replies(snapshot, None)
+        .into_iter()
+        .filter_map(|reply| Some((reply.position, reply.label?)))
+        .collect::<BTreeMap<_, _>>();
     let mut index = 0;
     while index < rows.len() {
         let position = rows[index].position;
-        if let Some(reply) = replies.next_if(|reply| Some(reply.position) == position)
-            && let Some(label) = reply.label
-        {
+        if let Some(label) = position.and_then(|position| labels.remove(&position)) {
             rows.insert(
                 index,
                 PositionedHistoryRow {
