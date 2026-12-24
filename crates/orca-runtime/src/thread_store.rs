@@ -73,7 +73,9 @@ pub(crate) use writer::{
 };
 pub(crate) use writer::{acquire_file_lock, remove_record_unlocked};
 #[cfg(test)]
-pub(crate) use writer::{read_snapshot_retention, read_snapshots, skipped_rewind_warnings};
+pub(crate) use writer::{
+    read_snapshot_retention, read_snapshots, read_transcript, skipped_rewind_warnings,
+};
 pub(crate) use writer::{redact_fragment_metadata, redact_json_value, redact_prompt_record};
 
 /// The turns the rewinds saved in the conversation at `path` cut inside, at
