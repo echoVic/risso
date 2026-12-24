@@ -1342,6 +1342,81 @@ fn inserted_background_reply_keeps_following_the_bottom() {
     background_reply_preserves_reading_position(true, true);
 }
 
+fn handoff_replacement_preserves_the_view(reading_partial_reply: bool) {
+    let home = crate::test_support::isolate_orca_home();
+    let mut run = config(home.path(), Vec::new());
+    run.approval_mode = ApprovalMode::Suggest;
+    let model = HeldModel::serve(&mut run);
+    let mut tui = Tui::start(run);
+    tui.send("First question.");
+    let mut first = model.next();
+    let partial = (0..12)
+        .map(|n| format!("First line {n}.\n\n"))
+        .collect::<String>();
+    first.start_text(&partial);
+    tui.until("partial reply above the reader", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row == "First line 10.")
+    });
+    move_the_turn_to_the_background(&mut tui);
+    tui.send("Second question.");
+    let second = (0..12)
+        .map(|n| format!("Second line {n}.\n\n"))
+        .collect::<String>();
+    finish_later_turn(&mut tui, model.next(), &second);
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 5)).unwrap();
+    let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+    let mut render_top = |state: &mut AppState| {
+        terminal
+            .draw(|frame| crate::ui::render_live_messages(frame, frame.area(), state, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..70).map(|x| buffer[(x, 0)].symbol()).collect::<String>()
+    };
+    render_top(&mut tui.state);
+    tui.state.scroll_to_top();
+    let line = if reading_partial_reply {
+        "First line 3."
+    } else {
+        "Second line 3."
+    };
+    for _ in 0..tui.state.viewport.total_lines {
+        if render_top(&mut tui.state).contains(line) {
+            break;
+        }
+        tui.state.scroll_down(1usize);
+    }
+    assert!(
+        render_top(&mut tui.state).contains(line),
+        "fixture must scroll to {line}"
+    );
+    let unseen = tui.state.viewport.unseen_messages;
+    first.say("First reply ends.", 120);
+    tui.until("the replacement reply", |state| {
+        reply_rows(&state.transcript.messages)
+            .iter()
+            .any(|row| row.contains("First reply ends."))
+    });
+    let top = render_top(&mut tui.state);
+    assert!(
+        top.contains(line),
+        "expected {line} at the top after replacing the partial reply, got {top:?}"
+    );
+    assert!(tui.state.viewport.unseen_messages > unseen);
+}
+
+#[test]
+fn replacing_handed_off_rows_above_the_view_keeps_the_readers_place() {
+    handoff_replacement_preserves_the_view(false);
+}
+
+#[test]
+fn replacing_handed_off_rows_in_the_view_keeps_the_readers_place() {
+    handoff_replacement_preserves_the_view(true);
+}
+
 #[test]
 fn a_background_plan_is_folded_into_the_reply_and_does_not_open_approval() {
     use crate::transcript_state::ChatMessage;

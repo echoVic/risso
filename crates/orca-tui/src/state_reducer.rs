@@ -2610,25 +2610,64 @@ impl AppState {
         {
             return;
         }
+        self.anchor_background_reply_view();
+        let mut partial_line = None;
         if let Some(handed_off) = self
             .transcript
             .handed_off_reply_revisions
             .remove(&reply.operation)
         {
-            let revisions = self.transcript.message_revisions.clone();
-            let mut revisions = revisions.into_iter();
-            self.retain_messages(|row| {
-                let revision = revisions.next();
-                !revision.is_some_and(|id| handed_off.contains(&id))
-                    || !matches!(
+            let removed = |row: &ChatMessage, revision: &u64| {
+                handed_off.contains(revision)
+                    && matches!(
                         row,
                         ChatMessage::Assistant(_)
                             | ChatMessage::AssistantChunk { .. }
                             | ChatMessage::Reasoning { .. }
                             | ChatMessage::ProposedPlan(_)
                     )
+            };
+            if let Some(anchor) = self.viewport.background_reply_anchor
+                && self
+                    .transcript
+                    .messages
+                    .iter()
+                    .zip(&self.transcript.message_revisions)
+                    .nth(anchor.message)
+                    .is_some_and(|(row, revision)| removed(row, revision))
+            {
+                let cache = &self.transcript.render_cache;
+                let first = self
+                    .transcript
+                    .messages
+                    .iter()
+                    .zip(&self.transcript.message_revisions)
+                    .position(|(row, revision)| removed(row, revision))
+                    .expect("anchored handoff row");
+                if let (Some(first_rows), Some(anchor_rows)) = (
+                    cache.message_row_range(first),
+                    cache.message_row_range(anchor.message),
+                ) {
+                    let previous = first
+                        .checked_sub(1)
+                        .and_then(|index| self.transcript.messages.get(index));
+                    let separator =
+                        crate::ui::leading_blank(previous, &self.transcript.messages[first]);
+                    partial_line = Some(
+                        (anchor_rows.start - first_rows.start + anchor.line)
+                            .saturating_sub(usize::from(separator)),
+                    );
+                }
+            }
+            let revisions = self.transcript.message_revisions.clone();
+            let mut revisions = revisions.iter();
+            self.retain_messages(|row| {
+                !revisions
+                    .next()
+                    .is_some_and(|revision| removed(row, revision))
             });
         }
+        let has_label = reply.label.is_some();
         if let Some(text) = reply.label.take() {
             reply.rows.insert(
                 0,
@@ -2671,7 +2710,20 @@ impl AppState {
             })
             .count();
         let at = self.transcript.messages.len() - tail;
+        let count = reply.rows.len();
         self.splice_background_reply_rows(at, reply.position, reply.rows);
+        if let Some(line) = partial_line {
+            let message = at + usize::from(has_label);
+            let previous = message
+                .checked_sub(1)
+                .and_then(|index| self.transcript.messages.get(index));
+            let separator = crate::ui::leading_blank(previous, &self.transcript.messages[message]);
+            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
+                message,
+                line: line + usize::from(separator),
+                messages: count - usize::from(has_label),
+            });
+        }
     }
 
     /// Move the live plan out of the bottom panel and into the scrollback as an archived

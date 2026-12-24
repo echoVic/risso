@@ -1377,14 +1377,15 @@ pub(crate) fn render_live_messages(
             },
         );
         requested_scroll = outcome.adjusted_scroll.unwrap_or(requested_scroll);
-        if let Some((index, line)) = state.viewport.background_reply_anchor.take()
+        if let Some(anchor) = state.viewport.background_reply_anchor.take()
             && !state.viewport.auto_scroll
-            && let Some(range) = cache.message_row_range(index)
+            && let Some(first) = cache.message_row_range(anchor.message)
+            && let Some(last) = cache.message_row_range(anchor.message + anchor.messages - 1)
             && let Some(base) = cache.message_row_range(live_start)
         {
-            requested_scroll = range
+            requested_scroll = first
                 .start
-                .saturating_add(line.min(range.len().saturating_sub(1)))
+                .saturating_add(anchor.line.min((last.end - first.start).saturating_sub(1)))
                 .saturating_sub(base.start);
         }
     }

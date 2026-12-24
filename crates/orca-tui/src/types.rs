@@ -1673,6 +1673,23 @@ impl AppState {
         }
     }
 
+    pub(crate) fn anchor_background_reply_view(&mut self) {
+        if self.viewport.auto_scroll || self.viewport.background_reply_anchor.is_some() {
+            return;
+        }
+        let cache = &self.transcript.render_cache;
+        if let Some(start) = cache.message_row_range(self.transcript.flushed_count)
+            && let Some((message, line)) =
+                cache.row_anchor(start.start.saturating_add(self.viewport.scroll_offset))
+        {
+            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
+                message,
+                line,
+                messages: 1,
+            });
+        }
+    }
+
     pub(crate) fn splice_background_reply_rows(
         &mut self,
         at: usize,
@@ -1682,28 +1699,22 @@ impl AppState {
         self.reconcile_message_tracking();
         let count = rows.len();
         let inserted = at < self.transcript.messages.len();
-        if inserted && !self.viewport.auto_scroll {
-            let anchor = self.viewport.background_reply_anchor.or_else(|| {
-                let cache = &self.transcript.render_cache;
-                let start = cache
-                    .message_row_range(self.transcript.flushed_count)?
-                    .start;
-                cache.row_anchor(start.saturating_add(self.viewport.scroll_offset))
-            });
-            self.viewport.background_reply_anchor = anchor.map(|(index, mut line)| {
-                if index == at
-                    && let (Some(message), Some(previous)) =
-                        (self.transcript.messages.get(index), rows.last())
-                {
-                    let old_previous = at
-                        .checked_sub(1)
-                        .and_then(|before| self.transcript.messages.get(before));
-                    let old_blank = crate::ui::leading_blank(old_previous, message);
-                    let new_blank = crate::ui::leading_blank(Some(previous), message);
-                    line = (line + usize::from(new_blank)).saturating_sub(usize::from(old_blank));
-                }
-                (index + usize::from(at <= index) * count, line)
-            });
+        if let Some(anchor) = &mut self.viewport.background_reply_anchor {
+            if anchor.message == at
+                && let (Some(message), Some(previous)) =
+                    (self.transcript.messages.get(at), rows.last())
+            {
+                let old_previous = at
+                    .checked_sub(1)
+                    .and_then(|before| self.transcript.messages.get(before));
+                let old_blank = crate::ui::leading_blank(old_previous, message);
+                let new_blank = crate::ui::leading_blank(Some(previous), message);
+                anchor.line =
+                    (anchor.line + usize::from(new_blank)).saturating_sub(usize::from(old_blank));
+            }
+            if at <= anchor.message {
+                anchor.message += count;
+            }
         }
         let mut revisions = Vec::with_capacity(count);
         for _ in &rows {
@@ -1919,7 +1930,7 @@ impl AppState {
             if self
                 .viewport
                 .background_reply_anchor
-                .is_some_and(|(index, _)| index >= len)
+                .is_some_and(|anchor| anchor.message >= len)
             {
                 self.viewport.background_reply_anchor = None;
             }
@@ -2034,6 +2045,15 @@ impl AppState {
         let revisions = std::mem::take(&mut self.transcript.message_revisions);
         let active_tail = self.transcript.assistant_stream_tail;
         let anchor = self.viewport.background_reply_anchor.take();
+        let anchor_had_separator = anchor.is_some_and(|anchor| {
+            messages.get(anchor.message).is_some_and(|message| {
+                let previous = anchor
+                    .message
+                    .checked_sub(1)
+                    .and_then(|index| messages.get(index));
+                crate::ui::leading_blank(previous, message)
+            })
+        });
         let mut retained_tail = None;
         let finalized_count = self.transcript.finalized_count.min(messages.len());
         let flushed_count = self.transcript.flushed_count.min(messages.len());
@@ -2048,11 +2068,21 @@ impl AppState {
             let retain = keep(&message);
             retained_mask.push(retain);
             if retain {
-                if let Some((anchor_index, line)) = anchor
-                    && anchor_index == index
+                if let Some(mut anchor) = anchor
+                    && anchor.message == index
                 {
-                    self.viewport.background_reply_anchor =
-                        Some((self.transcript.messages.len(), line));
+                    let old_previous = retained_mask.get(index.wrapping_sub(1));
+                    if old_previous == Some(&false) {
+                        // The old separator is part of the cached line index.
+                        let old_blank = usize::from(anchor_had_separator);
+                        let new_blank = usize::from(crate::ui::leading_blank(
+                            self.transcript.messages.last(),
+                            &message,
+                        ));
+                        anchor.line = (anchor.line + new_blank).saturating_sub(old_blank);
+                    }
+                    anchor.message = self.transcript.messages.len();
+                    self.viewport.background_reply_anchor = Some(anchor);
                 }
                 if active_tail == Some(index) {
                     retained_tail = Some(self.transcript.messages.len());
