@@ -437,11 +437,15 @@ impl ThreadActor {
     }
 
     pub(super) fn flush_deferred_provider_replies(&mut self) {
+        self.flush_background_reply_history(false);
+    }
+
+    fn flush_background_reply_history(&mut self, closing: bool) {
         if self.state.is_none() {
             return;
         }
         while let Some(pending) = self.deferred_provider_replies.front_mut() {
-            if pending.retry_at > tokio::time::Instant::now() {
+            if !closing && pending.retry_at > tokio::time::Instant::now() {
                 return;
             }
             let state = self.state.as_mut().expect("history has its conversation");
@@ -2059,11 +2063,7 @@ impl ThreadActor {
         }
         command_rx.close();
         Self::drain_closed_thread_commands(command_rx);
-        for _ in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
-            self.flush_deferred_provider_replies();
-            if !self.background_controller.has_pending_completion() {
-                return Ok(());
-            }
+        for attempt in 0..SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
             let operation_ids = self
                 .background_controller
                 .pending_completion_operation_ids();
@@ -2072,9 +2072,23 @@ impl ThreadActor {
                 self.retry_typed_provider_preparation(&operation_id);
                 self.retry_typed_provider_completion(&operation_id);
             }
-            if self.background_controller.has_pending_completion() {
+            self.flush_background_reply_history(true);
+            if !self.background_controller.has_pending_completion()
+                && self.deferred_provider_replies.is_empty()
+            {
+                return Ok(());
+            }
+            if attempt + 1 < SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS {
                 tokio::time::sleep(SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL).await;
             }
+        }
+        if let Some(reply) = self.deferred_provider_replies.front() {
+            return Err(RuntimeHostError::ThreadStartFailed {
+                message: format!(
+                    "unsaved background reply for task {}",
+                    reply.typed.task_id.as_str(),
+                ),
+            });
         }
         first_error.map_or_else(
             || {

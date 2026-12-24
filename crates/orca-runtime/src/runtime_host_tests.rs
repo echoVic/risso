@@ -9778,6 +9778,44 @@ fn a_background_history_write_failure_allows_the_next_turn() {
 }
 
 #[test]
+fn shutdown_reports_an_unsaved_background_reply_and_reopen_restores_it() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+    let thread = host.start_thread(config.clone(), "unsaved background reply").unwrap();
+    let id = thread.thread_id().to_owned();
+    let path = SessionStore::new().load_session(&id).unwrap().path;
+    let surface = thread.surface();
+    let attachment = fresh_surface_attachment(&surface);
+    let release = ReleaseMarker(cwd.path().join("release-background"));
+    let (operation, fence) = admit_surface_turn(&surface, &attachment,
+        &format!("mock_stream_release_marker {}", release.0.display()));
+    committed_surface_value(attachment.client.transfer_background(
+        surface_request_id(), surface::BackgroundTarget::ActiveGeneration { fence },
+    ).unwrap());
+    crate::thread_store::SessionWriter::fail_background_reply_writes(&path, true);
+    release.release();
+    assert!(matches!(attachment.client.wait_operation_terminal(surface_request_id(), operation).unwrap(),
+        surface::WaitOperationTerminalResult::Terminal { .. }));
+    let result = host.shutdown();
+    crate::thread_store::SessionWriter::fail_background_reply_writes(&path, false);
+    let error = result.expect_err("shutdown succeeded with an unsaved background reply");
+    assert!(error.to_string().contains("unsaved background reply"), "{error}");
+
+    config.history_mode = HistoryMode::Resume(id.clone());
+    for _ in 0..2 {
+        let host = RuntimeHost::start().unwrap();
+        let thread = host.start_thread(config.clone(), "reopen background reply").unwrap();
+        let count = |messages: &[Message]| messages.iter().filter(|message|
+            message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
+        ).count();
+        assert_eq!(count(thread.snapshot().unwrap().messages()), 1);
+        assert_eq!(count(&SessionStore::new().load_session(&id).unwrap().messages), 1);
+        host.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn a_background_reply_retry_uses_the_context_of_its_written_position() {
     for (first_write_landed, separated) in [(true, false), (true, true), (false, false)] {
         let cwd = tempfile::tempdir().unwrap();
