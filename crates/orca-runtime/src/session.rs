@@ -1107,6 +1107,25 @@ impl InteractiveSession {
         }
     }
 
+    pub(crate) fn append_pending_steer(&mut self, steer: &crate::lifecycle::SteerInput) {
+        use orca_core::conversation::UserOrigin;
+
+        let message = Message::user(steer.text.clone()).with_user_origin(UserOrigin::Steer);
+        crate::runtime_steer::note_steered_resources(&mut self.conversation, &steer.text);
+        self.conversation.messages.push(message.clone());
+        if let Some((id, turn)) = &steer.item {
+            if let Some(writer) = &self.writer
+                && let Err(error) =
+                    writer.append_identified_message(id.clone(), turn.clone(), &message)
+            {
+                eprintln!("risso: warning: history write failed: {error}");
+                self.writer = None;
+            }
+        } else {
+            self.append_message(&message);
+        }
+    }
+
     pub fn complete(&mut self, status: &str) {
         self.complete_with_error(status, None);
     }

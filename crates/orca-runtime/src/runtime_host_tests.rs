@@ -2148,6 +2148,131 @@ fn a_cut_at_owner_takeover_opens_with_no_epoch_sidecar() {
     host.shutdown().unwrap();
 }
 
+#[test]
+fn accepted_jsonl_steers_survive_a_cut_before_the_loop_reads_them() {
+    check_jsonl_steer_recovery(false);
+}
+
+#[test]
+fn steers_requeued_by_an_interrupted_turn_stay_in_the_queue() {
+    check_jsonl_steer_recovery(true);
+}
+
+fn check_jsonl_steer_recovery(interrupt: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    fs::write(cwd.path().join("fixture.txt"), "saved tool output").unwrap();
+    let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Record).unwrap();
+    let id = thread.thread_id().to_string();
+    let path = SessionStore::new().load_session(&id).unwrap().path;
+    let release = ReleaseMarker(cwd.path().join("release-tool"));
+    let connection = surface::SurfaceConnectionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+    let jsonl = thread.jsonl_surface_for_connection(connection).unwrap();
+    let surface::AttachResult::FreshAttached { attachment } = jsonl.attach_fresh(surface::FreshAttachRequest {
+        request_id: surface_request_id(),
+        role: surface::SurfaceAttachmentRole::Jsonl,
+        requested_capabilities: BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+        ]),
+        interaction_capabilities: BTreeSet::new(),
+    }) else { panic!("attach JSONL client") };
+    let legacy_turn_id = surface::LegacyTurnId(surface::DisplayText::new(TurnId::new().to_string()));
+    let mut intent = surface_user_turn_intent(&attachment.baseline.snapshot,
+        &format!("mock_stream_tool_release_marker {}", serde_json::json!({
+            "marker": release.0, "toolPrompt": "read fixture.txt",
+        })));
+    intent.correlation = surface::OperationIngressCorrelation::JsonlThreadTurn {
+        rpc_id_digest: surface_sha256(b"steer recovery"), legacy_turn_id: legacy_turn_id.clone(),
+    };
+    let requests = crate::provider_turn::observe_provider_requests(&path);
+    let reserved = committed_surface_value(attachment.client.reserve_operation(surface_request_id(), intent).unwrap());
+    committed_surface_value(attachment.client.admit_reserved(
+        surface_request_id(), reserved.operation_id.clone(), reserved.lease.lease_id,
+    ).unwrap());
+    requests.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let mut accepted_ids = Vec::new();
+    for _ in 0..2 {
+        let input = surface_user_turn_intent(&attachment.baseline.snapshot, "identical steer").input.unwrap();
+        let reply = host.handle().control_jsonl_turn(
+            attachment.client.clone(), surface_request_id(), Some(attachment.client.thread_id().clone()),
+            legacy_turn_id.clone(), surface::JsonlTurnControlAction::Steer { input },
+        ).unwrap();
+        assert!(matches!(reply, surface::JsonlTurnControlResult::Resolved {
+            mutation: surface::MutationReply::Committed { value, .. },
+        } if value.echo.status == surface::JsonlResolvedTurnControlStatus::Steered));
+        let view = fresh_surface_attachment(&thread.surface());
+        let steer = view.baseline.snapshot.items.iter().rev().find_map(|item| match item {
+            surface::SurfaceItem::UserMessage {
+                id, input: surface::SurfaceUserInputState::Resolved {
+                    fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
+                }, ..
+            } if input.canonical_text.as_str() == "identical steer" => Some(id),
+            _ => None,
+        }).unwrap();
+        accepted_ids.push(serde_json::json!(steer));
+    }
+    if interrupt {
+        use crate::prompt_queue::PromptQueueAction;
+        let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+        thread.prompt_queue(PromptQueueAction::Pause { expected_revision: queue.revision }).unwrap();
+        let mut queue = thread.subscribe_prompt_queue();
+        host.handle().control_jsonl_turn(
+            attachment.client.clone(), surface_request_id(), Some(attachment.client.thread_id().clone()),
+            legacy_turn_id, surface::JsonlTurnControlAction::Interrupt,
+        ).unwrap();
+        wait_for_kept_queue(&mut queue, |queue| queue.items.len() == 2);
+        host.shutdown().unwrap();
+        let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id)).unwrap();
+        assert!(!thread.snapshot().unwrap().messages().iter().any(|message| {
+            message.content_str() == Some("identical steer")
+        }));
+        let queue = thread.prompt_queue(PromptQueueAction::List).unwrap();
+        assert!(queue.paused);
+        assert_eq!(queue.items.iter().map(|item| item.input.text.as_str()).collect::<Vec<_>>(),
+            ["identical steer", "identical steer"]);
+        host.shutdown().unwrap();
+        return;
+    }
+    let pending = fs::read(&path).unwrap();
+    release.release();
+    attachment.client.wait_operation_terminal(surface_request_id(), reserved.operation_id).unwrap();
+    host.shutdown().unwrap();
+    let whole = fs::read(&path).unwrap();
+    let saved_steers = crash_record_lines(&whole).filter(|(_, _, row)| {
+        row["type"] == "conversation.message" && row["message"]["content"] == "identical steer"
+    }).collect::<Vec<_>>();
+    assert_eq!(saved_steers.len(), 2);
+    assert_eq!(accepted_ids, saved_steers.iter().map(|(_, _, row)| row["id"].clone()).collect::<Vec<_>>());
+    let (offset, line, mut row) = saved_steers[0].clone();
+    let mut legacy = whole[..offset].to_vec();
+    row["id"] = serde_json::json!(surface::SurfaceItemId::new());
+    serde_json::to_writer(&mut legacy, &row).unwrap();
+    legacy.push(b'\n');
+    for cut in [
+        pending.as_slice(), foreground_history_cut(&whole, "Tool", "Completed"),
+        &whole[..offset + line.len()], legacy.as_slice(),
+    ] {
+        fs::write(&path, cut).unwrap();
+        for open in 1..=2 {
+            let (host, thread) = open_cut_transcript(cwd.path(), HistoryMode::Resume(id.clone())).unwrap();
+            let snapshot = thread.snapshot().unwrap();
+            let messages = snapshot.messages();
+            let steers = messages.iter().enumerate().filter_map(|(index, message)| matches!(message,
+                Message::User { content, origin: orca_core::conversation::UserOrigin::Steer, pinned: false, .. }
+                    if content == "identical steer"
+            ).then_some(index)).collect::<Vec<_>>();
+            assert_eq!(steers.len(), 2, "accepted steer messages on open {open}");
+            if let Some(last_tool) = messages.iter().rposition(|message| matches!(message, Message::Tool { .. })) {
+                assert!(last_tool < steers[0]);
+            }
+            host.shutdown().unwrap();
+        }
+    }
+}
+
 struct CrashSidecars {
     paths: Vec<PathBuf>,
     snapshots: Arc<Mutex<HashMap<surface::SurfaceCommitId, CrashSidecarContents>>>,

@@ -2881,7 +2881,7 @@ impl SessionWriter {
             .any(|record| record.item_id.as_ref() == Some(item_id))
     }
 
-    pub(crate) fn append_recovered_conversation_message(
+    pub(crate) fn append_identified_message(
         &self,
         item_id: ConversationItemId,
         turn_id: TurnId,

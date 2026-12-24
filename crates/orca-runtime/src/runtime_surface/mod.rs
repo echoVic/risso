@@ -276,7 +276,7 @@ pub use reducer::{
 pub(crate) use reducer::{
     detached_child_permission_interaction_matches,
     detached_child_permission_interaction_terminal_matches,
-    generation_child_permission_interaction_matches,
+    generation_child_permission_interaction_matches, surface_item_id,
 };
 
 pub use store::{

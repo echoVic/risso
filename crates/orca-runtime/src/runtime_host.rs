@@ -8878,13 +8878,37 @@ fn reconcile_foreground_history_on_start(
     let mut journaled_items = HashSet::new();
     let mut journaled_results = HashSet::new();
     let mut journaled_prompt_turns = HashSet::new();
+    let live_items = snapshot
+        .items
+        .iter()
+        .map(surface::surface_item_id)
+        .collect::<HashSet<_>>();
+    let mut legacy_steers = HashMap::new();
     for record in writer.conversation_records() {
+        let has_surface_id = record
+            .item_id
+            .as_ref()
+            .is_some_and(|id| live_items.contains(id));
         if let Some(id) = record.item_id {
             journaled_items.insert(id);
         }
         match Message::from(record.message) {
             Message::Tool { tool_call_id, .. } => {
                 journaled_results.insert(tool_call_id);
+            }
+            Message::User {
+                origin: orca_core::conversation::UserOrigin::Steer,
+                content,
+                ..
+            } => {
+                if !has_surface_id && let Some(turn) = record.turn_id {
+                    let text = surface_persisted_display_text(
+                        &orca_core::external_content::unmark(&content),
+                    );
+                    *legacy_steers
+                        .entry((turn, text.as_str().to_owned()))
+                        .or_insert(0) += 1;
+                }
             }
             Message::User { .. } => {
                 journaled_prompt_turns.extend(record.turn_id);
@@ -8909,6 +8933,7 @@ fn reconcile_foreground_history_on_start(
         .replay_batches()
         .map_err(|error| startup_error(&error))?;
     let mut restored = Vec::new();
+    let mut steers = Vec::new();
     for entry in replay {
         let (committed, batch) = entry.map_err(|error| startup_error(&error))?;
         if !committed {
@@ -8997,6 +9022,41 @@ fn reconcile_foreground_history_on_start(
                         },
                     ));
                 }
+                surface::SurfaceEvent::Item(surface::ItemPatch::Added {
+                    item:
+                        surface::SurfaceItem::UserMessage {
+                            id,
+                            turn_id,
+                            pinned,
+                            origin: surface::SurfaceItemOrigin::UserInput,
+                            input:
+                                surface::SurfaceUserInputState::Resolved {
+                                    fact:
+                                        surface::SurfaceResolvedInputFact::Replayable { input, .. },
+                                },
+                        },
+                }) if matches!(
+                    operation.intent.origin,
+                    surface::OperationOrigin::JsonlThreadTurn { .. }
+                ) && live_items.contains(id)
+                    && journaled_items.insert(id.clone()) =>
+                {
+                    let content = input.canonical_text.as_str().to_owned();
+                    if let Some(count) = legacy_steers.get_mut(&(turn_id.clone(), content.clone()))
+                        && *count > 0
+                    {
+                        *count -= 1;
+                        continue;
+                    }
+                    let message = Message::User {
+                        content,
+                        images: Vec::new(),
+                        pinned: *pinned,
+                        origin: orca_core::conversation::UserOrigin::Steer,
+                        typed: None,
+                    };
+                    steers.push((id.clone(), turn_id.clone(), message));
+                }
                 surface::SurfaceEvent::Assistant(
                     surface::AssistantPatch::ResponseCompleted { response }
                     | surface::AssistantPatch::ResponseKept { response, .. },
@@ -9067,13 +9127,15 @@ fn reconcile_foreground_history_on_start(
             }
         }
     }
+    // Pending inputs follow the interrupted turn’s tool results.
+    restored.append(&mut steers);
     if restored.is_empty() {
         return Ok(());
     }
     let messages = &mut thread.session_mut().conversation_mut().messages;
     for (id, turn_id, message) in restored {
         writer
-            .append_recovered_conversation_message(id, turn_id, &message)
+            .append_identified_message(id, turn_id, &message)
             .map_err(|error| startup_error(&error))?;
         if let Message::Tool {
             tool_call_id: restored_id,
@@ -26083,15 +26145,8 @@ impl ThreadActor {
     }
 
     fn persist_pending_steer_inputs(&self, state: &mut ThreadActorState, active: &ActiveOperation) {
-        for input in active.steer_handle.drain() {
-            let conversation = state.thread.session_mut().conversation_mut();
-            crate::runtime_steer::note_steered_resources(conversation, &input);
-            // Saved as a steer, as a message the turn reads is: a reload must
-            // not take it for a person's new prompt.
-            let message =
-                Message::user(input).with_user_origin(orca_core::conversation::UserOrigin::Steer);
-            conversation.messages.push(message.clone());
-            state.thread.session_mut().append_message(&message);
+        for steer in active.steer_handle.drain_inputs() {
+            state.thread.session_mut().append_pending_steer(&steer);
         }
     }
 }
