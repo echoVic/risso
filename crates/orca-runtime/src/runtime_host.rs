@@ -9230,52 +9230,51 @@ fn background_reply_prompt(
             separated,
         ));
     }
-    let own_prompt = snapshot.items.iter().find_map(|item| match item {
-        surface::SurfaceItem::UserMessage {
-            turn_id,
-            input,
-            origin,
-            ..
-        } if turn_id == turn => match input {
-            surface::SurfaceUserInputState::Resolved {
-                fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
-            } => Some((input.canonical_text.as_str(), *origin)),
-            surface::SurfaceUserInputState::Resolved {
-                fact:
-                    surface::SurfaceResolvedInputFact::NonReplayable {
-                        presentation: surface::SurfaceInputPresentation::Visible { text },
-                        ..
-                    },
-            }
-            | surface::SurfaceUserInputState::Pending {
-                presentation: surface::SurfaceInputPresentation::Visible { text },
-                ..
-            } => Some((text.as_str(), *origin)),
-            _ => None,
-        },
-        _ => None,
-    });
-    let separated = thread
-        .session()
-        .conversation()
-        .messages
+    let own_prompt = snapshot
+        .items
         .iter()
-        .rev()
-        .find(|message| !message.is_context_fragment_batch())
-        .is_none_or(|last| {
-            !matches!(last, Message::User { content, .. }
-                if own_prompt.is_some_and(|(prompt, _)| prompt == content))
-                || snapshot.items.iter().rev().find_map(|item| match item {
-                    surface::SurfaceItem::UserMessage { turn_id, .. } => Some(turn_id),
-                    _ => None,
-                }) != Some(turn)
+        .enumerate()
+        .find_map(|(index, item)| match item {
+            surface::SurfaceItem::UserMessage {
+                turn_id,
+                input,
+                origin,
+                ..
+            } if turn_id == turn => match input {
+                surface::SurfaceUserInputState::Resolved {
+                    fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
+                } => Some((index, input.canonical_text.as_str(), *origin)),
+                surface::SurfaceUserInputState::Resolved {
+                    fact:
+                        surface::SurfaceResolvedInputFact::NonReplayable {
+                            presentation: surface::SurfaceInputPresentation::Visible { text },
+                            ..
+                        },
+                }
+                | surface::SurfaceUserInputState::Pending {
+                    presentation: surface::SurfaceInputPresentation::Visible { text },
+                    ..
+                } => Some((index, text.as_str(), *origin)),
+                _ => None,
+            },
+            _ => None,
         });
+    let separated = crate::background_turn::reply_is_separated(
+        own_prompt.is_some(),
+        turn,
+        turn,
+        snapshot
+            .items
+            .iter()
+            .skip(own_prompt.map_or(0, |(index, _, _)| index + 1))
+            .map(crate::background_turn::reply_context_item),
+    );
     Ok((
         own_prompt
-            .filter(|(prompt, origin)| {
+            .filter(|(_, prompt, origin)| {
                 *origin == surface::SurfaceItemOrigin::UserInput && !written_by_risso(prompt)
             })
-            .map(|(text, _)| text.to_owned()),
+            .map(|(_, text, _)| text.to_owned()),
         separated,
     ))
 }

@@ -2858,11 +2858,29 @@ impl SessionWriter {
             .iter()
             .zip(&current.copy_of)
             .position(|(anchor, copy)| anchor.as_deref().or(copy.as_deref()) == Some(id.as_str()));
-        let separated = position.is_none_or(|position| {
-            current.messages[position + 1..]
+        let turns = records
+            .iter()
+            .filter_map(|record| {
+                Some((record.item_id.as_ref()?.as_str(), record.turn_id.as_ref()?))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let separated = crate::background_turn::reply_is_separated(
+            position.is_some(),
+            turn,
+            turn,
+            current
+                .messages
                 .iter()
-                .any(|message| !message.is_context_fragment_batch())
-        });
+                .zip(current.anchors.iter().zip(&current.copy_of))
+                .skip(position.map_or(0, |index| index + 1))
+                .map(|(message, (anchor, copy))| {
+                    let owner = anchor
+                        .as_deref()
+                        .or(copy.as_deref())
+                        .and_then(|id| turns.get(id).copied());
+                    (owner, message.is_context_fragment_batch())
+                }),
+        );
         Ok((Some(Message::from(prompt.message.clone())), separated))
     }
 

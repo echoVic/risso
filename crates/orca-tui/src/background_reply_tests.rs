@@ -229,6 +229,51 @@ fn the_next_request_includes_the_background_reply_after_its_prompt() {
 }
 
 #[test]
+fn a_tool_round_of_the_same_turn_does_not_separate_a_background_reply() {
+    use orca_core::config::HistoryMode;
+
+    for history_mode in [HistoryMode::Record, HistoryMode::Disabled] {
+        let home = crate::test_support::isolate_orca_home();
+        let mut run = config(home.path(), Vec::new());
+        run.history_mode = history_mode;
+        run.approval_mode = ApprovalMode::FullAuto;
+        let model = HeldModel::serve(&mut run);
+        let mut tui = Tui::start(run);
+        tui.send("First question.");
+        model
+            .next()
+            .call("read_file", serde_json::json!({"path": "one.txt"}), 120);
+        let reply = model.next();
+        each_call_has_one_result(&reply.body, &["call-1"]);
+        move_the_turn_to_the_background(&mut tui);
+        reply.say(BACKGROUND_ANSWER, 150);
+        tui.until("the background reply", background_answer_is_visible);
+        tui.send("Next question.");
+        let next = model.next();
+        let messages = next.body["messages"].as_array().unwrap();
+        assert!(
+            !messages.iter().any(|message| message["content"]
+                .as_str()
+                .is_some_and(|text| { text.starts_with("[The next message is your reply") })),
+            "the turn's own tool result must not add a background reply note: {messages:?}"
+        );
+        each_call_has_one_result(&next.body, &["call-1"]);
+        next.say("Next answer.", 150);
+        let live_rules = |rows: &[crate::transcript_state::ChatMessage]| {
+            reply_rows(rows)
+                .into_iter()
+                .filter(|line| line.starts_with("── Reply "))
+                .count()
+        };
+        assert_eq!(live_rules(&tui.state.transcript.messages), 0);
+        assert_eq!(
+            live_rules(&crate::rewound_rows_tests::read_back_rows(&tui)),
+            0
+        );
+    }
+}
+
+#[test]
 fn the_background_reply_appears_once_after_its_prompt() {
     let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
     request.say("**Background answer.**", 120);

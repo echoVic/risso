@@ -4,6 +4,36 @@ use orca_core::thread_identity::TurnId;
 use crate::model_response::RuntimeModelResponse;
 use crate::tasks::TaskRegistry;
 
+/// A reply stays with its prompt across its own tool rounds and context fragments.
+#[doc(hidden)]
+pub fn reply_is_separated<'a>(
+    prompt_found: bool,
+    own_turn: &TurnId,
+    reply_turn: &TurnId,
+    after_prompt: impl IntoIterator<Item = (Option<&'a TurnId>, bool)>,
+) -> bool {
+    !prompt_found
+        || after_prompt.into_iter().any(|(turn, context_fragment)| {
+            !context_fragment && turn != Some(own_turn) && turn != Some(reply_turn)
+        })
+}
+
+/// Turn ownership and context for a transcript item on the typed surface.
+#[doc(hidden)]
+pub fn reply_context_item(item: &crate::surface::SurfaceItem) -> (Option<&TurnId>, bool) {
+    use crate::surface::{SurfaceItem, SurfaceItemOrigin};
+    match item {
+        SurfaceItem::UserMessage { turn_id, .. }
+        | SurfaceItem::AssistantMessage { turn_id, .. }
+        | SurfaceItem::AssistantReasoning { turn_id, .. }
+        | SurfaceItem::AssistantPlan { turn_id, .. }
+        | SurfaceItem::ToolResultMessage { turn_id, .. } => (Some(turn_id), false),
+        SurfaceItem::SystemMessage { origin, .. } => {
+            (None, *origin == SurfaceItemOrigin::RuntimeContext)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ApprovedBackgroundTurnContinuation {
     pub response: RuntimeModelResponse,

@@ -1085,9 +1085,21 @@ pub(crate) fn background_replies(
         }
         let before = &snapshot.items[..start];
         let own_turn = initial.unwrap_or(turn);
-        let label = if before.last().and_then(item_turn_id) == Some(own_turn)
-            || before.last().and_then(item_turn_id) == Some(turn)
-        {
+        let prompt_at = before.iter().position(|item| {
+            matches!(item,
+                SurfaceItem::UserMessage { turn_id, .. } if turn_id == own_turn || turn_id == turn
+            )
+        });
+        let separated = orca_runtime::background_turn::reply_is_separated(
+            prompt_at.is_some(),
+            own_turn,
+            turn,
+            before
+                .iter()
+                .skip(prompt_at.map_or(0, |index| index + 1))
+                .map(orca_runtime::background_turn::reply_context_item),
+        );
+        let label = if !separated {
             None
         } else {
             let prompt = before.iter().find_map(|item| match item {
@@ -1207,14 +1219,7 @@ fn positioned_rows<'a>(
 
 /// The turn that showed `item`, for the items a turn shows.
 pub(crate) fn item_turn_id(item: &SurfaceItem) -> Option<&orca_runtime::surface::SurfaceTurnId> {
-    match item {
-        SurfaceItem::SystemMessage { .. } => None,
-        SurfaceItem::UserMessage { turn_id, .. }
-        | SurfaceItem::AssistantMessage { turn_id, .. }
-        | SurfaceItem::AssistantReasoning { turn_id, .. }
-        | SurfaceItem::AssistantPlan { turn_id, .. }
-        | SurfaceItem::ToolResultMessage { turn_id, .. } => Some(turn_id),
-    }
+    orca_runtime::background_turn::reply_context_item(item).0
 }
 
 #[cfg(test)]
