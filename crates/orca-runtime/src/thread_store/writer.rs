@@ -24,6 +24,7 @@ use orca_core::tool_images::{
 use orca_core::tool_types::ToolResult;
 use orca_platform::fs::{
     AtomicWritePolicy, ExclusiveFileLock, atomic_write_with, open_nofollow_nonblocking,
+    sync_directory,
 };
 use sha2::Digest;
 
@@ -3488,6 +3489,22 @@ impl SessionWriter {
         let _lock = acquire_file_lock(&self.path)?;
         let mut file = open_completion_history_file(&self.path)?;
         repair_incomplete_final_record(&mut file)?;
+        let sync_parent = || {
+            sync_directory(self.path.parent().unwrap_or_else(|| Path::new(".")))
+                .map_err(io::Error::other)
+        };
+        // The prior write can be present after an unsuccessful sync.
+        for record in iter_records(&self.path, HydrateImages::None)? {
+            if let SessionRecord::SemanticEvent { event } = record?
+                && let Some(existing) = conversation_record_from_semantic_event(&event)?
+                && existing.item_id == reply.item_id
+            {
+                file.sync_all()?;
+                sync_parent()?;
+                records.push(existing);
+                return Ok(());
+            }
+        }
         let reply_line = encode_record_line(
             &self.path,
             &SessionRecord::SemanticEvent {
@@ -3530,6 +3547,9 @@ impl SessionWriter {
                 return Err(error);
             }
             current.sync_all()?;
+            if note.is_some() {
+                sync_parent()?;
+            }
         }
         if let Some(note) = note {
             records.push(note);
