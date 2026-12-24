@@ -9243,6 +9243,7 @@ fn reconcile_foreground_history_on_start(
             }
         }
     }
+    drop(replay);
     // A live steer is journaled before the loop sends it to the provider.
     // Anything still missing goes after the interrupted turn's tool groups.
     restored.extend(steers.into_iter().map(|(id, turn, message)| {
