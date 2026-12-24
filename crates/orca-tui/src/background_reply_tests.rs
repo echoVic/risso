@@ -1857,6 +1857,35 @@ fn a_background_reply_keeps_its_text_when_the_provider_spend_exhausts_the_budget
 }
 
 #[test]
+fn foregrounding_a_finished_background_task_delivers_its_kept_reply_and_diagnostic() {
+    let (_home, _model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, |config| {
+            config.budget.max_cost_usd_micros = Some(1);
+        });
+    let task_id = the_turn_id(&tui.state);
+    request.say(BACKGROUND_ANSWER, 10_000);
+    tui.until_event("the stopped background terminal", |event| {
+        matches!(event, TuiEvent::BackgroundTurnDiagnostic(_))
+    });
+    let thread = tui.control().runtime_thread().unwrap();
+    let controller = crate::operation_controller::TuiSurfaceTaskControl::isolated_for_test();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    crate::surface_client::foreground_task(&thread.typed_surface(), &task_id, &controller, &tx)
+        .unwrap();
+    let events = rx.try_iter().collect::<Vec<_>>();
+    assert!(
+        matches!(events.as_slice(), [TuiEvent::BackgroundReplyLanded(reply), TuiEvent::BackgroundTurnDiagnostic(ending)]
+        if ending.reply_position == Some(reply.position) && ending.diagnostic.code() == "budget.cost"),
+        "expected the kept reply followed by the budget diagnostic, got {events:?}"
+    );
+    assert!(
+        crate::surface_client::foreground_task(&thread.typed_surface(), &task_id, &controller, &tx)
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn a_reply_to_a_turn_brought_back_before_it_came_appears_once() {
     let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
     let task_id = the_turn_id(&tui.state);

@@ -1248,10 +1248,21 @@ pub(crate) fn foreground_task(
         }
         if terminal_status.is_some() {
             let replies = projection.background_replies_for(&operation_id);
-            if !replies.is_empty() {
+            if let Some(last) = replies.last() {
+                let ending = projection.background_turn_diagnostic(
+                    &operation_id,
+                    projection.cursor().next_seq.get().saturating_sub(1),
+                    Some(last.position),
+                );
                 for reply in replies {
                     let _ = event_tx.send(
                         TuiEvent::BackgroundReplyLanded(Box::new(reply))
+                            .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+                    );
+                }
+                if let Some(ending) = ending {
+                    let _ = event_tx.send(
+                        TuiEvent::BackgroundTurnDiagnostic(Box::new(ending))
                             .at_surface_cursor(controller.view().is_some(), projection.cursor()),
                     );
                 }
