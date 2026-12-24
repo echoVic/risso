@@ -7966,7 +7966,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
     let attachment = fresh_surface_attachment(&surface);
     let release = ReleaseMarker(cwd.path().join("release-provider"));
     let prompt = match mode {
-        "completed" | "cancelled-ready" => {
+        "completed" | "completed-projected" | "cancelled-ready" => {
             format!("mock_stream_release_marker {}", release.0.display())
         }
         "approval"
@@ -8072,7 +8072,16 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         .task_id
         .clone()
         .expect("durable provider outcome owns a task");
-    let expected_status = if matches!(mode, "completed" | "cancelled-ready") {
+    let foreground_hold = if mode == "completed-projected" {
+        let foreground = ReleaseMarker(cwd.path().join("hold-foreground"));
+        let prompt = format!("mock_stream_release_marker {}", foreground.0.display());
+        let (_, fence) = admit_surface_turn(&surface, &attachment, &prompt);
+        wait_for_background_cancel_race_prefix(&surface, &fence);
+        Some(foreground)
+    } else {
+        None
+    };
+    let expected_status = if matches!(mode, "completed" | "completed-projected" | "cancelled-ready") {
         TaskStatus::Completed
     } else {
         TaskStatus::ApprovalRequired
@@ -8104,6 +8113,41 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
                 surface::CancelOperationOutput::Accepted { .. }
             ));
         }
+    }
+    if foreground_hold.is_some() {
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            let view = fresh_surface_attachment_with_capabilities(
+                &surface, BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+            );
+            let projected = !view.baseline.snapshot.background_reply_items.is_empty();
+            detach_surface_attachment(&surface, &view);
+            if projected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the reply did not reach the surface");
+            std::thread::yield_now();
+        }
+        let transcript = SessionStore::new().load_session(thread.thread_id()).unwrap();
+        assert!(!transcript.messages.iter().any(|message| {
+            message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
+        }));
+        let checkpoint = crate::saved_view::read_saved_messages(&transcript.path)
+            .unwrap()
+            .into_iter()
+            .find(|saved| saved.message.content_str() == Some(prompt.as_str()))
+            .and_then(|saved| saved.id)
+            .expect("the background prompt checkpoint");
+        assert!(matches!(
+            thread.backtrack_last_user(),
+            Err(RuntimeHostError::OperationActive { .. }),
+        ));
+        assert!(matches!(
+            thread.rewind_checkpoint(
+                &checkpoint, orca_core::rewind::RewindMode::Conversation, false,
+            ),
+            Err(RuntimeHostError::OperationActive { .. }),
+        ));
     }
     #[cfg(unix)]
     if mode == "approval-mcp" {
@@ -8389,7 +8433,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
             assert_eq!(task.status, surface::SurfaceTaskStatus::Cancelled);
             assert_background_cancel_race_reply(&snapshot, &thread);
         }
-        "completed" => {
+        "completed" | "completed-projected" => {
             assert!(snapshot.background_operations.is_empty());
             assert!(matches!(
                 operation.terminal.as_ref().map(|record| &record.terminal),
@@ -8413,6 +8457,18 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                 1,
                 "the durable reply must reach the saved conversation exactly once",
             );
+            let position = transcript.messages.iter().position(|message| {
+                message.content_str() == Some(RELEASE_MARKER_REPLY_COMPLETE)
+            }).unwrap();
+            if mode == "completed-projected" {
+                let context = &transcript.messages[position - 1];
+                assert!(context.background_reply_prompt().is_some());
+                assert!(transcript.messages[..position - 1].iter().any(|message| {
+                    matches!(message, Message::User { content, .. } if content.contains("hold-foreground"))
+                }));
+            } else {
+                assert!(transcript.messages[position - 1].background_reply_prompt().is_none());
+            }
         }
         "approval" | "approval-finalizing" | "approval-mcp" | "approval-two-calls" => {
             assert!(
@@ -8730,6 +8786,7 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
     let home = tempfile::tempdir().unwrap();
     for mode in [
         "completed",
+        "completed-projected",
         "cancelled-ready",
         "approval",
         "approval-finalizing",
@@ -8742,7 +8799,7 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
         "approval-refused",
         "approval-invalid",
     ] {
-        let phases: &[_] = if mode == "completed" {
+        let phases: &[_] = if matches!(mode, "completed" | "completed-projected") {
             &["seed", "recover", "recover"]
         } else {
             &["seed", "recover"]

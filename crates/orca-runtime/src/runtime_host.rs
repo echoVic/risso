@@ -8934,35 +8934,51 @@ fn background_reply_prompt(
         ));
     }
     let own_prompt = snapshot.items.iter().find_map(|item| match item {
-        surface::SurfaceItem::UserMessage { turn_id, input, .. } if turn_id == turn => {
-            match input {
-                surface::SurfaceUserInputState::Resolved {
-                    fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
-                } => Some(input.canonical_text.as_str()),
-                surface::SurfaceUserInputState::Resolved {
-                    fact:
-                        surface::SurfaceResolvedInputFact::NonReplayable {
-                            presentation: surface::SurfaceInputPresentation::Visible { text },
-                            ..
-                        },
-                }
-                | surface::SurfaceUserInputState::Pending {
-                    presentation: surface::SurfaceInputPresentation::Visible { text },
-                    ..
-                } => Some(text.as_str()),
-                _ => None,
+        surface::SurfaceItem::UserMessage {
+            turn_id,
+            input,
+            origin,
+            ..
+        } if turn_id == turn => match input {
+            surface::SurfaceUserInputState::Resolved {
+                fact: surface::SurfaceResolvedInputFact::Replayable { input, .. },
+            } => Some((input.canonical_text.as_str(), *origin)),
+            surface::SurfaceUserInputState::Resolved {
+                fact:
+                    surface::SurfaceResolvedInputFact::NonReplayable {
+                        presentation: surface::SurfaceInputPresentation::Visible { text },
+                        ..
+                    },
             }
-        }
+            | surface::SurfaceUserInputState::Pending {
+                presentation: surface::SurfaceInputPresentation::Visible { text },
+                ..
+            } => Some((text.as_str(), *origin)),
+            _ => None,
+        },
         _ => None,
     });
-    let separated = thread.session().conversation().messages.iter().rev()
-        .find(|message| !message.is_context_fragment_batch()).is_some_and(|last| {
-        !matches!(last, Message::User { content, .. } if Some(content.as_str()) == own_prompt)
-    });
+    let separated = thread
+        .session()
+        .conversation()
+        .messages
+        .iter()
+        .rev()
+        .find(|message| !message.is_context_fragment_batch())
+        .is_none_or(|last| {
+            !matches!(last, Message::User { content, .. }
+                if own_prompt.is_some_and(|(prompt, _)| prompt == content))
+                || snapshot.items.iter().rev().find_map(|item| match item {
+                    surface::SurfaceItem::UserMessage { turn_id, .. } => Some(turn_id),
+                    _ => None,
+                }) != Some(turn)
+        });
     Ok((
         own_prompt
-            .filter(|prompt| !written_by_risso(prompt))
-            .map(str::to_owned),
+            .filter(|(prompt, origin)| {
+                *origin == surface::SurfaceItemOrigin::UserInput && !written_by_risso(prompt)
+            })
+            .map(|(text, _)| text.to_owned()),
         separated,
     ))
 }
