@@ -1226,12 +1226,15 @@ fn turn_e_035_a_command_no_one_can_approve_is_denied_with_exit_3() {
 
 #[test]
 fn turn_e_036_an_answer_that_quotes_tool_markup_stays_an_answer() {
-    // The answer opens with the block TURN-E-017's model writes in place of a
-    // call, so the product holds the text back until it can tell; the
-    // sentences after the block make the reply an answer about the markup.
+    // The answer opens and ends with the block TURN-E-017's model writes in
+    // place of a call, so the product holds the text back until it can tell;
+    // the sentences between make the reply an answer about the markup. A
+    // detector that looked only at how a reply starts, ends or what it
+    // contains would take it for a call.
     let reply = format!(
         "{TOOL_CALL_AS_TEXT}\n\nThat block is a tool call written as text, the way DeepSeek \
-         writes one when it does not send a real call. Nothing runs it."
+         writes one when it does not send a real call. Nothing runs it. Here it is again:\n\n\
+         {TOOL_CALL_AS_TEXT}"
     );
     // In pieces of a few characters, as DeepSeek streams a reply.
     let characters: Vec<char> = reply.chars().collect();

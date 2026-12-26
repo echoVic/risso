@@ -69,9 +69,11 @@ fn model_e_002_a_pause_mid_reply_does_not_cut_it() {
 
     run.expect(0, "success");
     assert_eq!(run.message_text(), "part-1part-2");
-    // The part before the pause came out first: two events, the second at
-    // least a second after the first. A product that held the reply back until
-    // its end would put out one event, or two at the same time.
+    // Risso took the part before the pause in first: two events stamped at
+    // least a second apart. JSONL writes the first line only when the second
+    // part arrives, so the stamps tell, not the write times. A product that
+    // held the reply back until its end would put out one event, or two
+    // stamped at the same time.
     let deltas = run.events_of("assistant.message.delta");
     let texts: Vec<&str> = deltas
         .iter()
@@ -850,6 +852,30 @@ fn model_e_022_an_empty_final_report_is_asked_for_once_more() {
         offers_tools(&model.requests()),
         [true, true, false, false],
         "run A: whether each request offers tools"
+    );
+    // The child ran inside the call (`"mode": "sync"`, ruling R41): the first
+    // ask for the report carries the child's report as the call's result, and
+    // the instruction to report. A child started in the background would leave
+    // a task id there, and this test would race.
+    let requests_a = model.requests();
+    let first_ask = requests_a[2].json();
+    let messages = first_ask["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        messages.iter().any(|message| message["role"] == "tool"
+            && message["tool_call_id"] == "c1"
+            && message.to_string().contains("child-report")),
+        "the subagent call did not return the child's report (did `\"mode\": \"sync\"` stop \
+         being honoured? see ruling R41): {:#?}",
+        messages
+    );
+    assert!(
+        first_ask
+            .to_string()
+            .contains("[Read-only investigation finalization]"),
+        "the first request without tools is not the ask for the final report"
     );
 
     let run_b = env.exec(&model).prompt(PROMPT).run();
