@@ -1129,11 +1129,6 @@ impl<'a> AgentLoopContext<'a> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn turn_context(&self) -> RuntimeTurnContext<'a> {
-        self.turn_context.clone()
-    }
-
     pub fn with_services(
         mut self,
         instructions: &'a ProjectInstructions,
@@ -1171,31 +1166,6 @@ impl<'a> AgentLoopContext<'a> {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn turn_deps(&self) -> RuntimeTurnDeps<'a> {
-        self.turn_deps.expect("agent loop turn deps")
-    }
-
-    #[cfg(test)]
-    pub fn instructions(&self) -> &'a ProjectInstructions {
-        self.turn_deps().instructions()
-    }
-
-    #[cfg(test)]
-    pub fn memory(&self) -> &'a MemoryBlock {
-        self.turn_deps().memory()
-    }
-
-    #[cfg(test)]
-    pub fn mcp_registry(&self) -> &'a McpRegistry {
-        self.turn_deps().mcp_registry()
-    }
-
-    #[cfg(test)]
-    pub fn hooks(&self) -> &'a HookRunner {
-        self.turn_deps().hooks()
-    }
-
     pub fn with_runtime(
         mut self,
         cost_tracker: &'a mut CostTracker,
@@ -1222,26 +1192,6 @@ impl<'a> AgentLoopContext<'a> {
             turn_extension_id,
         ));
         self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn turn_state(&self) -> &RuntimeTurnState<'a> {
-        self.turn_state.as_ref().expect("agent loop turn state")
-    }
-
-    #[cfg(test)]
-    pub fn cost_tracker(&self) -> &CostTracker {
-        self.turn_state().cost_tracker()
-    }
-
-    #[cfg(test)]
-    pub fn cancel(&self) -> &'a CancelToken {
-        self.turn_state().cancel()
-    }
-
-    #[cfg(test)]
-    pub fn task_registry(&self) -> &'a TaskRegistry {
-        self.turn_state().task_registry()
     }
 
     pub(crate) fn with_execution(
@@ -1323,16 +1273,6 @@ impl<'a> AgentLoopContext<'a> {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn initial_response(&self) -> Option<&ProviderResponse> {
-        self.turn_context.initial_response()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn continuation(&self) -> Option<&RuntimeTurnContinuation> {
-        self.turn_context.continuation()
-    }
-
     pub(crate) fn with_permission_handler(
         mut self,
         permission_handler: Option<&'a (dyn RuntimePermissionRequestHandler + Send + Sync)>,
@@ -1379,33 +1319,6 @@ impl<'a> AgentLoopContext<'a> {
                 .with_mcp_elicitation_handler(mcp_elicitation_handler),
         );
         self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn turn_interactions(&self) -> RuntimeTurnInteractionState<'a> {
-        self.turn_deps().turn_interactions()
-    }
-
-    #[cfg(test)]
-    pub fn background_workflow_count(&self) -> usize {
-        self.turn_execution().background_workflow_count()
-    }
-
-    #[cfg(test)]
-    pub fn workflow_ipc(&self) -> Option<&'a WorkflowIpcContext> {
-        self.turn_execution().workflow_ipc()
-    }
-
-    #[cfg(test)]
-    pub fn lifecycle(&self) -> Option<&RuntimeSessionLifecycle> {
-        self.turn_execution().lifecycle()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn turn_execution(&self) -> &RuntimeTurnExecution<'a> {
-        self.turn_execution
-            .as_ref()
-            .expect("agent loop turn execution")
     }
 }
 
@@ -1533,46 +1446,9 @@ impl<'a> RuntimeTurnContext<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn continuation(&self) -> Option<&RuntimeTurnContinuation> {
-        self.continuation.as_ref()
-    }
-
-    #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn steer_handle(&self) -> Option<&'a ThreadSteerHandle> {
         self.steer_handle
-    }
-
-    #[cfg(test)]
-    pub(crate) fn initial_response(&self) -> Option<&ProviderResponse> {
-        self.continuation
-            .as_ref()
-            .map(|continuation| &continuation.response.response)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cwd(&self) -> &'a Path {
-        self.cwd
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prompt(&self) -> &'a str {
-        self.prompt
-    }
-
-    #[cfg(test)]
-    pub(crate) fn subagent_depth(&self) -> u32 {
-        self.subagent_depth
-    }
-
-    #[cfg(test)]
-    pub(crate) fn emit_deltas(&self) -> bool {
-        self.emit_deltas
-    }
-
-    #[cfg(test)]
-    pub(crate) fn subagent_type(&self) -> &'a SubagentType {
-        self.subagent_type
     }
 }
 
@@ -1590,26 +1466,6 @@ impl<'a> RuntimeTurnDeps<'a> {
             hooks,
             turn_interactions: RuntimeTurnInteractionState::new(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn instructions(&self) -> &'a ProjectInstructions {
-        self.instructions
-    }
-
-    #[cfg(test)]
-    pub(crate) fn memory(&self) -> &'a MemoryBlock {
-        self.memory
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mcp_registry(&self) -> &'a McpRegistry {
-        self.mcp_registry
-    }
-
-    #[cfg(test)]
-    pub(crate) fn hooks(&self) -> &'a HookRunner {
-        self.hooks
     }
 
     pub(crate) fn with_permission_handler(
@@ -1650,11 +1506,6 @@ impl<'a> RuntimeTurnDeps<'a> {
             .turn_interactions
             .with_mcp_elicitation_handler(mcp_elicitation_handler);
         self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn turn_interactions(&self) -> RuntimeTurnInteractionState<'a> {
-        self.turn_interactions
     }
 }
 
@@ -1800,26 +1651,6 @@ impl<'a> RuntimeTurnState<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn cost_tracker(&self) -> &CostTracker {
-        self.cost_tracker
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cancel(&self) -> &'a CancelToken {
-        self.cancel
-    }
-
-    #[cfg(test)]
-    pub(crate) fn task_registry(&self) -> &'a TaskRegistry {
-        self.task_registry
-    }
-
-    #[cfg(test)]
-    pub(crate) fn extension_registry(&self) -> &ExtensionRegistry {
-        &self.extension_registry
-    }
-
-    #[cfg(test)]
     pub(crate) fn thread_extensions(&self) -> &ExtensionData {
         self.thread_extensions.as_ref()
     }
@@ -1895,21 +1726,6 @@ impl<'a> RuntimeTurnExecution<'a> {
             workflow_ipc,
             lifecycle,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn background_workflow_count(&self) -> usize {
-        self.background_workflows.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn workflow_ipc(&self) -> Option<&'a WorkflowIpcContext> {
-        self.workflow_ipc
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lifecycle(&self) -> Option<&RuntimeSessionLifecycle> {
-        self.lifecycle.as_deref()
     }
 }
 

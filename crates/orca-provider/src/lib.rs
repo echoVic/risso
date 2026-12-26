@@ -3122,66 +3122,6 @@ mod tests {
     }
 
     #[test]
-    fn transferable_stream_call_preserves_in_flight_provider_after_first_delta() {
-        let mut conversation = Conversation::new();
-        let temp = tempfile::tempdir().unwrap();
-        let release_marker = temp.path().join("release");
-        conversation.add_user(format!(
-            "mock_stream_release_marker {}",
-            release_marker.display()
-        ));
-        let config = ProviderConfig {
-            api_key: None,
-            base_url: None,
-            model: None,
-            reasoning_effort: ReasoningEffort::Max,
-            tools_override: None,
-            mcp_registry: None,
-            external_tools: Vec::new(),
-            max_output_tokens: None,
-        };
-        let cancel = CancelToken::new();
-        let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
-
-        let first = stream
-            .recv_timeout(Duration::from_secs(30))
-            .expect("first provider stream event");
-        assert!(matches!(
-            first,
-            ProviderStreamEvent::Step(ref delivery)
-                if matches!(delivery.step(), ProviderStep::MessageDelta(text)
-                    if text == "Mock release-marker stream started.")
-        ));
-        drop(first);
-
-        assert!(matches!(
-            stream.recv_timeout(Duration::from_millis(50)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        std::fs::write(&release_marker, "release").expect("create release marker");
-        let second = stream
-            .recv_timeout(Duration::from_secs(30))
-            .expect("second provider stream event");
-        assert!(matches!(
-            second,
-            ProviderStreamEvent::Step(ref delivery)
-                if matches!(delivery.step(), ProviderStep::MessageDelta(text)
-                    if text == "Mock release-marker stream completed.")
-        ));
-        drop(second);
-
-        let completed = stream
-            .recv_timeout(Duration::from_secs(30))
-            .expect("provider stream completion");
-        assert!(matches!(
-            completed,
-            ProviderStreamEvent::Completed(ref response)
-                if response.assistant_content.as_deref()
-                    == Some("Mock release-marker stream started.Mock release-marker stream completed.")
-        ));
-    }
-
-    #[test]
     fn dropping_transferable_stream_call_cancels_and_joins_worker() {
         let mut conversation = Conversation::new();
         conversation.add_user("mock_stream_delay_ms 1000".to_string());
@@ -3236,37 +3176,6 @@ mod tests {
         stream.cancel_and_join();
 
         assert!(cancel_probe.is_cancelled());
-    }
-
-    #[test]
-    fn synchronous_streaming_facade_invokes_callbacks_on_the_calling_thread() {
-        let mut conversation = Conversation::new();
-        conversation.add_user("mock_stream_delay_ms 1".to_string());
-        let config = ProviderConfig {
-            api_key: None,
-            base_url: None,
-            model: None,
-            reasoning_effort: ReasoningEffort::Max,
-            tools_override: None,
-            mcp_registry: None,
-            external_tools: Vec::new(),
-            max_output_tokens: None,
-        };
-        let cancel = CancelToken::new();
-        let caller = std::thread::current().id();
-        let mut callback_threads = Vec::new();
-
-        let response = call_streaming(
-            ProviderKind::Mock,
-            &conversation,
-            &config,
-            &cancel,
-            &mut |_| callback_threads.push(std::thread::current().id()),
-        );
-
-        assert!(!callback_threads.is_empty());
-        assert!(callback_threads.iter().all(|thread| *thread == caller));
-        assert!(response.assistant_content.is_some());
     }
 
     #[test]

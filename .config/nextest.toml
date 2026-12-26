@@ -102,16 +102,6 @@ filter = "binary(=session_server_contract)"
 threads-required = 2
 
 [[profile.ci.overrides]]
-filter = "binary(=cli_contracts) & test(=agent_loop_contract::headless_max_inner_turns_preserve_trajectory_truth)"
-slow-timeout = { period = "120s", terminate-after = 2 }
-
-# The unlimited 129-turn mock run is a real end-to-end loop exercise; in
-# debug builds it legitimately takes minutes.
-[[profile.ci.overrides]]
-filter = "binary(=cli_contracts) & test(=agent_loop_contract::headless_unlimited_run_completes_128_tool_cycles)"
-slow-timeout = { period = "300s", terminate-after = 2 }
-
-[[profile.ci.overrides]]
 filter = "package(=orca-runtime) & test(/^acp::supervisor::tests::/)"
 threads-required = 2
 

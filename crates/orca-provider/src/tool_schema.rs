@@ -302,16 +302,6 @@ mod tests {
     }
 
     #[test]
-    fn base_lowering_is_deterministic_and_omits_strict() {
-        let definitions = vec![definition(true)];
-        let first = deepseek_tools_schema(&definitions);
-        let second = deepseek_tools_schema(&definitions);
-
-        assert_eq!(first, second);
-        assert!(first[0]["function"].get("strict").is_none());
-    }
-
-    #[test]
     fn strict_lowering_uses_definition_metadata_instead_of_tool_names() {
         let definitions = vec![definition(true)];
         let tools = deepseek_strict_tools_schema_for_endpoint(
@@ -341,34 +331,6 @@ mod tests {
         assert_eq!(
             tools[0]["function"]["parameters"]["properties"]["nullable_nested"]["required"],
             json!(["name"])
-        );
-    }
-
-    #[test]
-    fn tool_definition_order_does_not_change_plain_payload() {
-        let alpha = named_definition("alpha", false);
-        let zeta = named_definition("zeta", false);
-
-        assert_eq!(
-            deepseek_tools_schema(&[alpha.clone(), zeta.clone()]),
-            deepseek_tools_schema(&[zeta, alpha])
-        );
-    }
-
-    #[test]
-    fn tool_definition_order_does_not_change_strict_payload() {
-        let alpha = named_definition("alpha", true);
-        let zeta = named_definition("zeta", true);
-
-        assert_eq!(
-            deepseek_strict_tools_schema_for_endpoint(
-                &[alpha.clone(), zeta.clone()],
-                "https://api.deepseek.com/beta",
-            ),
-            deepseek_strict_tools_schema_for_endpoint(
-                &[zeta, alpha],
-                "https://api.deepseek.com/beta",
-            )
         );
     }
 

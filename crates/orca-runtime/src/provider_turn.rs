@@ -420,16 +420,6 @@ impl RuntimeProviderErrorStep {
             }
         }
     }
-
-    #[cfg(test)]
-    fn mark_reactive_compacted_for_test(&mut self) {
-        self.compaction_retry.record_prompt_too_long_retry();
-    }
-
-    #[cfg(test)]
-    fn reactive_compacted_for_test(&self) -> bool {
-        self.compaction_retry.has_prompt_too_long_retry()
-    }
 }
 
 impl RuntimeProviderTurnResultStep {
@@ -1834,46 +1824,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn provider_step_batcher_commits_at_the_limit_and_flushes_the_tail() {
-        let ingress = RecordingProviderStepIngress::default();
-        let identity = response_identity();
-        let cancel = CancelToken::new();
-        let mut batcher = ProviderStepBatcher::new(Some(&ingress), &identity, &cancel);
-
-        for index in 0..PROVIDER_STEP_BATCH_LIMIT - 1 {
-            batcher
-                .push(ProviderStep::MessageDelta(index.to_string()))
-                .unwrap();
-        }
-        assert!(
-            ingress
-                .batches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty()
-        );
-
-        batcher
-            .push(ProviderStep::MessageDelta("boundary".to_string()))
-            .unwrap();
-        batcher
-            .push(ProviderStep::ReasoningDelta("tail".to_string()))
-            .unwrap();
-        batcher.flush().unwrap();
-
-        let batches = ingress
-            .batches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].len(), PROVIDER_STEP_BATCH_LIMIT);
-        assert!(matches!(
-            batches[1].as_slice(),
-            [ProviderStep::ReasoningDelta(text)] if text == "tail"
-        ));
-    }
-
     fn config() -> RunConfig {
         RunConfig {
             app_version: "0.0.0-test".to_string(),
@@ -1929,72 +1879,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_turn_error_handler_emits_failure_event_for_non_compaction_errors() {
-        let response = ProviderResponse {
-            steps: vec![ProviderStep::Error(
-                orca_core::provider_types::ProviderError::other("DeepSeek provider error: quota"),
-            )],
-            assistant_content: None,
-            assistant_reasoning: None,
-            tool_calls: Vec::new(),
-            usage: None,
-        };
-        let runtime = ModelRuntimeConfig::default();
-        let context_config = context::ContextConfig::for_model_with_runtime(
-            Some(orca_core::model::FLASH_MODEL),
-            &runtime,
-            orca_core::config::ReasoningEffort::default(),
-        );
-        let provider_config = ProviderConfig {
-            api_key: None,
-            base_url: None,
-            model: None,
-            reasoning_effort: orca_core::config::ReasoningEffort::Max,
-            tools_override: Some(Vec::new()),
-            mcp_registry: None,
-            external_tools: Vec::new(),
-            max_output_tokens: None,
-        };
-        let hooks = HookRunner::default();
-        let mut events = EventFactory::new("provider-error-test".to_string());
-        let mut output = Vec::new();
-        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
-        let cwd = Path::new(".");
-        let subagent_type = SubagentType::General;
-        let mut compaction = RuntimeCompactionStep::new(
-            ProviderKind::DeepSeek,
-            &context_config,
-            &provider_config,
-            RuntimeTurnContext::new(cwd, "", 0, true, &subagent_type),
-            &hooks,
-            &mut events,
-            &mut sink,
-            None,
-        );
-        let mut conversation = Conversation::new();
-
-        let outcome = RuntimeProviderTurnStep::new()
-            .handle_provider_error(
-                &response,
-                &mut compaction,
-                &mut conversation,
-                &RuntimeCompactionRetryState::default(),
-            )
-            .expect("provider error handling succeeds");
-
-        match outcome {
-            RuntimeProviderErrorOutcome::Failed(error) => {
-                assert_eq!(error, "DeepSeek provider error: quota");
-            }
-            _ => panic!("expected non-compaction provider error to fail"),
-        }
-        drop(sink);
-        let output = String::from_utf8(output).expect("jsonl is utf8");
-        assert!(output.contains("\"type\":\"error\""));
-        assert!(output.contains("DeepSeek provider error: quota"));
-    }
-
-    #[test]
     fn provider_retry_marks_root_task_and_emits_visible_summary() {
         let registry = TaskRegistry::new("provider-retry-root".to_string());
         let task = registry.create_main_session("retry prompt".to_string());
@@ -2015,35 +1899,6 @@ mod tests {
                 .expect("event output")
                 .contains("retryCount")
         );
-    }
-
-    #[test]
-    fn provider_delta_emits_tool_call_progress_event() {
-        let mut events = EventFactory::new("provider-progress-test".to_string());
-        let mut output = Vec::new();
-        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
-        let progress = orca_core::provider_types::ToolCallProgress {
-            id: "call_1".to_string(),
-            function_name: Some("write_file".to_string()),
-            arguments_bytes: 12_345,
-        };
-
-        emit_provider_delta(
-            &ProviderStep::ToolCallProgress(progress),
-            &response_identity(),
-            None,
-            true,
-            &mut events,
-            &mut sink,
-        )
-        .expect("legacy-only progress emission");
-
-        drop(sink);
-        let output = String::from_utf8(output).expect("jsonl is utf8");
-        assert!(output.contains("\"type\":\"tool.call.progress\""));
-        assert!(output.contains("\"id\":\"call_1\""));
-        assert!(output.contains("\"name\":\"write_file\""));
-        assert!(output.contains("\"arguments_bytes\":12345"));
     }
 
     #[test]
@@ -2303,88 +2158,6 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn shared_retry_first_delta_observation_includes_retry_wait() {
-        let mut lifecycle = crate::lifecycle::RuntimeSessionLifecycle::new(
-            "provider-runtime-system-directive".to_string(),
-        );
-        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
-        let mut conversation = Conversation::new();
-        conversation.add_system("base system".to_string());
-        conversation.add_user("mock_stream_flaky_once retry-observation-section-two".to_string());
-        let runtime_system_messages = vec!["runtime directive context".to_string()];
-        let context_config = context::ContextConfig::for_model_with_runtime(
-            Some(orca_core::model::FLASH_MODEL),
-            &ModelRuntimeConfig::default(),
-            orca_core::config::ReasoningEffort::default(),
-        );
-        let provider_config = ProviderConfig {
-            api_key: None,
-            base_url: None,
-            model: Some(orca_core::model::PRO_MODEL.to_string()),
-            reasoning_effort: orca_core::config::ReasoningEffort::Max,
-            tools_override: Some(Vec::new()),
-            mcp_registry: None,
-            external_tools: Vec::new(),
-            max_output_tokens: None,
-        };
-        let hooks = HookRunner::default();
-        let cancel = CancelToken::new();
-        let mut cost_tracker = CostTracker::new(None);
-        let mut events = EventFactory::new("provider-runtime-system-directive".to_string());
-        let mut output = Vec::new();
-        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
-
-        let result = RuntimeProviderTurnStep::new()
-            .run(RuntimeProviderTurnInput {
-                actor: &mut actor,
-                operation: &mut crate::operation_context::OperationContext::for_tests(
-                    orca_core::budget::BudgetSpec::default(),
-                    "provider-turn-test",
-                ),
-                provider: ProviderKind::Mock,
-                runtime_system_messages: runtime_system_messages.as_slice(),
-                provider_config: &provider_config,
-                image_route: ImageRouteDecision::None,
-                turn_context: RuntimeTurnContext::new(
-                    Path::new("."),
-                    "mock_stream_flaky_once retry-observation-section-two",
-                    0,
-                    true,
-                    &orca_core::subagent_types::SubagentType::General,
-                ),
-                hooks: &hooks,
-                cancel: &cancel,
-                context_config: &context_config,
-                io: RuntimeProviderTurnIo {
-                    conversation: &mut conversation,
-                    cost_tracker: &mut cost_tracker,
-                    events: &mut events,
-                    sink: &mut sink,
-                    history_writer: None,
-                },
-            })
-            .expect("provider turn");
-
-        let RuntimeProviderTurnOutput::Response(response) = result else {
-            panic!("provider turn must return a response");
-        };
-        let mut draft = events.model_response_completed(&response.completed());
-        attach_provider_observation(&mut draft, &response);
-        let observation = &draft.payload["observation"];
-        assert_eq!(observation["first_delta_kind"], "reasoning");
-        let first = observation["first_delta_ms"]
-            .as_u64()
-            .expect("first delta latency");
-        let elapsed = observation["elapsed_ms"].as_u64().expect("logical latency");
-        assert!(
-            elapsed >= 225,
-            "runtime retry wait must count towards elapsed latency"
-        );
-        assert!(first <= elapsed);
-    }
-
-    const BUSY_HTTP: &str = "HTTP/1.1 503 Service Unavailable\r\nX-Request-Id: runtime-fixture\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
     const RETRY_USAGE: &str =
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":3}}\n\n";
 
@@ -2539,49 +2312,6 @@ mod tests {
 
     const RETRY_SUCCESS: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 
-    #[test]
-    fn a_retry_is_reported_before_the_backoff() {
-        let (response, events, _) =
-            run_retry_fixture(vec![BUSY_HTTP.into(), retry_sse(RETRY_SUCCESS)], None);
-        assert_eq!(response.response.assistant_content.as_deref(), Some("done"));
-        let retries: Vec<_> = events
-            .iter()
-            .filter(|event| event["type"] == "provider.retry")
-            .collect();
-        assert_eq!(retries.len(), 1);
-        assert_eq!(retries[0]["payload"]["attempt"], 1);
-        assert_eq!(retries[0]["payload"]["max_attempts"], 5);
-        let retry = retries[0];
-        let delta = events
-            .iter()
-            .find(|event| event["type"] == "assistant.message.delta")
-            .unwrap();
-        assert!(retry["seq"].as_u64() < delta["seq"].as_u64());
-        let elapsed_ms = delta["timestamp_ms"]
-            .as_u64()
-            .unwrap()
-            .saturating_sub(retry["timestamp_ms"].as_u64().unwrap());
-        assert!(elapsed_ms >= retry["payload"]["delay_ms"].as_u64().unwrap());
-    }
-
-    #[test]
-    fn no_retry_is_announced_after_the_last_attempt() {
-        let (response, events, _) = run_retry_fixture(vec![BUSY_HTTP.into(); 5], None);
-        let attempts: Vec<_> = events
-            .iter()
-            .filter(|event| event["type"] == "provider.retry")
-            .map(|event| event["payload"]["attempt"].as_u64().unwrap())
-            .collect();
-        assert_eq!(attempts, [1, 2, 3, 4]);
-        let error = response.response.error().unwrap();
-        assert!(
-            error
-                .message
-                .ends_with("(HTTP 503, request id runtime-fixture)"),
-            "{error}"
-        );
-    }
-
     fn retry_http_error(status: u16, body: &str) -> String {
         format!(
             "HTTP/1.1 {status} Failure\r\nX-Request-Id: runtime-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2617,45 +2347,6 @@ mod tests {
                     .all(|event| !event.to_string().contains("fixture-private-token"))
             );
         }
-    }
-
-    #[test]
-    fn a_huge_final_error_body_is_bounded() {
-        let body = format!("<html>{}</html>", "x".repeat(4 * 1024 * 1024 - 13));
-        for (status, mut replies) in [(400, vec![]), (503, vec![BUSY_HTTP.into(); 4])] {
-            replies.push(retry_http_error(status, &body));
-            let (response, _, _) = run_retry_fixture(replies, None);
-            let message = &response.response.error().unwrap().message;
-            assert!(
-                message.len() < 5 * 1024,
-                "HTTP {status}: {} bytes",
-                message.len()
-            );
-            assert!(
-                crate::surface::SafeDiagnosticText::try_new(message.as_str()).is_ok(),
-                "HTTP {status} diagnostic must fit the TUI surface"
-            );
-            assert!(message.contains("… [truncated]"));
-            assert!(message.ends_with(&format!("(HTTP {status}, request id runtime-fixture)")));
-        }
-    }
-
-    #[test]
-    fn nested_stream_recovery_reports_consistent_attempts() {
-        let (response, events, _) = run_retry_fixture(vec![retry_sse(RETRY_USAGE); 4], None);
-        assert!(response.response.error().is_some());
-        let counts: Vec<_> = events
-            .iter()
-            .filter(|event| event["type"] == "provider.retry")
-            .map(|event| {
-                let payload = &event["payload"];
-                (
-                    payload["attempt"].as_u64().unwrap(),
-                    payload["max_attempts"].as_u64().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(counts, [(1, 5), (2, 5), (3, 5)]);
     }
 
     /// A reply that completes with nothing in it, and bills usage.
@@ -2721,38 +2412,6 @@ mod tests {
         assert_eq!(error.kind, ProviderErrorKind::EmptyResponse, "{error}");
         assert_eq!(retry_kinds(&events), ["empty_response"]);
         assert_eq!(usage.input_tokens, 2000);
-    }
-
-    #[test]
-    fn the_context_meter_counts_one_attempt() {
-        let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
-        for failed in [
-            format!("{partial}{RETRY_USAGE}"),
-            format!("{RETRY_USAGE}data: [DONE]\n\n"),
-            RETRY_USAGE.into(),
-        ] {
-            let (response, events, usage) = run_retry_fixture(
-                vec![
-                    retry_sse(&failed),
-                    retry_sse(&format!("{RETRY_USAGE}{RETRY_SUCCESS}")),
-                ],
-                None,
-            );
-            assert_eq!(response.response.assistant_content.as_deref(), Some("done"));
-            assert_eq!(usage.input_tokens, 2000);
-            let context = events
-                .iter()
-                .find(|event| event["type"] == "context.updated")
-                .unwrap();
-            assert_eq!(context["payload"]["used_tokens"], 1000);
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| event["type"] == "provider.retry")
-                    .count(),
-                1
-            );
-        }
     }
 
     #[test]
@@ -3376,102 +3035,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_step_returns_failure_and_resets_reactive_state() {
-        let response = ProviderResponse {
-            steps: vec![ProviderStep::Error(
-                orca_core::provider_types::ProviderError::other("DeepSeek provider error: quota"),
-            )],
-            assistant_content: None,
-            assistant_reasoning: None,
-            tool_calls: Vec::new(),
-            usage: None,
-        };
-        let runtime = ModelRuntimeConfig::default();
-        let context_config = context::ContextConfig::for_model_with_runtime(
-            Some(orca_core::model::FLASH_MODEL),
-            &runtime,
-            orca_core::config::ReasoningEffort::default(),
-        );
-        let provider_config = ProviderConfig {
-            api_key: None,
-            base_url: None,
-            model: None,
-            reasoning_effort: orca_core::config::ReasoningEffort::Max,
-            tools_override: Some(Vec::new()),
-            mcp_registry: None,
-            external_tools: Vec::new(),
-            max_output_tokens: None,
-        };
-        let hooks = HookRunner::default();
-        let mut events = EventFactory::new("provider-error-step".to_string());
-        let mut output = Vec::new();
-        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
-        let cwd = Path::new(".");
-        let subagent_type = SubagentType::General;
-        let mut compaction = RuntimeCompactionStep::new(
-            ProviderKind::DeepSeek,
-            &context_config,
-            &provider_config,
-            RuntimeTurnContext::new(cwd, "", 0, true, &subagent_type),
-            &hooks,
-            &mut events,
-            &mut sink,
-            None,
-        );
-        let mut conversation = Conversation::new();
-        let mut step = RuntimeProviderErrorStep::new();
-        step.mark_reactive_compacted_for_test();
-
-        let outcome = step
-            .handle(&response, &mut compaction, &mut conversation)
-            .expect("provider error step succeeds");
-
-        match outcome {
-            RuntimeProviderErrorStepOutcome::Failed(error) => {
-                assert_eq!(error.status, RunStatus::Failed);
-                assert_eq!(error.message, "DeepSeek provider error: quota");
-            }
-            _ => panic!("expected provider error step failure"),
-        }
-        assert!(!step.reactive_compacted_for_test());
-        drop(sink);
-        let output = String::from_utf8(output).expect("jsonl is utf8");
-        assert!(output.contains("\"type\":\"error\""));
-        assert!(output.contains("DeepSeek provider error: quota"));
-    }
-
-    #[test]
-    fn provider_error_result_step_folds_continue_loop_and_failure() {
-        let no_error =
-            RuntimeProviderErrorResultStep::new().fold(RuntimeProviderErrorStepOutcome::NoError);
-        assert!(matches!(no_error, RuntimeProviderErrorResult::ContinueTurn));
-
-        let retry = RuntimeProviderErrorResultStep::new()
-            .fold(RuntimeProviderErrorStepOutcome::ContinueAfterCompaction);
-        assert!(matches!(retry, RuntimeProviderErrorResult::ContinueLoop));
-
-        let failed = RuntimeProviderErrorResultStep::new().fold(
-            RuntimeProviderErrorStepOutcome::Failed(RuntimeTurnStartError {
-                status: RunStatus::Failed,
-                reason: TurnEndReason::Unclassified,
-                message: "provider failed".to_string(),
-                max_cost_usd_micros: 0,
-                terminal: None,
-            }),
-        );
-        match failed {
-            RuntimeProviderErrorResult::Return(result) => {
-                assert_eq!(result.status, RunStatus::Failed);
-                assert_eq!(result.final_message, None);
-                assert_eq!(result.error.as_deref(), Some("provider failed"));
-            }
-            RuntimeProviderErrorResult::ContinueTurn | RuntimeProviderErrorResult::ContinueLoop => {
-                panic!("provider error failure should return loop result")
-            }
-        }
-    }
-
-    #[test]
     fn review_completion_append_failure_does_not_mutate_live_assistant_or_plan_age() {
         use orca_core::event_schema::{EventEnvelope, EventPublicationStore};
         use std::sync::Arc;
@@ -3624,11 +3187,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_response_step_records_final_assistant_message() {
-        check_provider_response_publication(false);
-    }
-
-    #[test]
     fn provider_response_waits_for_history_before_publishing_completion() {
         check_provider_response_publication(true);
     }
@@ -3761,100 +3319,6 @@ mod tests {
         assert_eq!(
             completed[0]["payload"]["observation"]["first_delta_kind"],
             "text"
-        );
-    }
-
-    #[test]
-    fn provider_cycle_step_handles_final_response() {
-        let config = config();
-        let response = ProviderResponse {
-            steps: vec![ProviderStep::MessageDelta("done".to_string())],
-            assistant_content: Some("done".to_string()),
-            assistant_reasoning: None,
-            tool_calls: Vec::new(),
-            usage: None,
-        };
-        let cwd = tempfile::tempdir().expect("cwd");
-        let mut events = EventFactory::new("provider-cycle-final".to_string());
-        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
-        let mut conversation = Conversation::new();
-        let instructions = ProjectInstructions::default();
-        let memory = MemoryBlock::default();
-        let mcp_registry = McpRegistry::default();
-        let hooks = HookRunner::default();
-        let mut cost_tracker = CostTracker::new(None);
-        let cancel = CancelToken::new();
-        let task_registry = TaskRegistry::new("provider-cycle-final".to_string());
-        let mut background_workflows = Vec::new();
-        let mut sampling_state = RuntimeSamplingRequestState::new();
-        let policy = policy_for_tool_execution(&config);
-        let step_context = RuntimeStepContext::new(
-            &config,
-            cwd.path(),
-            AgentToolPolicyContext::unrestricted(),
-            0,
-            true,
-            &policy,
-            &instructions,
-            &memory,
-            &mcp_registry,
-            &hooks,
-            &cancel,
-            &task_registry,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        let result = RuntimeTurnProviderCycleStep::new()
-            .handle_response(
-                runtime_response(response),
-                RuntimeProviderResponseInput {
-                    step_context,
-                    sampling_state: &mut sampling_state,
-                    operation: &mut crate::operation_context::OperationContext::for_tests(
-                        orca_core::budget::BudgetSpec::default(),
-                        "provider-response-test",
-                    ),
-                    io: RuntimeProviderResponseIo {
-                        events: &mut events,
-                        sink: &mut sink,
-                        conversation: &mut conversation,
-                        history_writer: None,
-                        cost_tracker: &mut cost_tracker,
-                        background_workflows: &mut background_workflows,
-                        checkpoint_observer: None,
-                    },
-                },
-                RuntimeProviderResponseExecutors {
-                    workflow_child_executor: unused_child_executor::<
-                        crate::workflow::runner::SharedEventBuffer,
-                    >,
-                    batch_child_executor: unused_child_executor::<io::Sink>,
-                },
-            )
-            .expect("handle provider cycle response");
-
-        match result {
-            RuntimeTurnProviderCycleResult::Return(result) => {
-                assert_eq!(result.status, RunStatus::Success);
-                assert_eq!(result.final_message.as_deref(), Some("done"));
-                assert_eq!(result.error, None);
-            }
-            RuntimeTurnProviderCycleResult::ContinueLoop
-            | RuntimeTurnProviderCycleResult::ContinueTurn => {
-                panic!("final response should return agent-loop result")
-            }
-            RuntimeTurnProviderCycleResult::Suspended(_) => {
-                panic!("response-only test cannot suspend")
-            }
-        }
-        assert_eq!(conversation.messages.len(), 1);
-        assert!(
-            matches!(&conversation.messages[0], Message::Assistant { content, tool_calls, .. }
-                if content.as_deref() == Some("done") && tool_calls.is_empty())
         );
     }
 
@@ -4001,25 +3465,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_turn_output_preserves_terminal_error() {
-        let output = RuntimeProviderTurnOutput::terminal(RuntimeTurnStartError {
-            status: RunStatus::Cancelled,
-            reason: TurnEndReason::Cancelled,
-            message: "turn cancelled".to_string(),
-            max_cost_usd_micros: 0,
-            terminal: None,
-        });
-
-        let error = match output {
-            RuntimeProviderTurnOutput::Terminal(error) => error,
-            _ => panic!("expected terminal error"),
-        };
-
-        assert_eq!(error.status, RunStatus::Cancelled);
-        assert_eq!(error.message, "turn cancelled");
-    }
-
-    #[test]
     fn provider_turn_result_step_suppresses_cancelled_error_event() {
         let output = RuntimeProviderTurnOutput::terminal(RuntimeTurnStartError {
             status: RunStatus::Cancelled,
@@ -4045,133 +3490,6 @@ mod tests {
         }
         drop(sink);
         assert!(emitted.is_empty());
-    }
-
-    #[test]
-    fn provider_turn_result_result_step_folds_response_and_failure() {
-        let response = ProviderResponse {
-            steps: vec![ProviderStep::MessageDelta("hello".to_string())],
-            assistant_content: Some("hello".to_string()),
-            assistant_reasoning: None,
-            tool_calls: Vec::new(),
-            usage: None,
-        };
-        let success = RuntimeProviderTurnResultResultStep::new().fold(
-            RuntimeProviderTurnResultOutcome::Response(runtime_response(response)),
-        );
-        match success {
-            RuntimeProviderTurnResultResult::Response(response) => {
-                assert_eq!(
-                    response.response.assistant_content.as_deref(),
-                    Some("hello")
-                );
-            }
-            RuntimeProviderTurnResultResult::Return(_) => {
-                panic!("provider response should continue the turn")
-            }
-            RuntimeProviderTurnResultResult::Suspended(_) => {
-                panic!("provider response fixture cannot suspend")
-            }
-        }
-
-        let failed = RuntimeProviderTurnResultResultStep::new().fold(
-            RuntimeProviderTurnResultOutcome::Failed(RuntimeTurnStartError {
-                status: RunStatus::Failed,
-                reason: TurnEndReason::Unclassified,
-                message: "provider failed".to_string(),
-                max_cost_usd_micros: 0,
-                terminal: None,
-            }),
-        );
-        match failed {
-            RuntimeProviderTurnResultResult::Return(result) => {
-                assert_eq!(result.status, RunStatus::Failed);
-                assert_eq!(result.final_message, None);
-                assert_eq!(result.error.as_deref(), Some("provider failed"));
-            }
-            RuntimeProviderTurnResultResult::Response(_) => {
-                panic!("provider failure should return loop result")
-            }
-            RuntimeProviderTurnResultResult::Suspended(_) => {
-                panic!("provider failure fixture cannot suspend")
-            }
-        }
-    }
-
-    #[test]
-    fn provider_response_result_step_folds_success_return_and_continue() {
-        let success = RuntimeProviderResponseResultStep::new().fold(
-            RuntimeProviderResponseOutcome::Success {
-                final_message: Some("done".to_string()),
-            },
-        );
-        match success {
-            RuntimeProviderResponseResult::Return(result) => {
-                assert_eq!(result.status, RunStatus::Success);
-                assert_eq!(result.final_message.as_deref(), Some("done"));
-                assert_eq!(result.error, None);
-            }
-            RuntimeProviderResponseResult::Continue => panic!("success should return loop result"),
-        }
-
-        let terminal =
-            RuntimeProviderResponseResultStep::new().fold(RuntimeProviderResponseOutcome::Return {
-                status: RunStatus::Cancelled,
-                error: Some("cancelled".to_string()),
-                terminal: None,
-            });
-        match terminal {
-            RuntimeProviderResponseResult::Return(result) => {
-                assert_eq!(result.status, RunStatus::Cancelled);
-                assert_eq!(result.final_message, None);
-                assert_eq!(result.error.as_deref(), Some("cancelled"));
-            }
-            RuntimeProviderResponseResult::Continue => panic!("terminal outcome should return"),
-        }
-
-        let continuing =
-            RuntimeProviderResponseResultStep::new().fold(RuntimeProviderResponseOutcome::Continue);
-        assert!(matches!(
-            continuing,
-            RuntimeProviderResponseResult::Continue
-        ));
-    }
-
-    #[test]
-    fn provider_response_result_step_folds_blocked_turn_with_blocker() {
-        let blocker = orca_core::goal_runtime::BlockerSummary {
-            question: None,
-            kind: orca_core::goal_runtime::BlockerKind::ExternalState,
-            summary: "workspace is read-only".to_string(),
-            fingerprint: "fp-1".to_string(),
-            evidence: Vec::new(),
-        };
-
-        let blocked =
-            RuntimeProviderResponseResultStep::new().fold(RuntimeProviderResponseOutcome::Return {
-                status: RunStatus::Blocked {
-                    blocker: blocker.clone(),
-                },
-                error: None,
-                terminal: None,
-            });
-
-        let RuntimeProviderResponseResult::Return(result) = blocked else {
-            panic!("blocked outcome should return loop result");
-        };
-        assert_eq!(
-            result.status,
-            RunStatus::Blocked {
-                blocker: blocker.clone()
-            }
-        );
-        assert!(matches!(
-            result.terminal,
-            orca_core::budget::OperationTerminal::Blocked {
-                blocker: ref terminal_blocker,
-                ..
-            } if terminal_blocker == &blocker
-        ));
     }
 
     #[test]

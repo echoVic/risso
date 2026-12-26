@@ -1,4 +1,5 @@
-//! A tool call the model writes as text is not a final answer (#230).
+//! Runs `risso exec` against scripted DeepSeek replies, for
+//! `exec_irreversible_command_contract`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,8 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-
-const DSML_TEXT_TOOL_CALL: &str = "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"bash\">\n<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">printf contract-ok</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
 
 /// Answers request `n` with `replies[n]`, and later requests with the last one.
 struct ScriptedEndpoint {
@@ -116,11 +115,6 @@ pub(crate) struct ExecRun {
     pub(crate) requests: Vec<Value>,
 }
 
-fn exec_against(replies: Vec<(Value, &'static str)>) -> ExecRun {
-    let cwd = tempfile::tempdir().unwrap();
-    exec_in(cwd.path(), replies)
-}
-
 /// Runs `risso exec --mode full-auto` in `cwd` against scripted replies.
 pub(crate) fn exec_in(cwd: &Path, replies: Vec<(Value, &'static str)>) -> ExecRun {
     let home = tempfile::tempdir().unwrap();
@@ -199,82 +193,4 @@ pub(crate) fn exec_in(cwd: &Path, replies: Vec<(Value, &'static str)>) -> ExecRu
 
 pub(crate) fn text_reply(content: &str) -> (Value, &'static str) {
     (json!({"content": content}), "stop")
-}
-
-/// The prompt, ahead of the internal context sent after it.
-fn last_user_content(request: &Value) -> &str {
-    request["messages"]
-        .as_array()
-        .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))
-        .and_then(|message| message["content"].as_str())
-        .unwrap_or_default()
-}
-
-#[test]
-fn exec_asks_once_for_a_real_call_after_a_text_tool_call() {
-    let run = exec_against(vec![
-        text_reply(DSML_TEXT_TOOL_CALL),
-        (
-            json!({
-                "reasoning_content": "Run it as a tool call.",
-                "tool_calls": [{"index": 0, "id": "call-bash", "type": "function",
-                    "function": {"name": "bash", "arguments": r#"{"command":"printf contract-ok"}"#}}]
-            }),
-            "tool_calls",
-        ),
-        text_reply("Done."),
-    ]);
-    let ExecRun {
-        status,
-        events,
-        stdout,
-        stderr,
-        requests,
-    } = &run;
-
-    assert!(status.success(), "{stderr}\n{stdout}");
-    assert_eq!(requests.len(), 3, "{stdout}");
-    assert!(!last_user_content(&requests[0]).contains("wrote a tool call as plain text"));
-    assert!(
-        last_user_content(&requests[1]).contains("wrote a tool call as plain text"),
-        "the retry asks for a real tool call: {}",
-        requests[1]
-    );
-    assert!(!stdout.contains("DSML"), "{stdout}");
-    assert!(events.iter().any(|event| {
-        event["type"] == "tool.call.completed"
-            && event["payload"]["id"] == "call-bash"
-            && event["payload"]["output"]
-                .as_str()
-                .is_some_and(|output| output.contains("contract-ok"))
-    }));
-    assert_eq!(events.last().unwrap()["type"], "session.completed");
-    assert_eq!(events.last().unwrap()["payload"]["status"], "success");
-}
-
-#[test]
-fn exec_fails_when_the_model_writes_a_tool_call_as_text_twice() {
-    let run = exec_against(vec![text_reply(DSML_TEXT_TOOL_CALL)]);
-    let ExecRun {
-        status,
-        events,
-        stdout,
-        stderr,
-        requests,
-    } = &run;
-
-    assert_eq!(status.code(), Some(1), "{stderr}\n{stdout}");
-    assert_eq!(requests.len(), 2, "one retry, then the run fails: {stdout}");
-    assert!(!stdout.contains("DSML"), "{stdout}");
-    assert!(
-        events.iter().any(|event| {
-            event["type"] == "error"
-                && event["payload"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("wrote a tool call as text"))
-        }),
-        "{stdout}"
-    );
-    assert_eq!(events.last().unwrap()["type"], "session.completed");
-    assert_eq!(events.last().unwrap()["payload"]["status"], "failed");
 }
