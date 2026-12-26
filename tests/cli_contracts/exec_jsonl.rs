@@ -6,14 +6,18 @@ use tempfile::TempDir;
 
 use super::parse_jsonl;
 
+/// The mock's `bash_wait` form waits up to 30 s (the tool's maximum) for the
+/// command, instead of the default 10 s yield: a cold PowerShell start on a
+/// busy Windows runner can take longer than 10 s, and a command still running
+/// when the call yields would truncate the history only after the run ended.
 fn platform_history_truncation_command() -> &'static str {
     #[cfg(windows)]
     {
-        r#"bash Get-ChildItem -LiteralPath $env:ORCA_HOME -Recurse -Filter '*.jsonl' -File | ForEach-Object { $file = [System.IO.File]::Open($_.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite); try { $file.SetLength(0); if ($file.Length -ne 0) { throw 'history truncation failed' }; [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'truncation-observed.txt'), 'truncated') } finally { $file.Dispose() } }"#
+        r#"bash_wait 30000 :: Get-ChildItem -LiteralPath $env:ORCA_HOME -Recurse -Filter '*.jsonl' -File | ForEach-Object { $file = [System.IO.File]::Open($_.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite); try { $file.SetLength(0); if ($file.Length -ne 0) { throw 'history truncation failed' }; [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'truncation-observed.txt'), 'truncated') } finally { $file.Dispose() } }"#
     }
     #[cfg(not(windows))]
     {
-        r#"bash find "$ORCA_HOME/sessions" -name '*.jsonl' -type f -exec sh -c ': > "$1"; test ! -s "$1" && printf "truncated" > truncation-observed.txt' sh {} \;"#
+        r#"bash_wait 30000 :: find "$ORCA_HOME/sessions" -name '*.jsonl' -type f -exec sh -c ': > "$1"; test ! -s "$1" && printf "truncated" > truncation-observed.txt' sh {} \;"#
     }
 }
 

@@ -75,6 +75,7 @@
   - Linux 上 orca-tui 的旧测试 `hosted_child::tests::stop_is_offered_only_in_a_running_agents_view`；
   - Windows arm64 上 orca-runtime 的旧测试 `a_stopped_async_child_whose_parent_turn_is_over_is_recorded_as_stopped`（停止只给 5 秒，Windows CI 上已知会偶发）；
   - macOS 的 `macos-tui-e2e` 两次因为 GitHub 没有空闲的机器被取消（"not acquired by Runner"）。
+- **删掉旧测试之后**，Windows x64 上一个旧测试连续三次失败（arm64 上一次）：`exec_jsonl::exec_truncated_history_never_advertises_recoverability`（属于块 5）。它让 PowerShell 截断历史文件，靠 bash 工具默认 10 秒的等待等它做完；删掉旧测试后它在运行顺序里提前到第 40 个左右，赶上 PowerShell 冷启动超过 10 秒，命令被转到后台，运行先结束了。在 main 上它排第 60 个，4.8 秒就过。改成等待 30 秒（工具允许的上限）后修好；命令一结束就返回，平时不会变慢。这说明删测试会改变运行顺序，暴露旧测试对时间的依赖。
 - 按新规矩，这两个时好时坏的旧测试是缺陷，等它们所在的块翻新时从根上修。macOS 的任务被取消，留给最后一块决定「macOS 要不要成为发布必需的检查」时考虑：做成必需的，发布就可能被这种事卡住。
 
 ## 删掉的旧测试
