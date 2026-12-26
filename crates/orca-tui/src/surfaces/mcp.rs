@@ -16,6 +16,7 @@ use crate::command_surface::{
     open_surface,
 };
 use crate::mcp_dialog_actions::{self, McpServerAction};
+use crate::protocol::UserAction;
 use crate::surface_projection::McpServerStatusView;
 use crate::types::{AppState, McpPanelServer};
 use orca_core::brand::launched_command_name;
@@ -28,6 +29,7 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[
     ('d', "remove"),
     ('g', "switch tool loading"),
     ('y', "copy the sign-in link"),
+    ('a', "accept a tool's new definition"),
 ];
 const NEW_SESSIONS: &str = "Takes effect in new sessions.";
 const ADD_ID: &str = "+";
@@ -147,12 +149,22 @@ fn rows(state: &AppState, data: &McpSurfaceState, surface: &CommandSurface) -> V
             .tools
             .iter()
             .filter(|tool| matches(&tool.rule_name, &query))
-            .map(|tool| SurfaceItem {
-                id: tool.rule_name.clone(),
-                title: tool.name.clone(),
-                marker: None,
-                group: None,
-                meta: vec![meta(&tool.server, 4), meta(&tool.rule_name, 5)],
+            .map(|tool| {
+                let mut fields = vec![meta(&tool.server, 4), meta(&tool.rule_name, 5)];
+                fields.extend(
+                    tool.definition_change
+                        .as_ref()
+                        .map(|change| meta(change, 6)),
+                );
+                SurfaceItem {
+                    id: tool.rule_name.clone(),
+                    title: tool.name.clone(),
+                    // A changed tool asks before it runs until the person
+                    // accepts its new definition.
+                    marker: tool.definition_change.as_ref().map(|_| ItemMarker::Warning),
+                    group: None,
+                    meta: fields,
+                }
             })
             .collect(),
         2 => state
@@ -279,6 +291,24 @@ fn rows(state: &AppState, data: &McpSurfaceState, surface: &CommandSurface) -> V
     }
 }
 
+/// The tool the catalog names `rule_name`, with what changed in its
+/// definition and the digest of that definition, while it has a change
+/// the person has not accepted.
+fn changed_tool<'a>(state: &'a AppState, rule_name: &str) -> Option<(&'a str, &'a str, &'a str)> {
+    state
+        .mcp_catalog
+        .tools
+        .iter()
+        .find(|tool| tool.rule_name == rule_name)
+        .and_then(|tool| {
+            Some((
+                tool.rule_name.as_str(),
+                tool.definition_change.as_deref()?,
+                tool.definition_digest.as_deref()?,
+            ))
+        })
+}
+
 fn meta(text: impl Into<String>, priority: u8) -> MetaField {
     MetaField {
         text: text.into(),
@@ -325,8 +355,16 @@ fn details(state: &AppState, data: &McpSurfaceState, item: &SurfaceItem) -> Vec<
         lines.push("Continue signing in in your browser.".into());
     }
     for tool in state.mcp_catalog.server_tools(&item.id) {
+        let changed = if tool.definition_change.is_some() {
+            "changed · "
+        } else {
+            ""
+        };
         let access = if tool.read_only { "read-only · " } else { "" };
-        lines.push(format!("{}  {access}{}", tool.name, tool.rule_name));
+        lines.push(format!(
+            "{}  {changed}{access}{}",
+            tool.name, tool.rule_name
+        ));
     }
     for prompt in state.mcp_catalog.server_prompts(&item.id) {
         lines.push(
@@ -393,6 +431,13 @@ pub(super) fn view(
     } else {
         vec!["Tab to switch tabs".into()]
     };
+    if surface.tab == 1
+        && surface.form.is_none()
+        && let Some(item) = items.get(surface.selected)
+        && changed_tool(state, &item.id).is_some()
+    {
+        hints.push("Ctrl+A to accept the new definition".into());
+    }
     if !state.attached_session
         && surface.tab == 0
         && surface.form.is_none()
@@ -670,6 +715,25 @@ pub(super) fn on_command(
     };
     if surface.tab == 2 && matches!(command, SurfaceCommand::Primary) {
         return SurfaceOutcome::CloseAndPrefill(format!("/{} ", item.id));
+    }
+    if surface.tab == 1
+        && matches!(command, SurfaceCommand::Shortcut('a'))
+        && let Some((tool, change, digest)) = changed_tool(state, &item.id)
+    {
+        return SurfaceOutcome::Confirm(ConfirmRequest {
+            title: "Accept the new definition?".into(),
+            body: vec![
+                tool.to_string(),
+                change.to_string(),
+                "Its read-only hint and saved rules apply again.".into(),
+            ],
+            confirm_label: "Accept".into(),
+            action: UserAction::McpAcceptToolDefinition {
+                tool: tool.to_string(),
+                digest: digest.to_string(),
+            }
+            .into(),
+        });
     }
     if surface.tab != 0 {
         return SurfaceOutcome::Stay;

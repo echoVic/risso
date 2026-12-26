@@ -4254,6 +4254,7 @@ fn stateless_submit_uses_non_catalogued_one_shot_surface() {
             .prepare_stateless_turn_with_interactions(
                 &config,
                 "reply once",
+                None,
                 PermissionProfileOverride::default(),
                 &serde_json::json!("stateless-submit"),
                 surface_adapter::JsonlInteractionTransport::new(
@@ -5354,6 +5355,8 @@ fn thread_search_returns_persisted_hits() {
                 content: "needle appears in this transcript".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             }])
             .expect("append search message");
         thread.complete("success").expect("complete thread");
@@ -5369,6 +5372,8 @@ fn thread_search_returns_persisted_hits() {
                 content: "needle appears again".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             }])
             .expect("append second search message");
         second.complete("success").expect("complete second thread");
@@ -5450,6 +5455,8 @@ fn thread_turns_and_items_list_return_persisted_projection() {
                     content: "server projected user".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -5467,6 +5474,8 @@ fn thread_turns_and_items_list_return_persisted_projection() {
                     content: "server projected second user".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,

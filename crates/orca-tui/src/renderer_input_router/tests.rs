@@ -192,6 +192,7 @@ fn waiting_approval_can_confirm_full_access_without_answering_the_pending_reques
                     tool: "bash".into(),
                     target: Some("touch result.txt".into()),
                     preview: None,
+                    mcp_definition_changed: false,
                 }
             });
             fixture
@@ -303,6 +304,7 @@ fn waiting_approval_tab_still_selects_an_option_before_enter_answers_it() {
         tool: "edit".into(),
         target: Some("result.txt".into()),
         preview: None,
+        mcp_definition_changed: false,
     });
     for code in [KeyCode::Tab, KeyCode::Enter] {
         fixture
@@ -3260,6 +3262,7 @@ fn an_approval_arriving_while_threads_has_focus_moves_focus_to_the_center() {
             tool: "read_file".into(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         });
         assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
         surface_key(&mut fixture, KeyCode::Char('y'), KeyModifiers::NONE);
@@ -6416,6 +6419,7 @@ fn approval_arriving_while_a_surface_is_open_takes_the_slot_and_keeps_the_draft(
             tool: "bash".into(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         },
         TuiEvent::PermissionApprovalNeeded {
             key: key(TuiInteractionKind::Permission),
@@ -7169,6 +7173,7 @@ fn blocking_layer_input_matrix() {
                     tool: "bash".into(),
                     target: None,
                     preview: None,
+                    mcp_definition_changed: false,
                 }),
                 PlanApproval => {
                     state.plan_approval_dialog = Some(PlanApprovalDialog {
@@ -8719,6 +8724,52 @@ fn removing_a_server_asks_first() {
 }
 
 #[test]
+fn a_changed_tool_is_marked_and_accepting_it_asks_first() {
+    let mut fixture = mcp_surface_fixture();
+    let change = "Changed since 2026-12-21: description.";
+    let tool =
+        |name: &str, definition_change: Option<&str>| crate::surface_projection::McpToolView {
+            server: "docs".into(),
+            name: name.into(),
+            rule_name: format!("mcp__docs__{name}"),
+            read_only: true,
+            definition_change: definition_change.map(str::to_string),
+            definition_digest: definition_change.map(|_| format!("digest-of-{name}")),
+        };
+    fixture.state.mcp_catalog.tools = vec![tool("search", Some(change)), tool("fetch", None)];
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("search changed · read-only · mcp__docs__search"),
+        "{frame}"
+    );
+
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains(change), "{frame}");
+    assert!(
+        frame.contains("Ctrl+A to accept the new definition"),
+        "{frame}"
+    );
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert!(fixture.state.confirm.is_some());
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Accept the new definition?"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        fixture.action_rx.try_recv(),
+        Ok(UserAction::McpAcceptToolDefinition { tool, digest })
+            if tool == "mcp__docs__search" && digest == "digest-of-search"
+    ));
+
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(!frame.contains("Ctrl+A to accept"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert!(fixture.state.confirm.is_none());
+    assert!(fixture.action_rx.try_recv().is_err());
+}
+
+#[test]
 fn prompts_tab_prefills_the_prompt_command() {
     let mut fixture = mcp_surface_fixture();
     surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);
@@ -8806,6 +8857,8 @@ fn skill_preview_only_shows_the_body() {
 fn project_skill_preview_refuses_a_file_linked_outside_the_project_after_opening() {
     let home = crate::test_support::isolate_orca_home();
     let project = tempfile::tempdir().unwrap();
+    // Keep project discovery inside the fixture even under a repository root.
+    std::fs::create_dir(project.path().join(".git")).unwrap();
     orca_core::config::folder_trust::set_trust_with_config_dir(
         project.path(),
         home.path(),
@@ -8823,7 +8876,8 @@ fn project_skill_preview_refuses_a_file_linked_outside_the_project_after_opening
     fixture.config.cwd = Some(project.path().to_path_buf());
     submit_slash(&mut fixture, "/skills");
     route_surface_event(&mut fixture, Event::Paste("fixture-project-preview".into()));
-    assert!(draw_surface_fixture(&mut fixture, 120, 34).contains("Original body"));
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Original body"), "{frame}");
     std::fs::remove_file(&path).unwrap();
     symlink(outside, path).unwrap();
     let frame = draw_surface_fixture(&mut fixture, 120, 34);

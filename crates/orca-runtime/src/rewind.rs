@@ -25,15 +25,19 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::Utc;
+use orca_core::approval_types::ActionKind;
 use orca_core::config::file::RewindFileConfig;
 use orca_core::config::{HistoryMode, RunConfig};
-use orca_core::conversation::{Conversation, Message, is_internal_image_analysis};
+use orca_core::conversation::{
+    Conversation, Message, PLAN_CONTEXT_FRAGMENT_ID, RestoredPrompt, is_internal_image_analysis,
+    restored_prompt,
+};
 use orca_core::cost_types::UsageTotals;
 use orca_core::rewind::{
     ConversationRewindReport, RewindCheckpointView, RewindFilePreview, RewindFilesReport,
     RewindMode, RewindOutcome, RewindReport, RewindSkip, RewindStats, RewindWarning,
 };
-use orca_core::tool_types::{ToolName, ToolRequest};
+use orca_core::tool_types::{ToolName, ToolRequest, ToolStatus};
 use orca_provider::{ProviderConfig, context};
 use orca_rewind::{
     Applier, BlobEncoding, BlobRef as RewindBlobRef, PlanOptions, PlanSkip, PlanWarning, PreImage,
@@ -45,7 +49,8 @@ use crate::session::InteractiveSession;
 use crate::thread_store::{
     BlobRef, ConversationRewindRecord, FileSnapshotRecord, RewindFilesSummary, SessionRewindRecord,
     SessionWriter, SnapshotChangeStats, SnapshotFileEntry, read_effective_user_messages,
-    read_session_meta, read_snapshots, read_transcript_before_message,
+    read_last_message_sent_by_person, read_session_meta, read_snapshots_and_evictions,
+    read_transcript_before_message, saved_as,
 };
 use crate::workspace_observation;
 
@@ -56,6 +61,11 @@ const REWIND_SCHEMA_VERSION: u32 = 1;
 /// value comes from `[rewind] max_checkpoints` (see [`RewindSettings`]).
 #[cfg(test)]
 pub(crate) const MAX_CHECKPOINTS: usize = 100;
+/// Why restoring files to a checkpoint that retention evicted is refused:
+/// its pre-images may be gone, so a restore would undo later work and skip
+/// the rest.
+pub(crate) const SNAPSHOT_EVICTED: &str = "The files of this checkpoint are no longer kept \
+    (snapshot_evicted). Only the conversation can be rewound to this message.";
 /// Dry-run preview caps: files and unified-diff bytes per file.
 const MAX_PREVIEW_FILES: usize = 20;
 const MAX_PREVIEW_DIFF_BYTES: usize = 64 * 1024;
@@ -486,6 +496,285 @@ impl RewindTurn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Copies of what a shell command deletes
+// ---------------------------------------------------------------------------
+
+/// Most files and folders one shell command may delete with a copy kept.
+const MAX_DELETION_COPY_ENTRIES: usize = 1000;
+/// Most bytes one shell command may delete with a copy kept.
+const MAX_DELETION_COPY_BYTES: u64 = 64 * 1024 * 1024;
+/// Folders a build or a tool makes again: a command may delete their files
+/// without a copy. `dist`, `build` and `out` are not among them, as they may
+/// hold files nothing makes again.
+const REBUILT_DIRECTORIES: [&str; 16] = [
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".gradle",
+    ".cache",
+];
+
+/// The files a shell command will delete inside the checkpoint root, listed
+/// before it runs so a copy can be kept for rewind.
+#[derive(Debug, Default)]
+pub(crate) struct DeletionCopy {
+    /// Workspace-relative path (`/`-separated) to absolute path.
+    files: BTreeMap<String, PathBuf>,
+}
+
+#[cfg(test)]
+impl DeletionCopy {
+    /// The workspace-relative paths of the files to copy, in order.
+    pub(crate) fn relative_paths(&self) -> Vec<&str> {
+        self.files.keys().map(String::as_str).collect()
+    }
+}
+
+/// Lists every file `deletions` would remove below the checkpoint `root`,
+/// so a copy can be kept. Lists what it can, within the caps, and also
+/// returns the first deletion whose files it could not all list, with why:
+/// the reason reads after "deletes files Risso cannot keep a copy of".
+pub(crate) fn plan_deletion_copy<'a>(
+    root: &Path,
+    deletions: &'a [crate::irreversible_command::Deletion],
+) -> (
+    DeletionCopy,
+    Option<(&'a crate::irreversible_command::Deletion, String)>,
+) {
+    let mut lister = DeletionLister {
+        root: root.to_path_buf(),
+        copy: DeletionCopy::default(),
+        entries: 0,
+        bytes: 0,
+    };
+    let mut refused = None;
+    for deletion in deletions {
+        if let Err(why) = lister.target(&deletion.target) {
+            refused.get_or_insert((deletion, why));
+        }
+    }
+    (lister.copy, refused)
+}
+
+/// The folder a turn started now would record checkpoints for, or `None`
+/// when rewind would not record it.
+pub(crate) fn checkpoint_root(config: &RunConfig, cwd: &Path) -> Option<PathBuf> {
+    if matches!(config.history_mode, HistoryMode::Disabled) || !is_rewind_enabled(cwd) {
+        return None;
+    }
+    cwd.canonicalize().ok()
+}
+
+impl RewindTurn {
+    /// The folder this turn records checkpoints for.
+    pub(crate) fn root(&self) -> PathBuf {
+        lock_state(&self.inner).root.clone()
+    }
+
+    /// Keeps a copy of each listed file in the turn's checkpoint. Runs after
+    /// approval, right before the command. A file this turn already captured
+    /// keeps its first copy.
+    pub(crate) fn keep_deletion_copy(&self, copy: &DeletionCopy) -> io::Result<()> {
+        let mut state = lock_state(&self.inner);
+        let store = RewindStore::open(&state.store_dir)?;
+        for (relative, absolute) in &copy.files {
+            if state.files.contains_key(relative) {
+                continue;
+            }
+            let pre = store.put_pre_image(absolute)?;
+            state.files.insert(
+                relative.clone(),
+                CapturedFile {
+                    pre,
+                    post_sha256: None,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+struct DeletionLister {
+    root: PathBuf,
+    copy: DeletionCopy,
+    entries: usize,
+    bytes: u64,
+}
+
+const UNREADABLE: &str = "a file or folder it cannot read";
+
+impl DeletionLister {
+    fn target(
+        &mut self,
+        target: &crate::irreversible_command::DeletionTarget,
+    ) -> Result<(), String> {
+        use crate::irreversible_command::DeletionTarget;
+        match target {
+            DeletionTarget::Path(path) => self.entry(path),
+            DeletionTarget::Pattern { base, pattern } => {
+                let base = match base.canonicalize() {
+                    Ok(base) => base,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(_) => return Err(UNREADABLE.into()),
+                };
+                // The same matches the shell will delete.
+                let matches = crate::irreversible_command::expand_pattern(&base, pattern)
+                    .map_err(|_| UNREADABLE.to_string())?;
+                for path in matches {
+                    self.entry(&path)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Lists the files below the entry `path` names. A link is left out:
+    /// deleting it loses no data, and rewind does not bring it back.
+    fn entry(&mut self, path: &Path) -> Result<(), String> {
+        let path = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => match parent.canonicalize() {
+                Ok(parent) => parent.join(name),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(UNREADABLE.into()),
+            },
+            _ => path.to_path_buf(),
+        };
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(UNREADABLE.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            return Ok(());
+        }
+        let relative = self.relative(&path)?;
+        // The folders it lies in, and the entry itself when it is a folder.
+        let parts = relative.split('/').collect::<Vec<_>>();
+        let folders = if metadata.is_dir() {
+            parts.len()
+        } else {
+            parts.len() - 1
+        };
+        for part in &parts[..folders] {
+            if rebuilt_folder(part)? {
+                return Ok(());
+            }
+        }
+        if !metadata.is_dir() {
+            return self.file(&path, relative, &metadata);
+        }
+        let mut walk = walkdir::WalkDir::new(&path).follow_links(false).into_iter();
+        while let Some(entry) = walk.next() {
+            let entry = entry.map_err(|_| UNREADABLE.to_string())?;
+            let file_type = entry.file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if entry.depth() > 0 {
+                    let name = entry
+                        .file_name()
+                        .to_str()
+                        .ok_or_else(|| "a file name that is not UTF-8".to_string())?;
+                    if rebuilt_folder(name)? {
+                        walk.skip_current_dir();
+                        continue;
+                    }
+                }
+                self.count(0)?;
+                if !orca_platform::fs::same_volume(entry.path(), &self.root).unwrap_or(false) {
+                    return Err("a mount point".into());
+                }
+            } else {
+                let metadata = entry.metadata().map_err(|_| UNREADABLE.to_string())?;
+                let relative = self.relative(entry.path())?;
+                self.file(entry.path(), relative, &metadata)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn file(
+        &mut self,
+        path: &Path,
+        relative: String,
+        metadata: &std::fs::Metadata,
+    ) -> Result<(), String> {
+        if !metadata.is_file() {
+            return Err("a special file".into());
+        }
+        if metadata.len() > orca_rewind::MAX_SNAPSHOT_FILE_BYTES {
+            return Err("a file over 16 MiB".into());
+        }
+        std::fs::File::open(path).map_err(|_| UNREADABLE.to_string())?;
+        self.count(metadata.len())?;
+        self.copy.files.insert(relative, path.to_path_buf());
+        Ok(())
+    }
+
+    fn count(&mut self, bytes: u64) -> Result<(), String> {
+        self.entries += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.entries > MAX_DELETION_COPY_ENTRIES {
+            return Err(format!(
+                "more than {MAX_DELETION_COPY_ENTRIES} files and folders"
+            ));
+        }
+        if self.bytes > MAX_DELETION_COPY_BYTES {
+            return Err("more than 64 MiB in all".into());
+        }
+        Ok(())
+    }
+
+    /// `path` relative to the checkpoint root, `/`-separated.
+    fn relative(&self, path: &Path) -> Result<String, String> {
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|_| "files outside the folder rewind covers".to_string())?;
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                return Err("files outside the folder rewind covers".into());
+            };
+            parts.push(
+                part.to_str()
+                    .ok_or_else(|| "a file name that is not UTF-8".to_string())?,
+            );
+        }
+        if parts.is_empty() {
+            return Err("the workspace folder itself".into());
+        }
+        Ok(parts.join("/"))
+    }
+}
+
+/// Whether a folder named `name` needs no copy because a build or a tool
+/// makes it again: a name in [`REBUILT_DIRECTORIES`]. A file in the folder,
+/// such as a `CACHEDIR.TAG`, does not count: writing one would let any
+/// folder go without a copy. Fails for the other folders rewind never
+/// restores, such as `.git`.
+fn rebuilt_folder(name: &str) -> Result<bool, String> {
+    if REBUILT_DIRECTORIES.contains(&name) {
+        return Ok(true);
+    }
+    match orca_rewind::excluded_directory(&format!("{name}/-")) {
+        Some(folder) => Err(format!("files in {folder}, which rewind does not restore")),
+        None => Ok(false),
+    }
+}
+
 /// Resolves a tool argument path against the turn's `cwd` and the checkpoint
 /// root. Returns `(workspace_relative, absolute)` or a snapshot limitation.
 ///
@@ -724,18 +1013,16 @@ fn session_workspace(path: &Path) -> io::Result<PathBuf> {
 /// Path-only form of [`list_checkpoints`], reused by the contract tests.
 pub(crate) fn checkpoint_views(path: &Path) -> io::Result<Vec<RewindCheckpointView>> {
     let users = read_effective_user_messages(path)?;
-    let snapshots = read_snapshots(path)?;
-    let evicted_through = snapshot_retention_watermark(path)?;
+    let snapshots = crate::thread_store::read_snapshots_and_evictions(path)?;
     Ok(users
         .into_iter()
         .map(|user| {
-            let snapshot = snapshots
+            let found = snapshots
                 .iter()
-                .find(|snapshot| snapshot.at_message_id == user.message_id);
+                .find(|(snapshot, _)| snapshot.at_message_id == user.message_id);
+            let snapshot = found.map(|(snapshot, _)| snapshot);
             let stats = snapshot.and_then(|snapshot| snapshot.change_stats.as_ref());
-            let evicted = snapshot.is_some()
-                && evicted_through
-                    .is_some_and(|through| snapshot.is_some_and(|s| s.ordinal <= through));
+            let evicted = found.is_some_and(|(_, evicted)| *evicted);
             let mut unavailable_reasons = Vec::new();
             if snapshot.is_none() {
                 unavailable_reasons.push("snapshot_missing".to_string());
@@ -756,6 +1043,7 @@ pub(crate) fn checkpoint_views(path: &Path) -> io::Result<Vec<RewindCheckpointVi
                 conversation_available: true,
                 files_available: has_snapshot && !evicted,
                 unavailable_reasons,
+                before_compaction: user.before_compaction,
             }
         })
         .collect())
@@ -800,9 +1088,8 @@ pub(crate) fn summarize_messages(
             "nothing to summarize in the selected range",
         ));
     }
-    let model = config.model.as_option();
-    let context_config = context::ContextConfig::for_model_with_runtime(
-        model.as_deref(),
+    let context_config = context::ContextConfig::for_selection(
+        &config.model,
         &config.model_runtime,
         config.reasoning_effort,
     );
@@ -832,6 +1119,56 @@ pub(crate) fn summarize_messages(
         summary: summary.text,
         usage,
     })
+}
+
+/// What of `messages` a summary of the conversation is made of: all but
+/// Risso's own instructions, which are the system prompt saved at the head
+/// of a conversation and its updates, the context Risso adds, and the
+/// project instructions it reads in as it goes.
+pub(crate) fn conversation_said(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(at, message)| match message {
+            Message::System { content, .. } => {
+                !(message.system_prompt_record().is_some()
+                    || message.is_context_fragment_batch()
+                    || crate::instructions::is_project_instructions(content)
+                    || (*at == 0 && message.is_leading_system()))
+            }
+            _ => true,
+        })
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
+/// Leads the summary the conversation held of what came before, when a
+/// summary up to a message summarizes it.
+const SUMMARIZED_BEFORE: &str = "What came before this in the conversation, as it was \
+    summarized when the conversation was compacted:\n\n";
+
+/// What a summary up to a message summarizes: the summary the conversation
+/// holds of what came before, as the model reads it, then what was said
+/// before the message. The summary up to the message replaces both.
+pub(crate) fn said_up_to(before: &crate::thread_store::SessionTranscript) -> Vec<Message> {
+    let mut said = Vec::new();
+    if let Some(state) = crate::history::saved_summary_state(&before.summaries) {
+        let parts = state
+            .baseline
+            .iter()
+            .chain(&state.deltas)
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            said.push(Message::system(format!(
+                "{SUMMARIZED_BEFORE}{}",
+                parts.join("\n\n")
+            )));
+        }
+    }
+    said.extend(conversation_said(&before.messages));
+    said
 }
 
 fn current_system_prompt(session: &InteractiveSession) -> String {
@@ -866,12 +1203,61 @@ fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) ->
     }
 }
 
+/// Takes back the last message the person sent, with everything after it,
+/// as Esc does, and returns what they typed of it, for the composer (the
+/// whole message, marked so, when they typed none of it). A
+/// recorded conversation saves this as a rewind of the conversation to that
+/// message, the record `/rewind` writes, so that a resume, `/rewind`'s list
+/// and history search agree with it; one that cannot be saved takes nothing
+/// back. Without a saved conversation, it is taken back in memory.
+pub(crate) fn take_back_last_message(
+    session: &mut InteractiveSession,
+    config: &RunConfig,
+) -> io::Result<Option<RestoredPrompt>> {
+    let written_by_risso = crate::runtime_host::written_by_risso;
+    let Some(path) = session.writer_path().map(Path::to_path_buf) else {
+        return Ok(session
+            .conversation_mut()
+            .take_back_persons_last_message(written_by_risso));
+    };
+    // The conversation the model reads now: after a compaction, the
+    // compacted one. A message the compaction removed is not taken back.
+    let Some(target) = read_last_message_sent_by_person(&path, written_by_risso)? else {
+        return Ok(None);
+    };
+    let at = match &target.message_id {
+        Some(message_id) => RewindAt::Message(message_id),
+        None => RewindAt::Position(target.position),
+    };
+    apply_rewind_at(session, config, at, RewindMode::Conversation, false).map(|outcome| {
+        outcome.prompt.map(|text| RestoredPrompt {
+            text,
+            untyped: outcome.prompt_untyped,
+        })
+    })
+}
+
+/// Where a rewind goes.
+#[derive(Clone, Copy, Debug)]
+enum RewindAt<'a> {
+    /// The message saved as this id.
+    Message(&'a str),
+    /// The message at this position of the saved conversation as it stands,
+    /// which has no saved id: a compaction keeps its messages without them.
+    /// Its record names no message and cuts by its counts. Only the
+    /// conversation is rewound this way.
+    Position(usize),
+}
+
 /// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
 ///
 /// Order matters and mirrors the crash story in the design doc: plan, apply
-/// files, rewrite the in-memory conversation, then durably append the
-/// `session.rewind` record. A failure to append is reported but never rolls
-/// the already-applied files back (that would need a second write).
+/// files, build the rewound conversation, then durably append the
+/// `session.rewind` record. The rewound conversation, cut or summarized, is
+/// put in place only once its record is saved, so a failed append leaves
+/// the conversation as the file has it. A failure to append is reported but
+/// never rolls the already-applied files back (that would need a second
+/// write).
 pub(crate) fn apply_rewind(
     session: &mut InteractiveSession,
     config: &RunConfig,
@@ -879,6 +1265,37 @@ pub(crate) fn apply_rewind(
     mode: RewindMode,
     dry_run: bool,
 ) -> io::Result<RewindOutcome> {
+    apply_rewind_at(
+        session,
+        config,
+        RewindAt::Message(target_message_id),
+        mode,
+        dry_run,
+    )
+}
+
+fn apply_rewind_at(
+    session: &mut InteractiveSession,
+    config: &RunConfig,
+    at: RewindAt<'_>,
+    mode: RewindMode,
+    dry_run: bool,
+) -> io::Result<RewindOutcome> {
+    let target_message_id = match at {
+        RewindAt::Message(message_id) => message_id,
+        RewindAt::Position(_) => "",
+    };
+    if matches!(at, RewindAt::Position(_)) && mode != RewindMode::Conversation {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a message saved without an id can only be taken back from the conversation",
+        ));
+    }
+    let unsaved_replies = if !dry_run && mode.includes_conversation() {
+        session.unsaved_background_reply_ranges()?
+    } else {
+        Vec::new()
+    };
     let (transcript_path, writer_session_id) = {
         let writer = session.writer_mut().ok_or_else(|| {
             io::Error::new(
@@ -889,14 +1306,19 @@ pub(crate) fn apply_rewind(
         (writer.path().to_path_buf(), writer.session_id())
     };
     let users = read_effective_user_messages(&transcript_path)?;
-    let snapshots = read_snapshots(&transcript_path)?;
+    let (snapshots, evicted): (Vec<_>, Vec<_>) = read_snapshots_and_evictions(&transcript_path)?
+        .into_iter()
+        .unzip();
     let target_user = users
         .iter()
         .find(|user| user.message_id == target_message_id);
-    let target_snapshot = snapshots
+    // Snapshots come in the order they were written, which is the order of
+    // their turns; their ordinals start again after Esc or `/compact`.
+    let target_index = snapshots
         .iter()
-        .find(|snapshot| snapshot.at_message_id == target_message_id);
-    if mode.includes_conversation() && target_user.is_none() {
+        .position(|snapshot| snapshot.at_message_id == target_message_id);
+    let target_snapshot = target_index.map(|index| &snapshots[index]);
+    if mode.includes_conversation() && target_user.is_none() && matches!(at, RewindAt::Message(_)) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no saved message matches '{target_message_id}'"),
@@ -906,6 +1328,12 @@ pub(crate) fn apply_rewind(
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no file checkpoint matches '{target_message_id}'"),
+        ));
+    }
+    if mode.includes_files() && target_index.is_some_and(|index| evicted[index]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            SNAPSHOT_EVICTED,
         ));
     }
     let target_ordinal = target_snapshot
@@ -981,10 +1409,8 @@ pub(crate) fn apply_rewind(
         }
         // A restore never remaps paths across roots: every snapshot that
         // participates in the plan must have been recorded in this workspace.
-        for candidate in snapshots
-            .iter()
-            .filter(|candidate| candidate.ordinal >= target_ordinal)
-        {
+        let target_snapshot = target_index.expect("validated above");
+        for candidate in &snapshots[target_snapshot..] {
             let candidate_root = PathBuf::from(&candidate.root);
             let canonical = candidate_root.canonicalize().map_err(|error| {
                 io::Error::new(
@@ -1024,7 +1450,7 @@ pub(crate) fn apply_rewind(
             .join(&store_session_id);
         let store = RewindStore::open(&store_dir)?;
         let views = snapshot_views(&snapshots);
-        let plan = build_plan(&root, &store, &views, PlanOptions { target_ordinal })?;
+        let plan = build_plan(&root, &store, &views, PlanOptions { target_snapshot })?;
         report.files = files_report_from_plan(&plan);
         report.stats = RewindStats {
             insertions: plan.insertions,
@@ -1084,7 +1510,11 @@ pub(crate) fn apply_rewind(
 
     let mut conversation_report: Option<ConversationRewindReport> = None;
     let mut conversation_record: Option<ConversationRewindRecord> = None;
+    // The conversation the rewind leaves, put in place once its record is
+    // saved, and whether it keeps no summary state.
+    let mut rewound: Option<(Rewound, bool)> = None;
     let mut prompt: Option<String> = None;
+    let mut prompt_untyped = false;
     let mut user_ordinal = target_ordinal;
     let mut kept_messages = 0_u32;
     let mut kept_compactions = 0_u32;
@@ -1098,6 +1528,7 @@ pub(crate) fn apply_rewind(
         )?;
         user_ordinal = split.ordinal;
         prompt = Some(split.prompt.clone());
+        prompt_untyped = split.prompt_untyped;
         let kept_from_before = u32::try_from(split.before.messages.len()).unwrap_or(u32::MAX);
         let kept_after = split.kept_after_messages;
         let kind = match mode {
@@ -1122,10 +1553,12 @@ pub(crate) fn apply_rewind(
         } else {
             let system_prompt = current_system_prompt(session);
             let range = match mode {
-                RewindMode::SummarizeFrom => {
-                    summarize_messages(config, &rewind_cwd(config), &split.after_messages)?
-                }
-                _ => summarize_messages(config, &rewind_cwd(config), &split.before.messages)?,
+                RewindMode::SummarizeFrom => summarize_messages(
+                    config,
+                    &rewind_cwd(config),
+                    &conversation_said(&split.after_messages),
+                )?,
+                _ => summarize_messages(config, &rewind_cwd(config), &said_up_to(&split.before))?,
             };
             match mode {
                 RewindMode::SummarizeFrom => {
@@ -1142,7 +1575,9 @@ pub(crate) fn apply_rewind(
                     conversation
                         .messages
                         .push(Message::pinned_system(range.summary.clone()));
-                    session.replace_conversation(conversation);
+                    // The summary may hold what the turn read from outside.
+                    conversation.keep_external_reads_from(session.conversation());
+                    rewound = Some((Rewound::Replace(conversation), false));
                     dropped_messages = 0;
                 }
                 _ => {
@@ -1158,7 +1593,8 @@ pub(crate) fn apply_rewind(
                     conversation
                         .messages
                         .extend(split.after_messages.iter().cloned());
-                    session.replace_conversation(conversation);
+                    conversation.keep_external_reads_from(session.conversation());
+                    rewound = Some((Rewound::Replace(conversation), false));
                 }
             }
             conversation_record = Some(ConversationRewindRecord {
@@ -1168,25 +1604,47 @@ pub(crate) fn apply_rewind(
             });
         }
     } else if mode.includes_conversation() {
-        let cut = read_transcript_before_message(&transcript_path, target_message_id)?;
+        let cut = match at {
+            RewindAt::Message(message_id) => {
+                read_transcript_before_message(&transcript_path, message_id)?
+            }
+            RewindAt::Position(position) => {
+                crate::thread_store::read_transcript_before_position(&transcript_path, position)?
+            }
+        };
         user_ordinal = cut.ordinal;
         prompt = Some(cut.prompt.clone());
+        prompt_untyped = cut.prompt_untyped;
         kept_messages = cut.kept_messages;
         kept_compactions = cut.kept_compactions;
         kept_summaries = cut.kept_summaries;
         if !dry_run {
-            // Rebuild the conversation from the truncated transcript so the
-            // system prompt and compaction replay match a fresh resume.
+            // The conversation a load of the cut file gives. When the one in
+            // memory holds the same up to the cut, it is cut there instead,
+            // and keeps what saving left out: text as typed, tool images,
+            // the plan's, the goal's and MCP's context.
             let system_prompt = current_system_prompt(session);
-            let conversation = crate::history::resume_conversation_in_cwd(
+            let loaded = crate::history::resume_conversation_in_cwd(
                 &cut.transcript,
                 system_prompt,
                 &rewind_cwd(config),
             );
-            session.replace_conversation(conversation);
-            if cut.kept_summaries == 0 {
-                session.conversation_mut().clear_summary_state();
-            }
+            let live = &session.conversation().messages;
+            let in_memory = cut.boundary.as_ref().and_then(|boundary| {
+                live_cut_place(live, &loaded.messages, boundary, &unsaved_replies)
+            });
+            let conversation = match in_memory {
+                Some(at) => {
+                    if let Message::User { content, typed, .. } = &live[at] {
+                        let restored = restored_prompt(content, typed.as_ref());
+                        prompt = Some(restored.text);
+                        prompt_untyped = restored.untyped;
+                    }
+                    Rewound::Cut { at, loaded }
+                }
+                None => Rewound::Replace(loaded),
+            };
+            rewound = Some((conversation, cut.kept_summaries == 0));
         }
         conversation_report = Some(ConversationRewindReport {
             kind: "truncate".to_string(),
@@ -1221,14 +1679,41 @@ pub(crate) fn apply_rewind(
             )
         })?;
         writer.append_session_rewind(record).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
+            let message = match (&rewound, &applied_files) {
+                (Some(_), None) => format!(
+                    "the rewind could not be saved, so the conversation was not changed: {error}"
+                ),
+                (Some(_), Some(_)) => format!(
+                    "the files were restored, but the rewind could not be saved, so the \
+                     conversation was not changed: {error}"
+                ),
+                (None, _) => format!(
                     "the workspace was rewound but the session.rewind record could not be \
                      written: {error}"
                 ),
-            )
+            };
+            io::Error::new(error.kind(), message)
         })?;
+        if let Some((conversation, keeps_no_summary)) = rewound {
+            let kept = match &conversation {
+                Rewound::Replace(_) => 0,
+                Rewound::Cut { at, .. } => *at,
+            };
+            let live = &session.conversation().messages;
+            let unsaved = unsaved_replies
+                .iter()
+                .filter(|range| range.start >= kept)
+                .flat_map(|range| live[range.clone()].iter().cloned())
+                .collect::<Vec<_>>();
+            match conversation {
+                Rewound::Replace(conversation) => session.replace_conversation(conversation),
+                Rewound::Cut { at, loaded } => cut_in_memory(session, at, loaded),
+            }
+            session.conversation_mut().messages.extend(unsaved);
+            if keeps_no_summary {
+                session.conversation_mut().clear_summary_state();
+            }
+        }
     }
 
     report.warnings = warnings;
@@ -1237,9 +1722,135 @@ pub(crate) fn apply_rewind(
     report.rewind_id = (!dry_run).then_some(rewind_id_value);
     Ok(RewindOutcome {
         report,
+        // The composer gets what the person typed of the prompt, or all of
+        // it, marked untyped, when they typed none of it.
         prompt,
+        prompt_untyped,
         user_ordinal,
     })
+}
+
+/// The conversation a rewind leaves.
+enum Rewound {
+    /// This conversation, rebuilt from the file or summarized.
+    Replace(Conversation),
+    /// The conversation in memory, cut before the message at `at`, which
+    /// holds what `loaded`, a load of the cut file, holds before it.
+    Cut { at: usize, loaded: Conversation },
+}
+
+/// Where the conversation in memory, `live`, holds `boundary`, the message
+/// the file is cut at, when it holds before it what `loaded`, a load of the
+/// cut file, holds: the same messages in the same order, as
+/// [`saved_as`] compares them. Notes Risso adds to the system messages, which
+/// a load may leave out, are not compared; summaries are. `None` when the
+/// two do not agree.
+fn live_cut_place(
+    live: &[Message],
+    loaded: &[Message],
+    boundary: &Message,
+    unsaved_replies: &[std::ops::Range<usize>],
+) -> Option<usize> {
+    let compared = |message: &Message| !matches!(message, Message::System { pinned: false, .. });
+    let mut live = live.iter().enumerate().filter(|(index, message)| {
+        compared(message) && !unsaved_replies.iter().any(|range| range.contains(index))
+    });
+    for saved in loaded.iter().filter(|message| compared(message)) {
+        let (_, kept) = live.next()?;
+        if !saved_as(kept, saved) {
+            return None;
+        }
+    }
+    let (at, message) = live.next()?;
+    (matches!(message, Message::User { .. }) && saved_as(message, boundary)).then_some(at)
+}
+
+/// Cuts the conversation in memory before the message at `at`. What the
+/// kept messages hold stays as it is in memory. What a load rebuilds from
+/// them is taken from `loaded`: what they read from outside the workspace,
+/// the summary state and the instructions they loaded. A plan made in a
+/// removed turn goes with it.
+fn cut_in_memory(session: &mut InteractiveSession, at: usize, loaded: Conversation) {
+    let mut conversation = std::mem::take(session.conversation_mut());
+    let removed = conversation.cut_before(at);
+    conversation.keep_external_reads_from(&loaded);
+    conversation.summary = loaded.summary;
+    conversation.rolling_summary = loaded.rolling_summary;
+    conversation.nested_instructions = loaded.nested_instructions;
+    conversation.repeat_tool_streak = loaded.repeat_tool_streak;
+    conversation.usage_anchor = None;
+    conversation.compaction_hold = None;
+    forget_plans_made_in(&mut conversation, &removed);
+    session.replace_conversation(conversation);
+}
+
+/// When `removed` made a plan, the model reads the plan the last kept
+/// `update_plan` call made. When no kept call made one and a summary stands
+/// for messages before the kept ones, a compaction's or one `/rewind`
+/// wrote, the call that made the plan may be among those, so the plan
+/// stays as it is. Otherwise there is none. The pinned system messages a
+/// saved conversation keeps are summaries, but for a note of a switch of plan
+/// mode and what a hook added.
+fn forget_plans_made_in(conversation: &mut Conversation, removed: &[Message]) {
+    if plans_made(removed).next().is_none() {
+        return;
+    }
+    let summarized = !conversation.summary.is_empty()
+        || conversation.messages.iter().any(|message| {
+            matches!(message, Message::System { content, pinned: true, .. }
+                if !crate::agent_common::is_plan_mode_note(content)
+                    && !crate::hooks::is_hook_context(content))
+        });
+    match plans_made(&conversation.messages).last() {
+        Some(update) => conversation
+            .replace_plan_state(orca_tools::update_plan::format_context_message(&update)),
+        None if summarized => {}
+        None => conversation
+            .internal_context
+            .remove(PLAN_CONTEXT_FRAGMENT_ID),
+    }
+}
+
+/// The plans the `update_plan` calls among `messages` made, in order: a
+/// call whose result failed, or that has no result, made none.
+fn plans_made(
+    messages: &[Message],
+) -> impl Iterator<Item = orca_core::plan_types::UpdatePlanArgs> + '_ {
+    let made = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool {
+                tool_call_id,
+                terminal,
+                ..
+            } if terminal
+                .as_ref()
+                .is_none_or(|terminal| terminal.status == ToolStatus::Completed) =>
+            {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    messages
+        .iter()
+        .flat_map(|message| match message {
+            Message::Assistant { tool_calls, .. } => tool_calls.as_slice(),
+            _ => &[],
+        })
+        .filter(move |call| {
+            call.function_name == ToolName::UpdatePlan.as_str() && made.contains(call.id.as_str())
+        })
+        .filter_map(|call| {
+            orca_tools::update_plan::parse_args(&ToolRequest {
+                id: call.id.clone(),
+                name: ToolName::UpdatePlan,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(call.arguments.clone()),
+            })
+            .ok()
+        })
 }
 
 /// Rewind blob store directory for a session.
@@ -1266,15 +1877,9 @@ fn pending_rewind_journal(session_id: Option<&str>) -> io::Result<Option<String>
     Applier::new(PathBuf::new(), store, journal_dir).pending_journal()
 }
 
-/// Highest ordinal whose snapshot blob state is no longer promised.
-fn snapshot_retention_watermark(path: &Path) -> io::Result<Option<u32>> {
-    Ok(crate::thread_store::read_snapshot_retention(path)?
-        .map(|record| record.evicted_through_ordinal))
-}
-
-/// Retains the newest [`MAX_CHECKPOINTS`] snapshots by turn ordinal and
-/// appends an eviction watermark for the rest; then best-effort garbage
-/// collects the blobs that only evicted snapshots referenced.
+/// Retains the [`MAX_CHECKPOINTS`] snapshots written last and appends an
+/// eviction watermark for the rest; then best-effort garbage collects the
+/// blobs that only evicted snapshots referenced.
 #[cfg(test)]
 pub(crate) fn enforce_snapshot_retention(
     writer: &mut SessionWriter,
@@ -1293,22 +1898,30 @@ pub(crate) fn enforce_snapshot_retention_with_limit(
 ) -> io::Result<()> {
     let max_checkpoints = max_checkpoints.max(1);
     let path = writer.path().to_path_buf();
-    let mut snapshots = read_snapshots(&path)?;
+    // In the order they were written: the ordinals start again after Esc,
+    // a rewind or `/compact`.
+    let snapshots = crate::thread_store::read_snapshots_and_evictions(&path)?;
     if snapshots.len() <= max_checkpoints {
         return Ok(());
     }
-    snapshots.sort_by_key(|snapshot| snapshot.ordinal);
-    let oldest_kept = snapshots[snapshots.len() - max_checkpoints].ordinal;
-    let evicted_through_ordinal = oldest_kept.saturating_sub(1);
-    if snapshot_retention_watermark(&path)?
-        .is_some_and(|previous| previous >= evicted_through_ordinal)
-    {
+    let evicted = snapshots.len() - max_checkpoints;
+    // An eviction is never taken back: its pre-images may be gone.
+    if snapshots[..evicted].iter().all(|(_, gone)| *gone) {
         return Ok(());
     }
+    // For versions that read only the ordinal: below every kept one, where
+    // that is possible.
+    let evicted_through_ordinal = snapshots[evicted..]
+        .iter()
+        .map(|(snapshot, _)| snapshot.ordinal)
+        .min()
+        .unwrap_or_default()
+        .saturating_sub(1);
     writer.append_snapshot_retention(crate::thread_store::SnapshotRetentionRecord {
         schema_version: REWIND_SCHEMA_VERSION,
         session_id: session_id.to_string(),
         evicted_through_ordinal,
+        evicted_snapshots: Some(u32::try_from(evicted).unwrap_or(u32::MAX)),
         recorded_at: Utc::now(),
     })?;
     // Eviction promises only conversation rewind for the dropped ordinals, so
@@ -1320,8 +1933,8 @@ pub(crate) fn enforce_snapshot_retention_with_limit(
     Ok(())
 }
 
-/// Deletes the blobs that only evicted snapshots (`ordinal <=` the retention
-/// watermark) referenced. Retained snapshots and their pre-images stay live.
+/// Deletes the blobs that only evicted snapshots referenced. Retained
+/// snapshots and their pre-images stay live.
 fn gc_evicted_snapshot_blobs(path: &Path, session_id: &str) -> io::Result<()> {
     let Some(home) = orca_core::home::orca_home() else {
         return Ok(());
@@ -1330,10 +1943,9 @@ fn gc_evicted_snapshot_blobs(path: &Path, session_id: &str) -> io::Result<()> {
     if !store_dir.is_dir() {
         return Ok(());
     }
-    let watermark = snapshot_retention_watermark(path)?;
     let mut live = BTreeSet::new();
-    for snapshot in read_snapshots(path)? {
-        if watermark.is_some_and(|through| snapshot.ordinal <= through) {
+    for (snapshot, evicted) in crate::thread_store::read_snapshots_and_evictions(path)? {
+        if evicted {
             continue;
         }
         for entry in snapshot.files.values() {
@@ -1417,6 +2029,92 @@ fn stored_warning(warning: &PlanWarning) -> RewindWarning {
 mod tests {
     use super::*;
     use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+
+    fn copied(copy: &DeletionCopy) -> Vec<&str> {
+        copy.relative_paths()
+    }
+
+    fn pattern_deletion(base: &Path, pattern: &str) -> crate::irreversible_command::Deletion {
+        crate::irreversible_command::Deletion {
+            command: format!("rm -rf {pattern}"),
+            written: format!("rm -rf {pattern}"),
+            target: crate::irreversible_command::DeletionTarget::Pattern {
+                base: base.to_path_buf(),
+                pattern: pattern.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_wildcard_deletion_copy_leaves_dotfiles_alone_like_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(root.join(".env"), "secret").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/.hidden"), "h").unwrap();
+        std::fs::write(root.join("src/a.rs"), "a").unwrap();
+        std::fs::write(root.join("notes.txt"), "n").unwrap();
+        // `rm -rf *` deletes neither .git nor .env, but all of src.
+        let (copy, None) = plan_deletion_copy(&root, &[pattern_deletion(&root, "*")]) else {
+            panic!("refused");
+        };
+        assert_eq!(copied(&copy), ["notes.txt", "src/.hidden", "src/a.rs"]);
+        let (copy, None) = plan_deletion_copy(&root, &[pattern_deletion(&root, "*/*")]) else {
+            panic!("refused");
+        };
+        assert_eq!(copied(&copy), ["src/a.rs"]);
+        let (copy, None) = plan_deletion_copy(&root, &[pattern_deletion(&root, "src/.*")]) else {
+            panic!("refused");
+        };
+        assert_eq!(copied(&copy), ["src/.hidden"]);
+        // A pattern starting with `.` matches dotfiles, and .git is not
+        // restored by rewind.
+        let deletions = [pattern_deletion(&root, ".*")];
+        assert_eq!(
+            plan_deletion_copy(&root, &deletions)
+                .1
+                .map(|(deletion, why)| (deletion.command.clone(), why)),
+            Some((
+                "rm -rf .*".to_string(),
+                "files in .git, which rewind does not restore".to_string()
+            ))
+        );
+    }
+
+    fn path_deletion(path: &Path) -> crate::irreversible_command::Deletion {
+        crate::irreversible_command::Deletion {
+            command: format!("rm -rf {}", path.display()),
+            written: format!("rm -rf {}", path.display()),
+            target: crate::irreversible_command::DeletionTarget::Path(path.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn a_deletion_copy_keeps_what_it_can_when_one_target_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "a").unwrap();
+        std::fs::write(root.join("notes.txt"), "n").unwrap();
+        let deletions = [
+            path_deletion(&root.join("src")),
+            path_deletion(&root.join(".git")),
+            path_deletion(&root.join("notes.txt")),
+        ];
+        let (copy, refused) = plan_deletion_copy(&root, &deletions);
+        assert_eq!(copied(&copy), ["notes.txt", "src/a.rs"]);
+        assert_eq!(
+            refused.map(|(deletion, why)| (deletion.command.clone(), why)),
+            Some((
+                format!("rm -rf {}", root.join(".git").display()),
+                "files in .git, which rewind does not restore".to_string()
+            ))
+        );
+    }
 
     #[test]
     fn pending_rewind_guidance_uses_the_legacy_command() {

@@ -399,6 +399,11 @@ pub struct ApprovalDialog {
     pub target: Option<String>,
     pub permission_kind: Option<RuntimePermissionRequestKind>,
     pub background_task_id: Option<String>,
+    /// On a parked call's card that shows what changed in its MCP tool, the
+    /// digest of that changed definition: allowing the card gives it back,
+    /// which confirms the definition. A card that does not show the change
+    /// has none, and its call asks again when it goes on.
+    pub shown_mcp_definition_digest: Option<String>,
     pub selected: usize,
     pub options: Vec<ApprovalOption>,
     pub diff: Option<String>,
@@ -408,12 +413,16 @@ pub struct ApprovalDialog {
 }
 
 impl ApprovalDialog {
-    pub(crate) fn is_schedule_preview(tool: &str, preview: Option<&str>) -> bool {
-        tool == "schedule" && preview.is_some()
+    /// A card the person confirms or refuses, with what it would do shown in
+    /// full: a recurring task, or a memory change in a turn that read
+    /// external content. It offers no "always", no session grant answers it,
+    /// and refusing it lets the turn go on.
+    pub(crate) fn is_confirmation_preview(tool: &str, preview: Option<&str>) -> bool {
+        matches!(tool, "schedule" | "memory_write") && preview.is_some()
     }
 
-    pub(crate) fn is_schedule_card(&self) -> bool {
-        Self::is_schedule_preview(&self.tool, self.diff.as_deref())
+    pub(crate) fn is_confirmation_card(&self) -> bool {
+        Self::is_confirmation_preview(&self.tool, self.diff.as_deref())
     }
 
     /// Tools whose target is inherently dynamic (e.g. search queries) —
@@ -649,7 +658,35 @@ pub struct AppState {
     /// session. Checked when a new approval arrives so the dialog is skipped.
     pub approval_allowlist: std::collections::HashSet<String>,
     /// Parked background tool calls already resumed on the session's policy.
+    /// Kept for the conversation in view only: some providers name the calls
+    /// of every conversation the same.
     pub(crate) continued_background_approvals: std::collections::HashSet<String>,
+    /// Parked calls the mode let go on but could not: they wait for the
+    /// person, and the mode does not try again. Kept for the conversation in
+    /// view only, as `continued_background_approvals` is.
+    pub(crate) calls_the_mode_could_not_let_go: std::collections::HashSet<String>,
+    /// Whether the settings of the conversation in view have reached the
+    /// view since it came into view: until they have, the approval mode
+    /// here is the config's or another conversation's, and no parked call
+    /// goes on by itself.
+    pub(crate) conversation_settings_in_view: bool,
+    /// Parked calls whose card was opened by itself or answered: a call of
+    /// a turn in the foreground that parks opens its card once, and waits
+    /// in the dock if the person closes it. Kept for the conversation in
+    /// view only, as `continued_background_approvals` is.
+    pub(crate) asked_parked_calls: std::collections::HashSet<String>,
+    /// The main conversation the sets above were kept for.
+    pub(crate) parked_calls_conversation: Option<String>,
+    /// The definition of each changed MCP tool the person accepted last in
+    /// `/mcp` this session, by tool: a call parked on it no longer waits for
+    /// the person on its account. One accepted before it no longer counts.
+    pub(crate) accepted_mcp_definitions: std::collections::HashMap<String, String>,
+    /// Parked calls to an MCP tool the person accepted another definition
+    /// of while the call waited: the definition the call parked with is not
+    /// the one trusted now, so it waits for the person. By turn and call:
+    /// another conversation's call may have the same id, and the call still
+    /// waits when its conversation is in view again.
+    pub(crate) parked_on_a_replaced_definition: std::collections::HashSet<(String, String)>,
     /// The user just denied an approval, so the turn's "approval required"
     /// stop is their answer, not a failure to ask.
     pub(crate) denied_approval_stops_turn: bool,
@@ -696,6 +733,9 @@ pub struct AppState {
     /// mentions: ↑ on the empty composer brings it back, and sending a
     /// message forgets it.
     pub(crate) cleared_draft: Option<crate::queued_input::QueuedComposerState>,
+    /// What of the drafts and of the texts cut or copied the person did not
+    /// type, so that an undo, a redo or a yank brings it back untyped.
+    pub(crate) untyped_memory: crate::untyped_memory::UntypedMemory,
     pub(crate) composer_images: ComposerImageState,
     pub(crate) queued_submission: QueuedSubmissionState,
     pub(crate) alarms: Option<orca_runtime::AlarmsView>,
@@ -706,6 +746,9 @@ pub struct AppState {
     pub(crate) alarm_time_zone: Option<chrono::FixedOffset>,
     pub history_cursor: Option<usize>,
     pub draft_before_history: Option<String>,
+    /// The bindings of `draft_before_history`, with what of it the person
+    /// did not type.
+    pub(crate) bindings_before_history: Option<MentionBindings>,
     pub last_ctrl_c: Option<Instant>,
     pub last_completed_at: Option<Instant>,
     pub(crate) surface_metrics: SurfaceMetricsState,
@@ -759,7 +802,6 @@ pub struct AppState {
     pub(crate) recap: RecapState,
     pub(crate) focus_cycle: u64,
     pub pending_workflow_notifications: VecDeque<PendingWorkflowNotification>,
-    pub suppress_background_main_session_output: bool,
     /// The turn under way, or the one that just ended, has shown a diagnostic
     /// the runtime reported, or the notice shown for it after the user denied
     /// an approval, so its end needs no generic one (see
@@ -1251,6 +1293,12 @@ impl AppState {
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
             continued_background_approvals: std::collections::HashSet::new(),
+            calls_the_mode_could_not_let_go: std::collections::HashSet::new(),
+            conversation_settings_in_view: false,
+            asked_parked_calls: std::collections::HashSet::new(),
+            parked_calls_conversation: None,
+            accepted_mcp_definitions: std::collections::HashMap::new(),
+            parked_on_a_replaced_definition: std::collections::HashSet::new(),
             denied_approval_stops_turn: false,
             runtime_turn_id: None,
             startup_history_pending: false,
@@ -1268,6 +1316,7 @@ impl AppState {
             input_history: load_input_history(),
             pending_pastes: Vec::new(),
             cleared_draft: None,
+            untyped_memory: Default::default(),
             composer_images: ComposerImageState::default(),
             queued_submission: QueuedSubmissionState::default(),
             alarms: None,
@@ -1278,6 +1327,7 @@ impl AppState {
             alarm_time_zone: None,
             history_cursor: None,
             draft_before_history: None,
+            bindings_before_history: None,
             last_ctrl_c: None,
             last_completed_at: None,
             surface_metrics: SurfaceMetricsState::default(),
@@ -1317,7 +1367,6 @@ impl AppState {
             recap: RecapState::Hidden,
             focus_cycle: 0,
             pending_workflow_notifications: VecDeque::new(),
-            suppress_background_main_session_output: false,
             turn_diagnostic_seen: false,
             exit_message: None,
             terminal_lost: false,
@@ -1511,6 +1560,8 @@ impl AppState {
     }
 
     fn reset_message_tracking(&mut self) {
+        self.viewport.background_reply_anchor = None;
+        self.transcript.background_reply_revisions.clear();
         self.transcript.message_revisions.clear();
         self.transcript.render_cache.clear();
         while self.transcript.message_revisions.len() < self.transcript.messages.len() {
@@ -1580,6 +1631,14 @@ impl AppState {
         self.surface_operation.assert_matches_projection(projection);
     }
 
+    /// A turn Risso started on its own begins its first model call here,
+    /// below every row shown so far, so its reply cannot take the place of
+    /// an earlier reply when no row comes between them.
+    pub(crate) fn start_risso_turn_call(&mut self) {
+        self.reconcile_message_tracking();
+        self.transcript.call_start = self.transcript.messages.len();
+    }
+
     pub(crate) fn push_message(&mut self, message: ChatMessage) {
         self.reconcile_message_tracking();
         if self.welcome_visible() {
@@ -1614,6 +1673,85 @@ impl AppState {
         }
     }
 
+    pub(crate) fn anchor_background_reply_view(&mut self) {
+        if self.viewport.auto_scroll || self.viewport.background_reply_anchor.is_some() {
+            return;
+        }
+        let cache = &self.transcript.render_cache;
+        if let Some(start) = cache.message_row_range(self.transcript.flushed_count)
+            && let Some((message, line)) =
+                cache.row_anchor(start.start.saturating_add(self.viewport.scroll_offset))
+        {
+            self.viewport.background_reply_anchor = Some(crate::viewport_state::TranscriptAnchor {
+                message,
+                line,
+                messages: 1,
+                text: None,
+            });
+        }
+    }
+
+    pub(crate) fn splice_background_reply_rows(
+        &mut self,
+        at: usize,
+        position: u64,
+        rows: Vec<ChatMessage>,
+    ) {
+        self.reconcile_message_tracking();
+        let count = rows.len();
+        let inserted = at < self.transcript.messages.len();
+        if let Some(anchor) = &mut self.viewport.background_reply_anchor {
+            if anchor.message == at
+                && let (Some(message), Some(previous)) =
+                    (self.transcript.messages.get(at), rows.last())
+            {
+                let old_previous = at
+                    .checked_sub(1)
+                    .and_then(|before| self.transcript.messages.get(before));
+                let old_blank = crate::ui::leading_blank(old_previous, message);
+                let new_blank = crate::ui::leading_blank(Some(previous), message);
+                anchor.line =
+                    (anchor.line + usize::from(new_blank)).saturating_sub(usize::from(old_blank));
+            }
+            if at <= anchor.message {
+                anchor.message += count;
+            }
+        }
+        let mut revisions = Vec::with_capacity(count);
+        for _ in &rows {
+            let revision = self.allocate_message_revision();
+            self.transcript
+                .background_reply_revisions
+                .insert(revision, position);
+            revisions.push(revision);
+        }
+        self.transcript.messages.splice(at..at, rows);
+        self.transcript.message_revisions.splice(at..at, revisions);
+        if inserted {
+            self.transcript.render_cache.insert_rows(at, count);
+        } else {
+            self.transcript
+                .render_cache
+                .reconcile_len(self.transcript.messages.len());
+        }
+        self.rebuild_tool_call_indices();
+        if let Some(tail) = &mut self.transcript.assistant_stream_tail
+            && *tail >= at
+        {
+            *tail += count;
+        }
+        if self.transcript.call_start >= at {
+            self.transcript.call_start += count;
+        }
+        if self.transcript.finalized_count >= at {
+            self.transcript.finalized_count += count;
+        }
+        if !self.viewport.auto_scroll {
+            self.viewport.unseen_messages = self.viewport.unseen_messages.saturating_add(count);
+        }
+        self.invalidate_selection();
+    }
+
     pub(crate) fn current_turn_has_diagnostic(&self) -> bool {
         self.turn_diagnostic_seen
     }
@@ -1633,22 +1771,36 @@ impl AppState {
         self.image_hit_areas = Vec::new();
     }
 
+    /// Shows `messages` in place of the rows, for a conversation taken up
+    /// anew: what waited for the rows before, the queue's copy and the
+    /// deliveries held back, goes too. The queue's copy comes again from the
+    /// runtime once the conversation is bound.
     pub(crate) fn replace_messages(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
-        self.reset_assistant_stream();
         self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
+        self.replace_rows(messages);
+    }
+
+    /// Shows `messages` in place of the rows of the same conversation, read
+    /// again. What is not a row stays: the queue's copy and the deliveries
+    /// held back until the reply ends.
+    pub(crate) fn replace_rows(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
+        self.reset_assistant_stream();
+        self.transcript.handed_off_reply_revisions.clear();
         // Local welcome notices are absent from authoritative history snapshots.
         self.transcript
             .messages
             .truncate(self.transcript.welcome_notice_count);
-        self.transcript.messages.extend(messages);
+        self.transcript
+            .messages
+            .extend(crate::transcript_state::shown_history(messages));
         self.turn_diagnostic_seen = self
             .transcript
             .messages
             .iter()
             .rev()
             .take_while(|message| !matches!(message, ChatMessage::User(_)))
-            .any(|message| matches!(message, ChatMessage::Diagnostic(_) | ChatMessage::Error(_)));
+            .any(crate::approval_actions::explains_the_end);
         self.clear_applied_edit_highlights();
         self.clear_pending_edit_highlights();
         self.reset_message_tracking();
@@ -1660,7 +1812,12 @@ impl AppState {
     }
 
     pub(crate) fn clear_messages(&mut self) {
+        self.viewport.background_reply_anchor = None;
         self.reset_assistant_stream();
+        self.transcript.background_reply_snapshot = None;
+        self.transcript.shown_background_replies.clear();
+        self.transcript.handed_off_reply_revisions.clear();
+        self.transcript.background_reply_revisions.clear();
         self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
         self.transcript.search.reset();
@@ -1742,7 +1899,6 @@ impl AppState {
         self.announced_subagent_batches.clear();
         self.announced_subagent_terminals.clear();
         self.pending_workflow_notifications.clear();
-        self.suppress_background_main_session_output = false;
         self.provider_retry = None;
         self.workflow_provider_retries.clear();
         self.last_completed_at = None;
@@ -1769,6 +1925,17 @@ impl AppState {
         if did_truncate {
             self.invalidate_selection();
             self.clear_pending_edit_highlights();
+            for revision in &self.transcript.message_revisions[len..] {
+                self.transcript.background_reply_revisions.remove(revision);
+            }
+            if self
+                .viewport
+                .background_reply_anchor
+                .as_ref()
+                .is_some_and(|anchor| anchor.message >= len)
+            {
+                self.viewport.background_reply_anchor = None;
+            }
         }
         self.transcript.messages.truncate(len);
         self.transcript.welcome_notice_count = self.transcript.welcome_notice_count.min(len);
@@ -1860,6 +2027,20 @@ impl AppState {
             self.invalidate_selection();
         }
         let revision = self.allocate_message_revision();
+        for handed_off in self.transcript.handed_off_reply_revisions.values_mut() {
+            if handed_off.remove(&old_revision) {
+                handed_off.insert(revision);
+            }
+        }
+        if let Some(position) = self
+            .transcript
+            .background_reply_revisions
+            .remove(&old_revision)
+        {
+            self.transcript
+                .background_reply_revisions
+                .insert(revision, position);
+        }
         self.transcript.message_revisions[index] = revision;
         self.transcript.render_cache.invalidate(index);
         true
@@ -1870,6 +2051,16 @@ impl AppState {
         let messages = std::mem::take(&mut self.transcript.messages);
         let revisions = std::mem::take(&mut self.transcript.message_revisions);
         let active_tail = self.transcript.assistant_stream_tail;
+        let anchor = self.viewport.background_reply_anchor.take();
+        let anchor_had_separator = anchor.as_ref().is_some_and(|anchor| {
+            messages.get(anchor.message).is_some_and(|message| {
+                let previous = anchor
+                    .message
+                    .checked_sub(1)
+                    .and_then(|index| messages.get(index));
+                crate::ui::leading_blank(previous, message)
+            })
+        });
         let mut retained_tail = None;
         let finalized_count = self.transcript.finalized_count.min(messages.len());
         let flushed_count = self.transcript.flushed_count.min(messages.len());
@@ -1884,6 +2075,22 @@ impl AppState {
             let retain = keep(&message);
             retained_mask.push(retain);
             if retain {
+                if let Some(mut anchor) = anchor.clone()
+                    && anchor.message == index
+                {
+                    let old_previous = retained_mask.get(index.wrapping_sub(1));
+                    if old_previous == Some(&false) {
+                        // The old separator is part of the cached line index.
+                        let old_blank = usize::from(anchor_had_separator);
+                        let new_blank = usize::from(crate::ui::leading_blank(
+                            self.transcript.messages.last(),
+                            &message,
+                        ));
+                        anchor.line = (anchor.line + new_blank).saturating_sub(old_blank);
+                    }
+                    anchor.message = self.transcript.messages.len();
+                    self.viewport.background_reply_anchor = Some(anchor);
+                }
                 if active_tail == Some(index) {
                     retained_tail = Some(self.transcript.messages.len());
                 }
@@ -1894,8 +2101,11 @@ impl AppState {
                     usize::from(index < self.transcript.welcome_notice_count);
                 self.transcript.messages.push(message);
                 self.transcript.message_revisions.push(revision);
-            } else if matches!(message, ChatMessage::ToolCall { .. }) {
-                removed_tool_revisions.push(revision);
+            } else {
+                self.transcript.background_reply_revisions.remove(&revision);
+                if matches!(message, ChatMessage::ToolCall { .. }) {
+                    removed_tool_revisions.push(revision);
+                }
             }
         }
         self.transcript.render_cache.retain(&retained_mask);
@@ -1998,12 +2208,14 @@ impl AppState {
         if self.viewport.total_lines <= self.viewport.visible_height {
             return;
         }
+        self.viewport.background_reply_anchor = None;
         self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
         self.viewport.auto_scroll = false;
     }
 
     pub fn scroll_down(&mut self, lines: impl ScrollAmount) {
         let lines = lines.as_usize();
+        self.viewport.background_reply_anchor = None;
         let max_scroll = self
             .viewport
             .total_lines
@@ -2021,6 +2233,7 @@ impl AppState {
     }
 
     pub fn scroll_to_bottom(&mut self) {
+        self.viewport.background_reply_anchor = None;
         let max_scroll = self
             .viewport
             .total_lines
@@ -2031,6 +2244,7 @@ impl AppState {
     }
 
     pub fn scroll_to_top(&mut self) {
+        self.viewport.background_reply_anchor = None;
         self.viewport.scroll_offset = 0;
         self.viewport.auto_scroll = false;
     }
@@ -2210,6 +2424,25 @@ impl AppState {
         format!("mcp__{server}__*")
     }
 
+    /// Whether the MCP catalog marks `tool` (an `mcp__server__tool` rule
+    /// name) as changed since the person last confirmed it.
+    pub(crate) fn mcp_definition_changed(&self, tool: &str) -> bool {
+        self.mcp_catalog
+            .tools
+            .iter()
+            .any(|listed| listed.rule_name == tool && listed.definition_change.is_some())
+    }
+
+    /// Whether the definition `digest` of the MCP tool `tool` is the one
+    /// the person accepted last in `/mcp`, this session.
+    pub(crate) fn mcp_definition_accepted(&self, tool: &str, digest: Option<&str>) -> bool {
+        digest.is_some_and(|digest| {
+            self.accepted_mcp_definitions
+                .get(tool)
+                .is_some_and(|accepted| accepted == digest)
+        })
+    }
+
     /// True if a pending approval for this tool/target was already granted an
     /// "always allow" this session, whether by tool, by target, or (for an
     /// MCP tool) by its whole server. A grant for every app never covers
@@ -2217,6 +2450,11 @@ impl AppState {
     /// or a computer call without an app; command-running apps and windows can
     /// still be granted by their exact target.
     pub fn approval_is_allowlisted(&self, tool: &str, target: Option<&str>) -> bool {
+        // An MCP tool whose definition changed asks the person, whatever
+        // they allowed before it changed.
+        if self.mcp_definition_changed(tool) {
+            return false;
+        }
         let tool_grant_applies = tool != "computer"
             || target.is_some_and(|target| {
                 let target = orca_core::computer_apps::ComputerTarget::parse(target);

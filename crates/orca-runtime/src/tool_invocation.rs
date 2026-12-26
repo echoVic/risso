@@ -199,6 +199,7 @@ pub(crate) const SCHEDULED_RUN_TOOLS: &[&str] = &[
     "git_status",
     "glob",
     "grep",
+    "history_search",
     "memory_read",
     "read_file",
     "schedule_notes_write",
@@ -263,7 +264,12 @@ pub(crate) fn provider_config_for_agent_loop(
             tools.retain(|tool| tool.name != "memory_write");
         }
         if !config.agent_memory {
-            tools.retain(|tool| !matches!(tool.name.as_str(), "memory_read" | "memory_write"));
+            tools.retain(|tool| {
+                !matches!(
+                    tool.name.as_str(),
+                    "memory_read" | "memory_write" | "history_search"
+                )
+            });
         }
         if config.alarms.interactive
             && (subagent_depth > 0 || tool_policy.allowed_tools().is_some())
@@ -520,16 +526,30 @@ pub fn prepare_tool_invocation_with_external(
         Some(mcp_registry),
         external_tools,
     );
+    prepare_tool_invocation_in(&registry, tool_request, subagent_depth, max_subagent_depth)
+}
+
+/// [`prepare_tool_invocation_with_external`] with the tool registry it
+/// builds, `registry`, built already, for a caller that prepares several
+/// calls.
+pub(crate) fn prepare_tool_invocation_in(
+    registry: &orca_tools::registry::ToolRegistry,
+    tool_request: &ToolRequest,
+    subagent_depth: u32,
+    max_subagent_depth: u32,
+) -> ToolInvocation {
     let effective =
-        normalize_tool_request(&registry, tool_request).unwrap_or_else(|_| tool_request.clone());
+        normalize_tool_request(registry, tool_request).unwrap_or_else(|_| tool_request.clone());
     let action = if effective.name == ToolName::Subagent && subagent_depth >= max_subagent_depth {
         None
     } else {
-        Some(orca_tools::canonical_action_kind_with_mcp_and_external(
-            &effective,
-            Some(mcp_registry),
-            external_tools,
-        ))
+        Some(
+            registry
+                .resolve(effective.name.as_str())
+                .map_or(effective.action, |resolved| {
+                    resolved.spec.capabilities.action_kind()
+                }),
+        )
     };
 
     ToolInvocation {
@@ -807,6 +827,11 @@ mod tests {
                 let names = schema_names(provider.tools_override.as_ref().unwrap());
                 assert_eq!(names.contains(&"memory_read"), enabled && read, "{scope}");
                 assert_eq!(names.contains(&"memory_write"), enabled && write, "{scope}");
+                assert_eq!(
+                    names.contains(&"history_search"),
+                    enabled && read,
+                    "{scope}"
+                );
             }
         }
     }
@@ -1159,14 +1184,15 @@ mod tests {
         // Includes byte paging for saved read_file results and background command notices.
         // A new digest means the serialized provider prefix changed, costing one prompt-cache
         // miss per session. For intended prompt or tool changes, update the digests below.
-        // The subagent tool description includes memory_read in the built-in role catalog.
+        // The subagent tool description includes memory_read and history_search in the
+        // built-in role catalog, and its schema has the reasoning_effort field.
         assert_eq!(
             patch_prefix_digests(),
             [
-                "35cec33b8582a35f044e76661311980824c20e897e17de7448268e60c7af3dc0",
-                "0e22742f8b93194d83309126ea4704934e2c18d99caa3db609816f9d46184e01",
-                "dd5bfb2dcc2db8ae759018b15a50bdcc9ec804013a6f4e9ae24c02eb507c2b05",
-                "8ca58088b50c66a07f2a41024b63e33f875498dee8dc2ff08c1d5b29473610e8",
+                "fac8dbcf9d0df13477d7c7c913fb44b257a555345ddeaad8e1015f023626f55f",
+                "2c78454b32b28ee40823e7307275467d9edca10f260cb50a68ca9f915d5a03bb",
+                "0db99a672899a45a458ec8cb48f5ec2eacf9be4cbb50caabf5bc897021b54c73",
+                "c83b81736c7d4c823d33c6f4cfa4b074e37f1b0534ce68f2f7f9d62212798e16",
             ]
         );
     }
@@ -1400,6 +1426,7 @@ mod tests {
                     &[],
                     requested.name.as_str(),
                     approval.target.as_deref(),
+                    &[],
                 );
                 assert_eq!(decision.decision, expected);
             }
@@ -1724,6 +1751,7 @@ mod tests {
                     system_prompt: "Follow the definition.".to_string(),
                     allowed_tools: allowed,
                     model: None,
+                    reasoning_effort: None,
                 };
             let policy = AgentToolPolicyContext::new(
                 Some(&definition.allowed_tools),

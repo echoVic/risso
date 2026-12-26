@@ -7,9 +7,14 @@ use orca_platform::fs::{AtomicWritePolicy, atomic_write, atomic_write_with};
 
 use super::{OVERLAP_REASON, Outcome, RunRecord};
 
+/// Beside a task's `notes.md`: what the run that wrote them had read from
+/// outside the workspace, one label.
+const NOTES_READ: &str = "notes-read.txt";
+
 pub(super) struct TaskFiles {
     root: Option<PathBuf>,
     notes: HashMap<String, String>,
+    notes_reads: HashMap<String, String>,
     runs: HashMap<String, Vec<RunRecord>>,
     failed_writes: HashSet<String>,
 }
@@ -19,6 +24,7 @@ impl TaskFiles {
         Self {
             root,
             notes: HashMap::new(),
+            notes_reads: HashMap::new(),
             runs: HashMap::new(),
             failed_writes: HashSet::new(),
         }
@@ -34,18 +40,57 @@ impl TaskFiles {
         }
     }
 
-    pub(super) fn write_notes(&mut self, id: &str, text: &str) -> io::Result<()> {
+    /// What the run that wrote the notes had read from outside the
+    /// workspace, when it had.
+    pub(super) fn notes_read(&self, id: &str) -> io::Result<Option<String>> {
+        let Some(root) = &self.root else {
+            return Ok(self.notes_reads.get(id).cloned());
+        };
+        match fs::read_to_string(root.join(id).join(NOTES_READ)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Ok(read) if read.trim().is_empty() => Ok(None),
+            result => result.map(|read| Some(read.trim().to_owned())),
+        }
+    }
+
+    /// Writes the notes and what their writer read. A crash between the two
+    /// files leaves the notes counted as read, never the other way round:
+    /// the read is written before the notes, and removed after them.
+    pub(super) fn write_notes(
+        &mut self,
+        id: &str,
+        text: &str,
+        read: Option<&str>,
+    ) -> io::Result<()> {
         if let Some(root) = &self.root {
             let dir = root.join(id);
             fs::create_dir_all(&dir)?;
+            if let Some(read) = read {
+                atomic_write(
+                    &dir.join(NOTES_READ),
+                    read.as_bytes(),
+                    AtomicWritePolicy::NoFollow,
+                )
+                .map_err(io::Error::other)?;
+            }
             atomic_write(
                 &dir.join("notes.md"),
                 text.as_bytes(),
                 AtomicWritePolicy::NoFollow,
             )
             .map_err(io::Error::other)?;
+            if read.is_none() {
+                match fs::remove_file(dir.join(NOTES_READ)) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
         } else {
             self.notes.insert(id.to_owned(), text.to_owned());
+            match read {
+                Some(read) => self.notes_reads.insert(id.to_owned(), read.to_owned()),
+                None => self.notes_reads.remove(id),
+            };
         }
         Ok(())
     }
@@ -288,14 +333,18 @@ mod tests {
             let store = store(path);
             assert_eq!(store.notes("s1").unwrap(), "");
             let notes = "é".repeat(4096);
-            store.write_notes("s1", &notes).unwrap();
-            assert!(store.write_notes("s1", &(notes.clone() + "a")).is_err());
+            store.write_notes("s1", &notes, None).unwrap();
+            assert!(
+                store
+                    .write_notes("s1", &(notes.clone() + "a"), None)
+                    .is_err()
+            );
             assert_eq!(store.notes("s1").unwrap(), notes);
-            store.write_notes("s1", "replaced").unwrap();
+            store.write_notes("s1", "replaced", None).unwrap();
             assert_eq!(store.notes("s1").unwrap(), "replaced");
             for bad in ["../s1", "s2", "s1/foo", "s+1", "s01"] {
                 assert!(matches!(
-                    store.write_notes(bad, "bad"),
+                    store.write_notes(bad, "bad", None),
                     Err(ScheduleError::NotFound(_))
                 ));
             }
@@ -304,6 +353,36 @@ mod tests {
             fs::read_to_string(dir.path().join("s1/notes.md")).unwrap(),
             "replaced"
         );
+    }
+
+    #[test]
+    fn notes_keep_what_their_writer_read_until_a_run_that_read_nothing_replaces_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [None, Some(dir.path().to_path_buf())] {
+            let store = store(path.clone());
+            assert_eq!(store.notes_read("s1").unwrap(), None);
+            store
+                .write_notes(
+                    "s1",
+                    "the page said so",
+                    Some("web_fetch https://example.com/a?token=abc123"),
+                )
+                .unwrap();
+            assert_eq!(
+                store.notes_read("s1").unwrap().as_deref(),
+                Some("web_fetch https://example.com/a?token=<redacted>")
+            );
+            if let Some(path) = path {
+                assert_eq!(
+                    fs::read_to_string(path.join("s1/notes-read.txt")).unwrap(),
+                    "web_fetch https://example.com/a?token=<redacted>"
+                );
+            }
+            store.write_notes("s1", "checked again", None).unwrap();
+            assert_eq!(store.notes_read("s1").unwrap(), None);
+            assert_eq!(store.notes("s1").unwrap(), "checked again");
+        }
+        assert!(!dir.path().join("s1/notes-read.txt").exists());
     }
 
     #[test]
@@ -455,7 +534,7 @@ mod tests {
 
         crate::history::with_redirected_orca_home("schedule-clear", |home| {
             let store = store(Some(home.join("schedules")));
-            store.write_notes("s1", "notes to keep").unwrap();
+            store.write_notes("s1", "notes to keep", None).unwrap();
             let (plain, plain_path) = conversation(home);
             let (compressed, _) = conversation(home);
             archive_session(&compressed).unwrap();

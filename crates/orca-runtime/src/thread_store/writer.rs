@@ -1,18 +1,19 @@
 use super::types::TranscriptDelivery;
 use crate::schedules::delivery::{DeliveryKind, PresentedDelivery, report_body};
-#[cfg(test)]
-use std::collections::HashSet;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use orca_core::conversation::{Message, SummaryState, is_rewindable_user_prompt};
+use orca_core::conversation::{
+    Message, RestoredPrompt, SummaryState, TypedParts, UserOrigin, is_rewindable_user_prompt,
+    restored_prompt,
+};
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventEnvelope, EventPublicationStore, EventType};
 use orca_core::plan_types::{PlanItem, PlanStatus};
@@ -24,6 +25,7 @@ use orca_core::tool_images::{
 use orca_core::tool_types::ToolResult;
 use orca_platform::fs::{
     AtomicWritePolicy, ExclusiveFileLock, atomic_write_with, open_nofollow_nonblocking,
+    sync_directory,
 };
 use sha2::Digest;
 
@@ -34,6 +36,10 @@ use crate::schedules::SchedulesRecord;
 use super::assets::{self, HydrateImages};
 use super::reader::{INDEX_BUDGET, InspectionBudget, SessionRecords, iter_records};
 use super::redact_sensitive_text;
+use super::rewind_fold::{
+    ConversationFold, CutPlace, FoldedConversation, FoldedMessage, RewindCounts, inherited_summary,
+    message_key,
+};
 #[cfg(not(test))]
 use super::session_index;
 use super::types::{
@@ -89,8 +95,30 @@ impl SessionScan {
 #[cfg(test)]
 static MANUAL_COMPACTION_SNAPSHOT_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
+static PREPARE_SYNC_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static PREPARE_ROLLBACK_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn fail_prepare_sync_and_rollback(path: PathBuf) {
+    PREPARE_SYNC_FAILURES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .insert(path.clone());
+    PREPARE_ROLLBACK_FAILURES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .insert(path);
+}
+#[cfg(test)]
 static MANUAL_COMPACTION_SNAPSHOT_POST_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> =
     OnceLock::new();
+#[cfg(test)]
+static BACKGROUND_REPLY_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+#[cfg(test)]
+static BACKGROUND_REPLY_POST_WRITE_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 pub(crate) fn read_manual_compaction_snapshot(
     path: &Path,
@@ -145,6 +173,28 @@ pub(crate) fn write_prompt_queue_snapshot(
 }
 
 impl SessionWriter {
+    #[cfg(test)]
+    pub(crate) fn fail_background_reply_writes(path: &Path, fail: bool) {
+        let mut failures = BACKGROUND_REPLY_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap();
+        if fail {
+            failures.insert(path.to_path_buf());
+        } else {
+            failures.remove(path);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_background_reply_after_write_once(path: &Path) {
+        BACKGROUND_REPLY_POST_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf());
+    }
+
     pub(crate) fn read_alarms_snapshot(path: &Path) -> io::Result<Option<AlarmsRecord>> {
         let mut latest = None;
         for record in iter_records(path, HydrateImages::NotToolMessages)? {
@@ -242,7 +292,13 @@ fn append_record(path: &Path, record: &SessionRecord) -> io::Result<bool> {
         }
     }
     let line = encode_record_line(path, record)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    repair_incomplete_final_record(&mut file)?;
     file.write_all(&line)?;
     file.flush()?;
     #[cfg(not(test))]
@@ -262,6 +318,24 @@ fn append_record(path: &Path, record: &SessionRecord) -> io::Result<bool> {
     Ok(true)
 }
 
+#[derive(Debug)]
+pub(crate) struct CommitAppendRollbackError {
+    write: io::Error,
+    rollback: io::Error,
+}
+
+impl std::fmt::Display for CommitAppendRollbackError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}. Could not roll back the commit append. {}",
+            self.write, self.rollback
+        )
+    }
+}
+
+impl std::error::Error for CommitAppendRollbackError {}
+
 pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -272,11 +346,85 @@ pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::R
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
         .open(path)?;
     repair_incomplete_final_record(&mut file)?;
-    file.write_all(&line)?;
-    file.flush()?;
-    file.sync_data()?;
+    let sync = |file: &mut File| {
+        file.flush()?;
+        #[cfg(test)]
+        if matches!(record, SessionRecord::SurfaceCommitPrepared { .. })
+            && PREPARE_SYNC_FAILURES
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .remove(path)
+        {
+            return Err(io::Error::other("injected prepare sync failure"));
+        }
+        file.sync_data()
+    };
+    if matches!(
+        record,
+        SessionRecord::SurfaceCommitPrepared { .. } | SessionRecord::SurfaceCommitCommitted { .. }
+    ) {
+        let append_offset = file.stream_position()?;
+        if let Err(error) = file.write_all(&line).and_then(|()| sync(&mut file)) {
+            // A failed sync can leave a whole record that the ledger never indexed.
+            let rollback = || file.set_len(append_offset).and_then(|()| file.sync_data());
+            #[cfg(test)]
+            let result = if PREPARE_ROLLBACK_FAILURES
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .remove(path)
+            {
+                Err(io::Error::other("injected prepare rollback failure"))
+            } else {
+                rollback()
+            };
+            #[cfg(not(test))]
+            let result = rollback();
+            if let Err(rollback) = result {
+                return Err(io::Error::new(
+                    error.kind(),
+                    CommitAppendRollbackError {
+                        write: error,
+                        rollback,
+                    },
+                ));
+            }
+            return Err(error);
+        }
+    } else {
+        file.write_all(&line)?;
+        sync(&mut file)?;
+    }
+    #[cfg(not(test))]
+    let _ = session_index::touch_path(path);
+    Ok(())
+}
+
+/// Remove a verified JSONL record while the caller holds the append lock.
+pub(crate) fn remove_record_unlocked(path: &Path, bytes: Range<u64>) -> io::Result<()> {
+    let mut source = open_regular_history_file(path)?;
+    if bytes.end == source.metadata()?.len() {
+        drop(source);
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(bytes.start)?;
+        file.sync_all()?;
+    } else {
+        atomic_write_with(path, AtomicWritePolicy::NoFollow, |temporary| {
+            let copied = io::copy(&mut (&mut source).take(bytes.start), temporary)?;
+            if copied != bytes.start {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            source.seek(SeekFrom::Start(bytes.end))?;
+            io::copy(&mut source, temporary)?;
+            drop(source);
+            Ok(())
+        })
+        .map_err(io::Error::other)?;
+    }
     #[cfg(not(test))]
     let _ = session_index::touch_path(path);
     Ok(())
@@ -334,7 +482,7 @@ fn repair_incomplete_final_record(file: &mut File) -> io::Result<()> {
             file.seek(SeekFrom::End(0))?;
             file.write_all(b"\n")?;
         }
-        Err(error) if error.classify() == serde_json::error::Category::Eof => {
+        Err(error) if error.is_eof() || super::reader::incomplete_utf8_json_tail(&line) => {
             file.set_len(line_start)?;
             file.seek(SeekFrom::End(0))?;
         }
@@ -349,7 +497,8 @@ fn repair_incomplete_final_record(file: &mut File) -> io::Result<()> {
 }
 
 pub(crate) fn write_record_line(mut writer: impl Write, record: &SessionRecord) -> io::Result<()> {
-    if let SessionRecord::Ignorable(bytes) = record {
+    if let SessionRecord::Ignorable(bytes) | SessionRecord::MalformedSurfacePrepare(bytes) = record
+    {
         return writer.write_all(bytes);
     }
     let redacted = redact_session_record(record);
@@ -477,7 +626,9 @@ fn write_records_to(
     records: impl IntoIterator<Item = io::Result<SessionRecord>>,
 ) -> io::Result<()> {
     let lines = records.into_iter().map(|record| match record? {
-        SessionRecord::Ignorable(bytes) => Ok(bytes),
+        SessionRecord::Ignorable(bytes) | SessionRecord::MalformedSurfacePrepare(bytes) => {
+            Ok(bytes)
+        }
         record => encode_record_line(target_path, &record),
     });
     if target_path.extension().and_then(|ext| ext.to_str()) == Some("zst") {
@@ -531,7 +682,10 @@ fn scan_session_inner(path: &Path, collect_lines: bool) -> io::Result<SessionSca
         let Ok(record) = record else {
             break;
         };
-        let skipped = matches!(record, SessionRecord::Ignorable(_));
+        let skipped = matches!(
+            record,
+            SessionRecord::Ignorable(_) | SessionRecord::MalformedSurfacePrepare(_)
+        );
         if collect_lines {
             let line_number = reader.line_number as usize;
             scan.lines
@@ -847,11 +1001,38 @@ pub(crate) fn read_transcript_until(
     boundary_message_id: &str,
 ) -> io::Result<SessionTranscript> {
     let mut boundary = None;
+    // The summary a fork inherits, which earlier versions saved after the
+    // messages it copied, and the first of them: it stands before them, so
+    // a resume at one of them keeps it.
+    let mut inherited = None;
+    let mut first_message = None;
+    let mut messages = 0;
+    let mut structure = false;
     for (index, record) in iter_records(path, HydrateImages::NotToolMessages)?.enumerate() {
-        if let SessionRecord::Message { id: Some(id), .. } = record?
-            && id.as_str() == boundary_message_id
-        {
-            boundary = Some(index + 1);
+        match record? {
+            SessionRecord::Message { id, .. } => {
+                if id.is_some_and(|id| id.as_str() == boundary_message_id) {
+                    boundary = Some(index + 1);
+                }
+                first_message.get_or_insert(index);
+                messages += 1;
+            }
+            SessionRecord::SemanticEvent { event } => {
+                if conversation_record_from_semantic_event(&event)?.is_some() {
+                    first_message.get_or_insert(index);
+                    messages += 1;
+                }
+            }
+            SessionRecord::ContextSummary(record) => {
+                if inherited_summary(&record, messages, structure) {
+                    inherited = Some((index, record));
+                }
+                structure = true;
+            }
+            SessionRecord::ContextCollapsed(_)
+            | SessionRecord::ManualCompactionSnapshot(_)
+            | SessionRecord::SessionRewind(_) => structure = true,
+            _ => {}
         }
     }
     let count = boundary.ok_or_else(|| {
@@ -860,20 +1041,29 @@ pub(crate) fn read_transcript_until(
             format!("no saved message matches '{boundary_message_id}'"),
         )
     })?;
+    let mut inherited = inherited
+        .filter(|(index, _)| *index >= count)
+        .map(|(_, record)| SessionRecord::ContextSummary(record));
     transcript_from_records(
         path,
         iter_records(path, HydrateImages::NotToolMessages)?
             .enumerate()
-            .filter_map(|(index, item)| match item {
-                Ok(record)
-                    if index >= count
-                        && !boundary_section_update(&record).is_some_and(|update| {
-                            update.resume_boundary.as_deref() == Some(boundary_message_id)
-                        }) =>
-                {
-                    None
-                }
-                item => Some(item),
+            .flat_map(move |(index, item)| {
+                let kept = match item {
+                    Ok(record)
+                        if index >= count
+                            && !boundary_section_update(&record).is_some_and(|update| {
+                                update.resume_boundary.as_deref() == Some(boundary_message_id)
+                            }) =>
+                    {
+                        None
+                    }
+                    item => Some(item),
+                };
+                let before = (Some(index) == first_message)
+                    .then(|| inherited.take().map(Ok))
+                    .flatten();
+                before.into_iter().chain(kept)
             }),
     )
 }
@@ -906,6 +1096,9 @@ pub struct RewindUserMessage {
     pub message_id: String,
     pub ordinal: u32,
     pub prompt: String,
+    /// The conversation was compacted after it: a summary there is refused,
+    /// see [`read_transcript_split_at_message`].
+    pub before_compaction: bool,
 }
 
 /// The effective transcript strictly before a rewind boundary, ready to be fed
@@ -919,12 +1112,12 @@ pub struct RewindTranscriptCut {
     pub kept_summaries: u32,
     /// Body of the boundary message (the prompt to put back in the composer).
     pub prompt: String,
+    /// The person typed none of `prompt`.
+    pub prompt_untyped: bool,
     /// 0-based index of the boundary among rewindable user messages.
     pub ordinal: u32,
-}
-
-fn read_all_records(path: &Path) -> io::Result<Vec<SessionRecord>> {
-    iter_records(path, HydrateImages::NotToolMessages)?.collect()
+    /// The boundary message as saved.
+    pub boundary: Option<Message>,
 }
 
 fn no_saved_message(boundary_message_id: &str) -> io::Error {
@@ -934,25 +1127,53 @@ fn no_saved_message(boundary_message_id: &str) -> io::Error {
     )
 }
 
-/// A persisted user message that a `/rewind` can target. Unlike
+/// A user message that a `/rewind` can target. Unlike
 /// `Conversation::backtrack_last_user`, pinned user messages are included:
 /// headless `orca exec --save-history` persists real prompts as pinned user
 /// turns. Internal image observations and expanded skill invocations are
 /// excluded from submission boundaries.
-fn is_rewindable_user_message(message: &StoredMessage) -> bool {
+/// Whether a copied user message began its turn: a person's prompt, or the
+/// prompt of a turn Risso started, as a wake or a delegated turn. Not a
+/// message a person gave while a turn ran, nor what Risso adds inside a
+/// turn, as the description of an image or a skill invoked with an
+/// argument, nor context it pins, which is saved in the turn it is in.
+fn starts_a_turn(message: &Message) -> bool {
+    let Message::User {
+        content,
+        images,
+        pinned,
+        origin,
+        ..
+    } = message
+    else {
+        return false;
+    };
+    match origin {
+        UserOrigin::Prompt => true,
+        UserOrigin::Steer => false,
+        UserOrigin::Risso => !*pinned && is_rewindable_user_prompt(content, images, *pinned),
+        UserOrigin::Unrecorded => is_rewindable_user_prompt(content, images, *pinned),
+    }
+}
+
+fn is_rewindable_user_message(message: &Message) -> bool {
     matches!(
         message,
-        StoredMessage::User {
-            content, images, pinned
+        Message::User {
+            content, images, pinned, ..
         } if is_rewindable_user_prompt(content, images, *pinned)
     )
 }
 
-fn record_is_rewindable_user_message(record: &SessionRecord) -> bool {
-    matches!(
-        record,
-        SessionRecord::Message { message, .. } if is_rewindable_user_message(message)
-    )
+/// What goes back in the composer for a saved message a `/rewind` targets.
+fn prompt_of(message: &Message) -> RestoredPrompt {
+    match message {
+        Message::User { content, typed, .. } => restored_prompt(content, typed.as_ref()),
+        _ => RestoredPrompt {
+            text: message.content_str().unwrap_or_default().to_owned(),
+            untyped: false,
+        },
+    }
 }
 
 fn stored_message_text(message: &StoredMessage) -> String {
@@ -964,455 +1185,194 @@ fn stored_message_text(message: &StoredMessage) -> String {
     }
 }
 
-fn rewind_exceeds_transcript(field: &str, value: usize, available: usize) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("rewind record exceeds transcript: {field}={value} > {available}"),
-    )
+/// The saved conversation folded, before it is made into a transcript, so
+/// that a cut can be made in it: see [`super::rewind_fold`].
+fn fold_saved_conversation(path: &Path) -> io::Result<TranscriptFold> {
+    fold_transcript(path, iter_records(path, HydrateImages::NotToolMessages)?)
 }
 
-/// Which conversation cut a `session.rewind` record performs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RewindConversationKind {
-    Truncate,
-    SummarizeFrom,
-    SummarizeUpTo,
+/// How many messages a `/rewind` can target come before `place`, the
+/// place of the message `/rewind` lists as `listed`, if it does: as many as
+/// it lists before that one. A message a compaction kept is listed as its
+/// copy, after the place of the message it copies.
+fn rewindable_before(fold: &ConversationFold, place: CutPlace, listed: Option<&str>) -> u32 {
+    let ordinal = listed.and_then(|listed| {
+        fold.user_messages_with_ids()
+            .filter(|(_, message)| is_rewindable_user_message(message))
+            .position(|(id, _)| id == listed)
+    });
+    let count = ordinal.unwrap_or_else(|| {
+        fold.messages_before(place)
+            .filter(|(id, message)| id.is_some() && is_rewindable_user_message(message))
+            .count()
+    });
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// Validated action of one `session.rewind` record over the folded conversation.
-struct ConversationRewindAction {
-    kind: RewindConversationKind,
-    kept_messages: usize,
-    kept_compactions: usize,
-    kept_summaries: usize,
-    dropped_messages: usize,
-    summary: Option<String>,
-}
-
-/// The conversation cut of a rewind record, or `None` for a code-only rewind
-/// (`conversation: None`), which is audit data and never cuts the transcript.
-fn rewind_conversation_action(
-    record: &SessionRewindRecord,
-) -> io::Result<Option<ConversationRewindAction>> {
-    let Some(conversation) = &record.conversation else {
-        return Ok(None);
-    };
-    let kind = match conversation.kind.as_str() {
-        "truncate" => RewindConversationKind::Truncate,
-        "summarize_from" => RewindConversationKind::SummarizeFrom,
-        "summarize_up_to" => RewindConversationKind::SummarizeUpTo,
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported conversation rewind kind '{other}'"),
-            ));
-        }
-    };
-    Ok(Some(ConversationRewindAction {
-        kind,
-        kept_messages: usize::try_from(record.kept_messages).unwrap_or(usize::MAX),
-        kept_compactions: usize::try_from(record.kept_compactions).unwrap_or(usize::MAX),
-        kept_summaries: usize::try_from(record.kept_summaries).unwrap_or(usize::MAX),
-        dropped_messages: usize::try_from(record.dropped_messages).unwrap_or(usize::MAX),
-        summary: conversation.summary.clone(),
-    }))
-}
-
-/// Fold one `session.rewind` marker into the transcript fold state.
-fn apply_rewind_to_transcript(
-    messages: &mut Vec<Message>,
-    anchors: &mut Vec<Option<String>>,
-    compactions: &mut Vec<CompactionRecord>,
-    summaries: &mut Vec<ContextSummaryRecord>,
-    record: &SessionRewindRecord,
-) -> io::Result<()> {
-    let Some(action) = rewind_conversation_action(record)? else {
-        return Ok(());
-    };
-    match action.kind {
-        RewindConversationKind::Truncate | RewindConversationKind::SummarizeFrom => {
-            if action.kept_messages > messages.len() {
-                return Err(rewind_exceeds_transcript(
-                    "kept_messages",
-                    action.kept_messages,
-                    messages.len(),
-                ));
-            }
-            if action.kept_compactions > compactions.len() {
-                return Err(rewind_exceeds_transcript(
-                    "kept_compactions",
-                    action.kept_compactions,
-                    compactions.len(),
-                ));
-            }
-            if action.kept_summaries > summaries.len() {
-                return Err(rewind_exceeds_transcript(
-                    "kept_summaries",
-                    action.kept_summaries,
-                    summaries.len(),
-                ));
-            }
-            messages.truncate(action.kept_messages);
-            anchors.truncate(action.kept_messages);
-            compactions.truncate(action.kept_compactions);
-            summaries.truncate(action.kept_summaries);
-            // The folded summary is self-contained in the record, so replaying
-            // it never needs to rewrite older records. Truncate keeps the
-            // phase-1 non-pinned summary message; summarize_from appends a
-            // pinned system summary so it survives as the new conversation
-            // head.
-            if let Some(summary) = action.summary {
-                let message = match action.kind {
-                    RewindConversationKind::SummarizeFrom => Message::pinned_system(summary),
-                    _ => Message::system(summary),
-                };
-                messages.push(message);
-                anchors.push(None);
-            }
-        }
-        RewindConversationKind::SummarizeUpTo => {
-            if action.dropped_messages > messages.len() {
-                return Err(rewind_exceeds_transcript(
-                    "dropped_messages",
-                    action.dropped_messages,
-                    messages.len(),
-                ));
-            }
-            messages.drain(0..action.dropped_messages);
-            anchors.drain(0..action.dropped_messages);
-            // Everything before the target folds into the summary; compaction
-            // and summary records are replaced by it (design §8.4).
-            compactions.clear();
-            summaries.clear();
-            if let Some(summary) = action.summary {
-                // Insert right after the persisted system prompt, if any, so
-                // the system message keeps its position.
-                let insert_at = messages
-                    .iter()
-                    .take_while(|message| matches!(message, Message::System { .. }))
-                    .count();
-                messages.insert(insert_at, Message::pinned_system(summary));
-                anchors.insert(insert_at, None);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// One folded message position and where it came from.
-#[derive(Clone, Copy, Debug)]
-enum MessageSlot {
-    /// Message contributed by the transcript record at `index`.
-    Record { index: usize, system: bool },
-    /// Summary message generated while folding the rewind record at `source`.
-    Synthetic { source: usize },
-}
-
-impl MessageSlot {
-    fn is_system(self) -> bool {
-        match self {
-            Self::Record { system, .. } => system,
-            Self::Synthetic { .. } => true,
-        }
-    }
-}
-
-/// The record stream as the folded transcript sees it, plus the origin of every
-/// folded message position. Rewind markers in `records` are rewritten so that
-/// folding the stream again reproduces the same effective transcript: records
-/// superseded by a later rewind are dropped and `summarize_up_to` records are
-/// neutralized (`dropped_messages: 0`) because their drain is already
-/// materialized by dropping the leading records.
-struct EffectiveRecordStream {
-    records: Vec<SessionRecord>,
-    message_slots: Vec<MessageSlot>,
-}
-
-fn mark_record_superseded(index: usize, records: &[SessionRecord], dropped: &mut [bool]) {
-    // A manual-compaction snapshot contributes several folded entries at once;
-    // removing it wholesale would drop entries a rewind keeps, so the fold
-    // re-applies this rewind to it instead.
-    if !matches!(records[index], SessionRecord::ManualCompactionSnapshot(_)) {
-        dropped[index] = true;
-    }
-}
-
-fn remove_message_slot(
-    slot: MessageSlot,
-    records: &[SessionRecord],
-    dropped: &mut [bool],
-    summaries_removed: &mut BTreeSet<usize>,
-) {
-    match slot {
-        MessageSlot::Synthetic { source } => {
-            summaries_removed.insert(source);
-        }
-        MessageSlot::Record { index, .. } => mark_record_superseded(index, records, dropped),
-    }
-}
-
-fn truncate_message_slots(
-    slots: &mut Vec<MessageSlot>,
-    kept: usize,
-    records: &[SessionRecord],
-    dropped: &mut [bool],
-    summaries_removed: &mut BTreeSet<usize>,
-) -> io::Result<()> {
-    if kept > slots.len() {
-        return Err(rewind_exceeds_transcript(
-            "kept_messages",
-            kept,
-            slots.len(),
-        ));
-    }
-    for slot in slots.drain(kept..) {
-        remove_message_slot(slot, records, dropped, summaries_removed);
-    }
-    Ok(())
-}
-
-fn truncate_record_slots(
-    slots: &mut Vec<usize>,
-    kept: usize,
-    field: &str,
-    records: &[SessionRecord],
-    dropped: &mut [bool],
-) -> io::Result<()> {
-    if kept > slots.len() {
-        return Err(rewind_exceeds_transcript(field, kept, slots.len()));
-    }
-    for removed in slots.drain(kept..) {
-        mark_record_superseded(removed, records, dropped);
-    }
-    Ok(())
-}
-
-/// Returns the record stream as the folded transcript sees it: message,
-/// compaction and summary records superseded by a later rewind marker are
-/// dropped (and rewind summaries removed when their generated message was
-/// dropped), while everything else (meta, usage, events, the markers
-/// themselves) is kept in order.
-fn effective_records_after_rewinds(records: &[SessionRecord]) -> io::Result<EffectiveRecordStream> {
-    let mut dropped = vec![false; records.len()];
-    // Folded order of message positions: each slot names the record that
-    // contributed one message (or a rewind-generated summary message).
-    let mut message_slots: Vec<MessageSlot> = Vec::new();
-    let mut compaction_slots: Vec<usize> = Vec::new();
-    let mut summary_slots: Vec<usize> = Vec::new();
-    // Rewind records whose generated summary message is superseded later.
-    let mut summaries_removed: BTreeSet<usize> = BTreeSet::new();
-    // Rewind records that must be neutralized for the re-fold to be a no-op.
-    let mut rewritten: BTreeMap<usize, SessionRewindRecord> = BTreeMap::new();
-
-    for (index, record) in records.iter().enumerate() {
-        match record {
-            SessionRecord::Message { message, .. } => message_slots.push(MessageSlot::Record {
-                index,
-                system: matches!(message, StoredMessage::System { .. }),
-            }),
-            SessionRecord::SemanticEvent { event } => {
-                if conversation_record_from_semantic_event(event)?.is_some() {
-                    message_slots.push(MessageSlot::Record {
-                        index,
-                        system: false,
-                    });
-                }
-            }
-            SessionRecord::ContextCollapsed(_) => compaction_slots.push(index),
-            SessionRecord::ContextSummary(_) => summary_slots.push(index),
-            SessionRecord::ManualCompactionSnapshot(snapshot) => {
-                // Mirrors the transcript fold: the snapshot replaces the
-                // message, compaction and summary state with its own.
-                message_slots.clear();
-                message_slots.extend(snapshot.messages.iter().map(|message| MessageSlot::Record {
-                    index,
-                    system: matches!(message, StoredMessage::System { .. }),
-                }));
-                compaction_slots.clear();
-                summary_slots.clear();
-                if snapshot.rolling_summary.is_some() || !snapshot.summary_state.is_empty() {
-                    summary_slots.push(index);
-                }
-            }
-            SessionRecord::SessionRewind(rewind) => {
-                let Some(action) = rewind_conversation_action(rewind)? else {
-                    // Code-only rewind: audit record, nothing is truncated.
-                    continue;
-                };
-                match action.kind {
-                    RewindConversationKind::Truncate | RewindConversationKind::SummarizeFrom => {
-                        truncate_message_slots(
-                            &mut message_slots,
-                            action.kept_messages,
-                            records,
-                            &mut dropped,
-                            &mut summaries_removed,
-                        )?;
-                        truncate_record_slots(
-                            &mut compaction_slots,
-                            action.kept_compactions,
-                            "kept_compactions",
-                            records,
-                            &mut dropped,
-                        )?;
-                        truncate_record_slots(
-                            &mut summary_slots,
-                            action.kept_summaries,
-                            "kept_summaries",
-                            records,
-                            &mut dropped,
-                        )?;
-                        if action.summary.is_some() {
-                            message_slots.push(MessageSlot::Synthetic { source: index });
-                        }
-                    }
-                    RewindConversationKind::SummarizeUpTo => {
-                        if action.dropped_messages > message_slots.len() {
-                            return Err(rewind_exceeds_transcript(
-                                "dropped_messages",
-                                action.dropped_messages,
-                                message_slots.len(),
-                            ));
-                        }
-                        for slot in message_slots.drain(0..action.dropped_messages) {
-                            remove_message_slot(
-                                slot,
-                                records,
-                                &mut dropped,
-                                &mut summaries_removed,
-                            );
-                        }
-                        for removed in compaction_slots.drain(..) {
-                            mark_record_superseded(removed, records, &mut dropped);
-                        }
-                        for removed in summary_slots.drain(..) {
-                            mark_record_superseded(removed, records, &mut dropped);
-                        }
-                        if action.summary.is_some() {
-                            let insert_at = message_slots
-                                .iter()
-                                .take_while(|slot| slot.is_system())
-                                .count();
-                            message_slots.push(MessageSlot::Synthetic { source: index });
-                            let synthetic = message_slots.pop().expect("just pushed");
-                            message_slots.insert(insert_at, synthetic);
-                        }
-                        // The front records are gone, so the re-fold must not
-                        // drain again.
-                        let mut neutralized = rewind.clone();
-                        neutralized.dropped_messages = 0;
-                        rewritten.insert(index, neutralized);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // A rewind-generated summary message can itself be superseded by a later
-    // rewind; dropping the record keeps the summary on the next load.
-    for source in summaries_removed {
-        let Some(mut record) =
-            rewritten
-                .get(&source)
-                .cloned()
-                .or_else(|| match records.get(source) {
-                    Some(SessionRecord::SessionRewind(record)) => Some(record.clone()),
-                    _ => None,
-                })
-        else {
-            continue;
-        };
-        if let Some(conversation) = &mut record.conversation {
-            conversation.summary = None;
-        }
-        rewritten.insert(source, record);
-    }
-
-    Ok(EffectiveRecordStream {
-        records: records
-            .iter()
-            .enumerate()
-            .filter_map(|(index, record)| {
-                if dropped[index] {
-                    return None;
-                }
-                Some(match rewritten.get(&index) {
-                    Some(rewritten) => SessionRecord::SessionRewind(rewritten.clone()),
-                    None => record.clone(),
-                })
-            })
-            .collect(),
-        message_slots,
-    })
+fn count_u32(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Read a transcript but restore the *effective* message log up to
 /// `boundary_message_id` (inclusive), i.e. after every `session.rewind` marker
-/// has been folded. Records after the boundary are not replayed. Messages that
-/// a later rewind removed are not part of the effective history and therefore
-/// never match the boundary.
+/// has been folded. Messages that a later rewind removed are not part of the
+/// effective history and therefore never match the boundary.
 #[allow(dead_code)]
 pub(crate) fn read_transcript_until_effective(
     path: &Path,
     boundary_message_id: &str,
 ) -> io::Result<SessionTranscript> {
-    let records = read_all_records(path)?;
-    let effective = effective_records_after_rewinds(&records)?;
-    let boundary = effective
-        .records
+    let mut fold = fold_saved_conversation(path)?;
+    let position = fold
+        .conversation
+        .current
+        .anchors
         .iter()
-        .rposition(|record| {
-            matches!(
-                record,
-                SessionRecord::Message { id: Some(id), .. } if id.as_str() == boundary_message_id
-            )
-        })
+        .position(|anchor| anchor.as_deref() == Some(boundary_message_id))
         .ok_or_else(|| no_saved_message(boundary_message_id))?;
-    transcript_from_records(
-        path,
-        effective.records.into_iter().take(boundary + 1).map(Ok),
-    )
+    fold.conversation.cut(CutPlace::Here(position + 1));
+    fold.finish(path)
 }
 
-/// Read a transcript strictly before `boundary_message_id` (exclusive) in the
-/// effective (rewind-folded) history, plus the kept counts a new
-/// `session.rewind` record must persist. The returned transcript is
-/// self-consistent: `kept_*` are exactly its `messages`/`compactions`/
-/// `summaries` lengths.
+/// The saved conversation cut before the place `place` finds in its fold,
+/// with the counts a truncate record of that cut saves.
+fn read_transcript_cut(
+    path: &Path,
+    listed: Option<&str>,
+    place: impl FnOnce(&ConversationFold) -> io::Result<CutPlace>,
+) -> io::Result<RewindTranscriptCut> {
+    let mut fold = fold_saved_conversation(path)?;
+    let place = place(&fold.conversation)?;
+    let boundary = fold.conversation.message_at(place).cloned();
+    let RestoredPrompt {
+        text: prompt,
+        untyped: prompt_untyped,
+    } = boundary.as_ref().map(prompt_of).unwrap_or_default();
+    let ordinal = rewindable_before(&fold.conversation, place, listed);
+    let counts: RewindCounts = fold.conversation.cut(place);
+    let transcript = fold.finish(path)?;
+    Ok(RewindTranscriptCut {
+        transcript,
+        kept_messages: count_u32(counts.messages),
+        kept_compactions: count_u32(counts.compactions),
+        kept_summaries: count_u32(counts.summaries),
+        prompt,
+        prompt_untyped,
+        ordinal,
+        boundary,
+    })
+}
+
+/// Whether `saved`, a message read back from the file, is `live`, the
+/// message the conversation in memory holds, as saving stored it: the same
+/// kind and, once both are redacted as saving redacts, the same text for a
+/// prompt, a reply or a note, and the same tool calls for a reply. A tool's
+/// result is told by its call, as saving may shorten its text and leave out
+/// its images.
+pub(crate) fn saved_as(live: &Message, saved: &Message) -> bool {
+    let redacted = |message: &Message| {
+        let mut stored = StoredMessage::from(message);
+        redact_stored_message(&mut stored);
+        stored
+    };
+    match (redacted(live), redacted(saved)) {
+        (StoredMessage::User { content: live, .. }, StoredMessage::User { content: saved, .. }) => {
+            live == saved
+        }
+        (
+            StoredMessage::Assistant {
+                content: live,
+                tool_calls: live_calls,
+                ..
+            },
+            StoredMessage::Assistant {
+                content: saved,
+                tool_calls: saved_calls,
+                ..
+            },
+        ) => {
+            live == saved
+                && live_calls.len() == saved_calls.len()
+                && live_calls.iter().zip(&saved_calls).all(|(live, saved)| {
+                    live.id == saved.id && live.function_name == saved.function_name
+                })
+        }
+        (
+            StoredMessage::Tool {
+                tool_call_id: live, ..
+            },
+            StoredMessage::Tool {
+                tool_call_id: saved,
+                ..
+            },
+        ) => live == saved,
+        (
+            StoredMessage::System {
+                content: live,
+                pinned: live_pinned,
+                ..
+            },
+            StoredMessage::System {
+                content: saved,
+                pinned: saved_pinned,
+                ..
+            },
+        ) => live == saved && live_pinned == saved_pinned,
+        _ => false,
+    }
+}
+
+/// The saved conversation strictly before `boundary_message_id`, as a
+/// rewind to it leaves it, plus the counts its `session.rewind` record
+/// saves: the counts of the transcript returned. A message from before a
+/// compaction brings back the conversation as it stood then.
 pub(crate) fn read_transcript_before_message(
     path: &Path,
     boundary_message_id: &str,
 ) -> io::Result<RewindTranscriptCut> {
-    let records = read_all_records(path)?;
-    let effective = effective_records_after_rewinds(&records)?;
-    let boundary = effective
-        .records
-        .iter()
-        .rposition(|record| {
-            matches!(
-                record,
-                SessionRecord::Message { id: Some(id), .. } if id.as_str() == boundary_message_id
-            )
-        })
-        .ok_or_else(|| no_saved_message(boundary_message_id))?;
-    let prompt = match &effective.records[boundary] {
-        SessionRecord::Message { message, .. } => stored_message_text(message),
-        _ => String::new(),
-    };
-    let ordinal = effective.records[..boundary]
-        .iter()
-        .filter(|record| record_is_rewindable_user_message(record))
-        .count();
-    let transcript =
-        transcript_from_records(path, effective.records.into_iter().take(boundary).map(Ok))?;
-    Ok(RewindTranscriptCut {
-        kept_messages: u32::try_from(transcript.messages.len()).unwrap_or(u32::MAX),
-        kept_compactions: u32::try_from(transcript.compactions.len()).unwrap_or(u32::MAX),
-        kept_summaries: u32::try_from(transcript.summaries.len()).unwrap_or(u32::MAX),
-        prompt,
-        ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
-        transcript,
+    read_transcript_cut(path, Some(boundary_message_id), |fold| {
+        fold.locate_any(boundary_message_id)
+            .ok_or_else(|| no_saved_message(boundary_message_id))
+    })
+}
+
+/// The saved conversation as it stood before the first of `messages` a list
+/// from before a compaction still holds, that compaction undone. `None` when
+/// none of them is in such a list.
+pub(crate) fn read_transcript_before_compacted(
+    path: &Path,
+    messages: &[String],
+) -> io::Result<Option<SessionTranscript>> {
+    let missing = || io::Error::from(io::ErrorKind::NotFound);
+    let cut = read_transcript_cut(path, None, |fold| {
+        messages
+            .iter()
+            .find_map(|id| fold.locate_before_compactions(id))
+            .ok_or_else(missing)
+    });
+    match cut {
+        Ok(cut) => Ok(Some(cut.transcript)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// As [`read_transcript_before_message`], for the message at `position` of
+/// the conversation as it stands, which may have no saved id: a compaction
+/// keeps its messages without them.
+pub(crate) fn read_transcript_before_position(
+    path: &Path,
+    position: usize,
+) -> io::Result<RewindTranscriptCut> {
+    read_transcript_cut(path, None, |fold| {
+        if position < fold.current.messages.len() {
+            Ok(CutPlace::Here(position))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the saved conversation has no message at {position}"),
+            ))
+        }
     })
 }
 
@@ -1431,96 +1391,424 @@ pub(crate) struct RewindTranscriptSplit {
     pub kept_after_messages: u32,
     /// Body of the target message.
     pub prompt: String,
+    /// The person typed none of `prompt`.
+    pub prompt_untyped: bool,
     /// 0-based index of the target among rewindable user messages.
     pub ordinal: u32,
 }
 
-/// Split the effective (rewind-folded) transcript at `boundary_message_id`:
-/// `before` holds the messages strictly before it and `after_messages` holds it
-/// and everything after. A message that is not part of the effective history
-/// (or was rewound away) yields `NotFound`.
+/// Why a summary at a message from before a compaction is refused.
+const SUMMARY_BEFORE_COMPACTION: &str = "This message is from before the conversation was \
+    compacted. A summary here would lose what came after the compaction. Rewind the \
+    conversation to this message instead, or summarize at a message sent after the compaction.";
+
+/// Split the effective (rewind-folded) transcript at `boundary_message_id`,
+/// for a summary: `before` holds the messages strictly before it, with the
+/// compactions and summaries recorded before it, and `after_messages` holds
+/// it and everything after. A message from before a compaction still in
+/// effect, a copy the compaction kept included, is refused with
+/// `InvalidInput`. A message that is not part of the effective history (or
+/// was rewound away) yields `NotFound`.
 pub(crate) fn read_transcript_split_at_message(
     path: &Path,
     boundary_message_id: &str,
 ) -> io::Result<RewindTranscriptSplit> {
-    let records = read_all_records(path)?;
-    let effective = effective_records_after_rewinds(&records)?;
-    let boundary = effective
-        .records
-        .iter()
-        .rposition(|record| {
-            matches!(
-                record,
-                SessionRecord::Message { id: Some(id), .. } if id.as_str() == boundary_message_id
-            )
-        })
+    let mut fold = fold_saved_conversation(path)?;
+    let place = fold
+        .conversation
+        .locate_any(boundary_message_id)
         .ok_or_else(|| no_saved_message(boundary_message_id))?;
-    let position = effective
-        .message_slots
-        .iter()
-        .position(|slot| matches!(slot, MessageSlot::Record { index, .. } if *index == boundary))
-        .ok_or_else(|| no_saved_message(boundary_message_id))?;
-    let prompt = match &effective.records[boundary] {
-        SessionRecord::Message { message, .. } => stored_message_text(message),
-        _ => String::new(),
-    };
-    let ordinal = effective.message_slots[..position]
-        .iter()
-        .filter(|slot| match slot {
-            MessageSlot::Record { index, .. } => {
-                record_is_rewindable_user_message(&effective.records[*index])
-            }
-            MessageSlot::Synthetic { .. } => false,
-        })
-        .count();
-    let mut before = transcript_from_records(path, effective.records.iter().cloned().map(Ok))?;
-    if position > before.messages.len() {
+    // A cut there brings back the conversation from before the compaction,
+    // which has none of the turns sent after it: a summary would lose them.
+    if matches!(place, CutPlace::BeforeCompaction { .. }) {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "rewind split position {position} exceeds folded messages {}",
-                before.messages.len()
-            ),
+            io::ErrorKind::InvalidInput,
+            SUMMARY_BEFORE_COMPACTION,
         ));
     }
-    let after_messages = before.messages.split_off(position);
+    let RestoredPrompt {
+        text: prompt,
+        untyped: prompt_untyped,
+    } = fold
+        .conversation
+        .message_at(place)
+        .map(prompt_of)
+        .unwrap_or_default();
+    let ordinal = rewindable_before(&fold.conversation, place, Some(boundary_message_id));
+    let (mut after_messages, counts) = fold.conversation.split_off(place);
+    drop_tool_images(&mut after_messages, RESUMED_TOOL_IMAGE_NOTE);
+    let before = fold.finish(path)?;
     Ok(RewindTranscriptSplit {
         before,
-        kept_after_messages: u32::try_from(after_messages.len()).unwrap_or(u32::MAX),
+        kept_after_messages: count_u32(after_messages.len()),
         after_messages,
-        dropped_messages: u32::try_from(position).unwrap_or(u32::MAX),
+        dropped_messages: count_u32(counts.messages),
         prompt,
-        ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
+        prompt_untyped,
+        ordinal,
     })
 }
 
-/// Rewindable user messages in effective (rewind-folded) history order.
-pub(crate) fn read_effective_user_messages(path: &Path) -> io::Result<Vec<RewindUserMessage>> {
-    let records = read_all_records(path)?;
-    let effective = effective_records_after_rewinds(&records)?;
-    let mut messages = Vec::new();
-    for record in &effective.records {
-        let SessionRecord::Message {
-            id: Some(id),
-            message,
-            ..
-        } = record
-        else {
-            continue;
-        };
-        if is_rewindable_user_message(message) {
-            messages.push(RewindUserMessage {
-                message_id: id.as_str().to_string(),
-                ordinal: u32::try_from(messages.len()).unwrap_or(u32::MAX),
-                prompt: stored_message_text(message),
-            });
+/// The last message a person sent in the saved conversation as it stands:
+/// see [`Message::sent_by_person`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PersonMessage {
+    /// Its saved id, when it has one: a compaction keeps its messages
+    /// without them.
+    pub(crate) message_id: Option<String>,
+    /// For a compaction's copy, the id the message it copies was saved
+    /// with, when it has one.
+    pub(crate) copy_of: Option<String>,
+    /// Its position in the conversation as it stands.
+    pub(crate) position: usize,
+}
+
+/// The last message a person sent, in the saved conversation as it stands,
+/// which after a compaction is the compacted one: see
+/// [`Message::sent_by_person`].
+pub(crate) fn read_last_message_sent_by_person(
+    path: &Path,
+    written_by_risso: impl Fn(&str) -> bool,
+) -> io::Result<Option<PersonMessage>> {
+    let fold = fold_saved_conversation(path)?;
+    let list = &fold.conversation.current;
+    Ok(list
+        .messages
+        .iter()
+        .zip(&list.anchors)
+        .enumerate()
+        .rev()
+        .find_map(|(position, (message, anchor))| {
+            message
+                .sent_by_person(&written_by_risso)
+                .then(|| PersonMessage {
+                    message_id: anchor.clone(),
+                    copy_of: list.copy_of[position].clone(),
+                    position,
+                })
+        }))
+}
+
+/// What the truncating rewinds of a transcript took away, by turn. The
+/// surface side of the rule is `crate::rewind_view`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RewoundTurns {
+    /// Turns no kept message stands for any more.
+    pub(crate) removed: BTreeSet<TurnId>,
+    /// Turns a rewind cut inside, at a message given while the turn ran.
+    pub(crate) cut_inside: BTreeMap<TurnId, TurnCut>,
+    /// Assistant items removed at their place in the conversation, even if
+    /// their turn's prompt is still held.
+    pub(crate) removed_reply_items: BTreeSet<ConversationItemId>,
+}
+
+/// Where a rewind cut inside a turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TurnCut {
+    /// The turn's messages a rewind can go back to that the transcript keeps.
+    pub(crate) kept_prompts: usize,
+    /// The surface's next sequence number when the first message the rewind
+    /// removed from the turn was saved; `None` when no surface batch was
+    /// committed before it.
+    pub(crate) surface_seq: Option<u64>,
+}
+
+impl RewoundTurns {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.removed.is_empty() && self.cut_inside.is_empty() && self.removed_reply_items.is_empty()
+    }
+}
+
+/// Reads [`RewoundTurns`] from a saved transcript. Its rewinds are placed
+/// as the loader places them, in the same fold: see [`super::rewind_fold`].
+pub(crate) fn read_rewound_turns(path: &Path) -> io::Result<RewoundTurns> {
+    let mut fold = ConversationFold::<TurnSlot>::default();
+    fold.keep_removed = true;
+    // The surface's next sequence number as each record was written.
+    let mut surface_seq = Vec::new();
+    let mut next_seq = None;
+    let mut removed = Vec::new();
+    for (index, record) in iter_records(path, HydrateImages::None)?.enumerate() {
+        let record = record?;
+        surface_seq.push(next_seq);
+        match record {
+            SessionRecord::Message {
+                id,
+                turn_id,
+                message,
+            } => fold.current.push_message(
+                TurnSlot::said(&message.into(), turn_id, index),
+                id.map(|id| id.as_str().to_owned()),
+            ),
+            SessionRecord::SemanticEvent { event } => {
+                if let Some(record) = conversation_record_from_semantic_event(&event)? {
+                    let mut slot = TurnSlot::said(&record.message.into(), record.turn_id, index);
+                    if event
+                        .payload
+                        .get("background_reply")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    {
+                        slot.reply_items = record
+                            .completed_model_items
+                            .into_iter()
+                            .flatten()
+                            .map(|item| item.id().clone())
+                            .collect();
+                    }
+                    fold.current
+                        .push_message(slot, record.item_id.map(|id| id.as_str().to_owned()));
+                }
+            }
+            SessionRecord::ContextCollapsed(record) => fold.current.push_compaction(record),
+            SessionRecord::ContextSummary(record) => fold.push_summary_record(record),
+            SessionRecord::ManualCompactionSnapshot(snapshot) => {
+                let after_messages = snapshot.messages.len();
+                let mut next = FoldedConversation::default();
+                for message in snapshot.messages {
+                    next.push_message(TurnSlot::said(&message.into(), None, index), None);
+                }
+                // A message the compaction kept is the one its turn saved,
+                // and the summary stands for those it did not keep.
+                let summary = (snapshot.rolling_summary.is_some()
+                    || !snapshot.summary_state.is_empty())
+                .then(|| ContextSummaryRecord {
+                    summarized_at: snapshot.compacted_at,
+                    before_messages: snapshot.before_messages,
+                    after_messages,
+                    summary: snapshot.rolling_summary.unwrap_or_default(),
+                    summary_state: Some(snapshot.summary_state),
+                });
+                fold.compact(next, summary);
+            }
+            SessionRecord::SessionRewind(record) => {
+                fold.apply_rewind(&record);
+                removed.append(&mut fold.removed);
+            }
+            SessionRecord::SurfaceCommitCommitted { cursor_after, .. } => {
+                next_seq = Some(cursor_after);
+            }
+            _ => {}
         }
     }
-    Ok(messages)
+    Ok(turns_cut(
+        &fold.current.messages,
+        fold.current.summaries_stand_for(),
+        &removed,
+        &surface_seq,
+    ))
+}
+
+/// A message as [`read_rewound_turns`] folds it.
+#[derive(Clone, Debug, Default)]
+struct TurnSlot {
+    /// What tells the message from others: see [`super::rewind_fold::message_key`].
+    key: u64,
+    /// The turn it was said in, when its record names one.
+    turn: Option<TurnId>,
+    /// The record that saved it.
+    record: usize,
+    user: bool,
+    system: bool,
+    /// A message a `/rewind` can go back to.
+    prompt: bool,
+    reply_items: Vec<ConversationItemId>,
+    /// For a summary, the messages it replaced, which it stands for.
+    stands_for: Vec<TurnSlot>,
+}
+
+impl TurnSlot {
+    fn said(message: &Message, turn: Option<TurnId>, record: usize) -> Self {
+        Self {
+            key: message_key(message),
+            turn,
+            record,
+            user: matches!(message, Message::User { .. }),
+            system: matches!(message, Message::System { .. }),
+            prompt: is_rewindable_user_message(message),
+            reply_items: Vec::new(),
+            stands_for: Vec::new(),
+        }
+    }
+
+    /// This message and each it stands for, into `out`.
+    fn said_in<'a>(&'a self, out: &mut Vec<&'a TurnSlot>) {
+        out.push(self);
+        for slot in &self.stands_for {
+            slot.said_in(out);
+        }
+    }
+}
+
+impl FoldedMessage for TurnSlot {
+    fn is_user(&self) -> bool {
+        self.user
+    }
+
+    fn is_system(&self) -> bool {
+        self.system
+    }
+
+    fn rewind_summary(summary: &str, pinned: bool, replaced: Vec<Self>) -> Self {
+        Self {
+            key: message_key(&Message::rewind_summary(summary, pinned, Vec::new())),
+            system: true,
+            stands_for: replaced,
+            ..Self::default()
+        }
+    }
+
+    fn copied_as(&self, copy: &Self) -> bool {
+        self.key == copy.key
+    }
+
+    /// The copy is the message its turn saved, though it names no turn.
+    fn keep_copy(&self, copy: &mut Self) {
+        *copy = self.clone();
+    }
+
+    fn summarized(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+}
+
+/// What the truncates took out of each turn, given the messages the
+/// conversation holds at the end (`kept`), what its summaries stand for
+/// (`stood_for`, and what each kept summary stands for), and the messages
+/// the truncates removed. A message counts as held when the conversation
+/// holds it, or a summary that stands for it. A turn loses its items from
+/// the first message removed and not held; when the conversation holds a
+/// message of it after that one, it keeps them all: when in doubt, keep. A
+/// summary that stands for messages after that one does not keep them: a
+/// cut that took back a turn's prompt from a compacted conversation, whose
+/// summary stands for the tool calls after it, removes the turn.
+fn turns_cut<'a>(
+    kept: impl IntoIterator<Item = &'a TurnSlot>,
+    stood_for: impl IntoIterator<Item = &'a TurnSlot>,
+    removed: &'a [TurnSlot],
+    surface_seq: &[Option<u64>],
+) -> RewoundTurns {
+    fn said<'a>(slots: impl IntoIterator<Item = &'a TurnSlot>) -> Vec<&'a TurnSlot> {
+        let mut out = Vec::new();
+        for slot in slots {
+            slot.said_in(&mut out);
+        }
+        out
+    }
+    /// A held record: whether it is a message a `/rewind` can go back to,
+    /// and whether the conversation holds it rather than a summary.
+    #[derive(Clone, Copy)]
+    struct Held {
+        prompt: bool,
+        in_conversation: bool,
+    }
+    // The records of each turn the conversation holds.
+    let mut held = BTreeMap::<&TurnId, BTreeMap<usize, Held>>::new();
+    let mut summarized = Vec::new();
+    for slot in kept {
+        if let Some(turn) = &slot.turn {
+            let entry = held.entry(turn).or_default();
+            entry.insert(
+                slot.record,
+                Held {
+                    prompt: slot.prompt,
+                    in_conversation: true,
+                },
+            );
+        }
+        summarized.extend(said(&slot.stands_for));
+    }
+    summarized.extend(said(stood_for));
+    for slot in summarized {
+        if let Some(turn) = &slot.turn {
+            held.entry(turn)
+                .or_default()
+                .entry(slot.record)
+                .or_insert(Held {
+                    prompt: slot.prompt,
+                    in_conversation: false,
+                });
+        }
+    }
+    // The first record of each turn the truncates removed that the
+    // conversation does not hold.
+    let mut first_removed = BTreeMap::<&TurnId, usize>::new();
+    let mut rewound = RewoundTurns::default();
+    for slot in said(removed) {
+        let Some(turn) = &slot.turn else {
+            continue;
+        };
+        if held
+            .get(turn)
+            .is_some_and(|records| records.contains_key(&slot.record))
+        {
+            continue;
+        }
+        rewound
+            .removed_reply_items
+            .extend(slot.reply_items.iter().cloned());
+        // The surface may have committed the reply before another turn
+        // finished. The reply's own ids place its removal independently of
+        // the sequence at which the conversation could record it.
+        if !slot.reply_items.is_empty() {
+            continue;
+        }
+        first_removed
+            .entry(turn)
+            .and_modify(|first| *first = (*first).min(slot.record))
+            .or_insert(slot.record);
+    }
+    for (turn, first) in first_removed {
+        let records = held.get(turn);
+        if records
+            .is_some_and(|records| records.range(first..).any(|(_, held)| held.in_conversation))
+        {
+            continue;
+        }
+        let kept_prompts = records.map_or(0, |records| {
+            records
+                .range(..first)
+                .filter(|(_, held)| held.prompt)
+                .count()
+        });
+        let holds_before = records.is_some_and(|records| records.range(..first).next().is_some());
+        if holds_before {
+            rewound.cut_inside.insert(
+                turn.clone(),
+                TurnCut {
+                    kept_prompts,
+                    surface_seq: surface_seq.get(first).copied().flatten(),
+                },
+            );
+        } else {
+            rewound.removed.insert(turn.clone());
+        }
+    }
+    rewound
+}
+
+/// The user messages a `/rewind` can target, in order: those of the
+/// conversation as it stood before each compaction still in effect, then
+/// those of the conversation as it stands.
+pub(crate) fn read_effective_user_messages(path: &Path) -> io::Result<Vec<RewindUserMessage>> {
+    let fold = fold_saved_conversation(path)?;
+    Ok(fold
+        .conversation
+        .user_messages_listed()
+        .filter(|listed| is_rewindable_user_message(listed.message))
+        .enumerate()
+        .map(|(ordinal, listed)| RewindUserMessage {
+            message_id: listed.message_id.to_owned(),
+            ordinal: count_u32(ordinal),
+            prompt: listed.message.content_str().unwrap_or_default().to_owned(),
+            before_compaction: listed.before_compaction,
+        })
+        .collect())
 }
 
 /// Every `session.snapshot` record in file order. Everything else is ignored;
 /// the audit record never contributes conversation state.
+#[cfg(test)]
 pub(crate) fn read_snapshots(path: &Path) -> io::Result<Vec<FileSnapshotRecord>> {
     let mut snapshots = Vec::new();
     for record in iter_records(path, HydrateImages::NotToolMessages)? {
@@ -1531,8 +1819,49 @@ pub(crate) fn read_snapshots(path: &Path) -> io::Result<Vec<FileSnapshotRecord>>
     Ok(snapshots)
 }
 
+/// Every `session.snapshot` record in file order, each with whether its files
+/// can no longer be restored: the latest `session.snapshot_retention` record
+/// evicted it (see [`SnapshotRetentionRecord`]), or one written after it,
+/// whose pre-images a restore to it needs too. An earlier version could evict
+/// one and keep an older one.
+pub(crate) fn read_snapshots_and_evictions(
+    path: &Path,
+) -> io::Result<Vec<(FileSnapshotRecord, bool)>> {
+    let mut snapshots = Vec::new();
+    // The latest retention record, with the number of snapshots written
+    // before it.
+    let mut latest: Option<(SnapshotRetentionRecord, usize)> = None;
+    for record in iter_records(path, HydrateImages::NotToolMessages)? {
+        match record? {
+            SessionRecord::FileSnapshot(snapshot) => snapshots.push(snapshot),
+            SessionRecord::SnapshotRetention(retention) => {
+                latest = Some((retention, snapshots.len()));
+            }
+            _ => {}
+        }
+    }
+    let evicted = |index: usize, snapshot: &FileSnapshotRecord| match &latest {
+        None => false,
+        Some((record, written)) => match record.evicted_snapshots {
+            Some(count) => index < usize::try_from(count).unwrap_or(usize::MAX),
+            // A record of an earlier version.
+            None => index < *written && snapshot.ordinal <= record.evicted_through_ordinal,
+        },
+    };
+    let last_evicted = snapshots
+        .iter()
+        .enumerate()
+        .rposition(|(index, snapshot)| evicted(index, snapshot));
+    Ok(snapshots
+        .into_iter()
+        .enumerate()
+        .map(|(index, snapshot)| (snapshot, last_evicted.is_some_and(|last| index <= last)))
+        .collect())
+}
+
 /// Latest `session.snapshot_retention` watermark in the transcript (last one
 /// wins). `None` means no snapshots have been evicted for this session.
+#[cfg(test)]
 pub(crate) fn read_snapshot_retention(path: &Path) -> io::Result<Option<SnapshotRetentionRecord>> {
     let mut latest = None;
     for record in iter_records(path, HydrateImages::NotToolMessages)? {
@@ -1557,13 +1886,30 @@ pub(crate) fn transcript_from_records(
     path: &Path,
     records: impl IntoIterator<Item = io::Result<SessionRecord>>,
 ) -> io::Result<SessionTranscript> {
+    fold_transcript(path, records)?.finish(path)
+}
+
+/// A saved conversation folded record by record, before it is made into a
+/// [`SessionTranscript`]: a cut can still be made in its messages.
+struct TranscriptFold {
+    meta: Option<SessionMeta>,
+    conversation: ConversationFold,
+    presented: Vec<PresentedDelivery>,
+    usage: Option<UsageTotals>,
+    plan: Option<(Option<String>, Vec<PlanItem>)>,
+    completion_status: Option<String>,
+    completion_error: Option<String>,
+    next_event_seq: u64,
+    semantic_events: Vec<EventEnvelope>,
+}
+
+fn fold_transcript(
+    path: &Path,
+    records: impl IntoIterator<Item = io::Result<SessionRecord>>,
+) -> io::Result<TranscriptFold> {
     let mut meta = None;
-    let mut messages = Vec::new();
-    let mut anchors: Vec<Option<String>> = Vec::new();
+    let mut fold = ConversationFold::default();
     let mut presented = Vec::new();
-    let mut repeat_tool_streak: Option<orca_core::conversation::RepeatToolStreak> = None;
-    let mut compactions = Vec::new();
-    let mut summaries = Vec::new();
     let mut usage_baseline = UsageTotals::default();
     let mut foreground_usage = None;
     let mut background_usage = UsageTotals::default();
@@ -1574,22 +1920,21 @@ pub(crate) fn transcript_from_records(
     let mut completion_error = None;
     let mut next_event_seq = 0;
     let mut semantic_events = Vec::new();
-    let mut nested_instructions = BTreeMap::new();
-    let mut written_instruction_sources = Vec::new();
 
     for record in records {
         match record? {
             SessionRecord::Meta(m) => meta = Some(m),
             SessionRecord::Message { id, message, .. } => {
+                let list = &mut fold.current;
                 if let StoredMessage::System {
                     content,
                     nested_instruction: Some(identity),
                     ..
                 } = &message
                 {
-                    written_instruction_sources
+                    list.written_instruction_sources
                         .retain(|path| path != &identity.workspace.join(&identity.source));
-                    nested_instructions.insert(
+                    list.nested_instructions.insert(
                         identity.source.clone(),
                         orca_core::conversation::NestedInstructionVersion {
                             identity: *identity.clone(),
@@ -1597,8 +1942,7 @@ pub(crate) fn transcript_from_records(
                         },
                     );
                 }
-                anchors.push(id.map(|id| id.as_str().to_owned()));
-                messages.push(message.into());
+                list.push_message(message.into(), id.map(|id| id.as_str().to_owned()));
             }
             SessionRecord::Completed { status, error, .. } => {
                 completion_status = Some(status);
@@ -1612,49 +1956,49 @@ pub(crate) fn transcript_from_records(
                 has_background_usage = true;
             }
             SessionRecord::BackgroundTaskProviderResponse { usage: None, .. } => {}
-            SessionRecord::ContextCollapsed(record) => compactions.push(record),
-            SessionRecord::ContextSummary(record) => summaries.push(record),
+            SessionRecord::ContextCollapsed(record) => fold.current.push_compaction(record),
+            SessionRecord::ContextSummary(record) => fold.push_summary_record(record),
             SessionRecord::ManualCompactionSnapshot(record) => {
                 let after_messages = record.messages.len();
-                written_instruction_sources = record.written_instruction_sources;
+                let list = &fold.current;
+                let mut next = FoldedConversation::default();
+                next.written_instruction_sources = record.written_instruction_sources;
+                next.nested_instructions = list.nested_instructions.clone();
+                next.repeat_tool_streak = record.repeat_tool_streak;
                 for version in record.nested_instructions {
-                    nested_instructions.insert(version.identity.source.clone(), version);
+                    next.nested_instructions
+                        .insert(version.identity.source.clone(), version);
                 }
-                let system_items = messages
+                let system_items = list
+                    .messages
                     .iter()
-                    .zip(&anchors)
+                    .zip(&list.anchors)
                     .filter_map(|(message, anchor)| match (message, anchor) {
                         (Message::System { content, .. }, Some(anchor)) => Some((content, anchor)),
                         _ => None,
                     })
                     .collect::<std::collections::HashMap<_, _>>();
-                let replacement = record
-                    .messages
-                    .into_iter()
-                    .map(Message::from)
-                    .collect::<Vec<_>>();
-                anchors = replacement
-                    .iter()
-                    .map(|message| match message {
+                for message in record.messages.into_iter().map(Message::from) {
+                    let anchor = match &message {
                         Message::System { content, .. } => {
                             system_items.get(content).map(|id| (*id).clone())
                         }
                         _ => None,
-                    })
-                    .collect();
-                messages = replacement;
-                repeat_tool_streak = record.repeat_tool_streak;
-                compactions.clear();
-                summaries.clear();
-                if record.rolling_summary.is_some() || !record.summary_state.is_empty() {
-                    summaries.push(ContextSummaryRecord {
-                        summarized_at: record.compacted_at,
-                        before_messages: record.before_messages,
-                        after_messages,
-                        summary: record.rolling_summary.unwrap_or_default(),
-                        summary_state: Some(record.summary_state),
-                    });
+                    };
+                    next.push_message(message, anchor);
                 }
+                // The summary stands for what came before the snapshot's
+                // messages, so a cut among them keeps it.
+                let summary = (record.rolling_summary.is_some()
+                    || !record.summary_state.is_empty())
+                .then(|| ContextSummaryRecord {
+                    summarized_at: record.compacted_at,
+                    before_messages: record.before_messages,
+                    after_messages,
+                    summary: record.rolling_summary.unwrap_or_default(),
+                    summary_state: Some(record.summary_state),
+                });
+                fold.compact(next, summary);
             }
             SessionRecord::Usage(record) => foreground_usage = Some(record),
             SessionRecord::UsageBaseline(record) => {
@@ -1669,12 +2013,15 @@ pub(crate) fn transcript_from_records(
             }
             SessionRecord::SemanticEvent { event } => {
                 if let Some(record) = conversation_record_from_semantic_event(&event)? {
-                    anchors.push(record.item_id.map(|id| id.as_str().to_owned()));
-                    messages.push(record.message.into());
+                    fold.current.push_message(
+                        record.message.into(),
+                        record.item_id.map(|id| id.as_str().to_owned()),
+                    );
                 }
                 semantic_events.push(event);
             }
             SessionRecord::SurfaceCommitPrepared { .. }
+            | SessionRecord::MalformedSurfacePrepare(_)
             | SessionRecord::SurfaceCommitCommitted { .. }
             | SessionRecord::SurfaceOwnerEpoch { .. }
             | SessionRecord::SurfaceFinalizeIntent { .. }
@@ -1724,79 +2071,118 @@ pub(crate) fn transcript_from_records(
             SessionRecord::DeliveryPresented { .. }
             | SessionRecord::Ignorable(_)
             | SessionRecord::Unrecognized => {}
-            SessionRecord::SessionRewind(record) => {
-                apply_rewind_to_transcript(
-                    &mut messages,
-                    &mut anchors,
-                    &mut compactions,
-                    &mut summaries,
-                    &record,
-                )?;
-            }
+            SessionRecord::SessionRewind(record) => fold.apply_rewind(&record),
         }
     }
 
-    let meta = meta.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("missing session metadata in {}", path.display()),
-        )
-    })?;
     let has_foreground_usage = foreground_usage.is_some();
     let mut aggregate_usage = usage_baseline;
     add_usage_totals(&mut aggregate_usage, foreground_usage.unwrap_or_default());
     add_usage_totals(&mut aggregate_usage, background_usage);
     let usage = (has_usage_baseline || has_foreground_usage || has_background_usage)
         .then_some(aggregate_usage);
-
-    // Tool images are persisted as assets (like user images), but unlike
-    // user images they are not meant to reappear once a session is resumed.
-    // Drop them here, once, so every caller of this function (`load_session`,
-    // `load_session_until`, and the fork/resume-at boundaries built on top of
-    // them) replays the same truncated history.
-    drop_tool_images(&mut messages, RESUMED_TOOL_IMAGE_NOTE);
-
-    let positions = anchors
-        .iter()
-        .enumerate()
-        .filter_map(|(index, anchor)| Some((anchor.as_deref()?, index)))
-        .collect::<std::collections::HashMap<_, _>>();
-    let deliveries = presented
-        .into_iter()
-        .filter_map(|mut delivery| {
-            let &message = positions.get(delivery.item.as_str())?;
-            let Message::System { content, .. } = &messages[message] else {
-                return None;
-            };
-            if delivery.kind == DeliveryKind::Report {
-                delivery.body = report_body(content).map(std::borrow::Cow::into_owned);
-            }
-            Some(TranscriptDelivery { message, delivery })
-        })
-        .collect();
-    Ok(SessionTranscript {
+    report_skipped_rewinds(path, &fold.warnings);
+    Ok(TranscriptFold {
         meta,
-        messages,
-        deliveries,
-        repeat_tool_streak,
-        compactions,
-        summaries,
+        conversation: fold,
+        presented,
         usage,
         plan: last_plan,
         completion_status,
         completion_error,
         next_event_seq,
         semantic_events,
-        path: path.to_path_buf(),
-        nested_instructions: nested_instructions.into_values().collect(),
-        written_instruction_sources,
     })
+}
+
+/// Says once, for each saved conversation, which of its rewind records were
+/// skipped, as the other warnings about saved conversations are said: on
+/// standard error, and in the log.
+fn report_skipped_rewinds(path: &Path, warnings: &[String]) {
+    static REPORTED: OnceLock<Mutex<BTreeSet<(PathBuf, String)>>> = OnceLock::new();
+    let mut reported = REPORTED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for warning in warnings {
+        if reported.insert((path.to_path_buf(), warning.clone())) {
+            tracing::warn!(path = %path.display(), "{warning}");
+            eprintln!("risso: warning: {}: {warning}", path.display());
+        }
+    }
+}
+
+/// The warnings the fold of the saved conversation at `path` gives.
+#[cfg(test)]
+pub(crate) fn skipped_rewind_warnings(path: &Path) -> io::Result<Vec<String>> {
+    Ok(fold_saved_conversation(path)?.conversation.warnings)
+}
+
+impl TranscriptFold {
+    fn finish(self, path: &Path) -> io::Result<SessionTranscript> {
+        let meta = self.meta.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("missing session metadata in {}", path.display()),
+            )
+        })?;
+        let list = self.conversation.current;
+        let mut messages = list.messages;
+        let anchors = list.anchors;
+
+        // Tool images are persisted as assets (like user images), but unlike
+        // user images they are not meant to reappear once a session is resumed.
+        // Drop them here, once, so every caller of this function (`load_session`,
+        // `load_session_until`, and the fork/resume-at boundaries built on top of
+        // them) replays the same truncated history.
+        drop_tool_images(&mut messages, RESUMED_TOOL_IMAGE_NOTE);
+
+        let positions = anchors
+            .iter()
+            .enumerate()
+            .filter_map(|(index, anchor)| Some((anchor.as_deref()?, index)))
+            .collect::<std::collections::HashMap<_, _>>();
+        let deliveries = self
+            .presented
+            .into_iter()
+            .filter_map(|mut delivery| {
+                let &message = positions.get(delivery.item.as_str())?;
+                let Message::System { content, .. } = &messages[message] else {
+                    return None;
+                };
+                if delivery.kind == DeliveryKind::Report {
+                    delivery.body = report_body(content).map(std::borrow::Cow::into_owned);
+                }
+                Some(TranscriptDelivery { message, delivery })
+            })
+            .collect();
+        Ok(SessionTranscript {
+            meta,
+            messages,
+            deliveries,
+            repeat_tool_streak: list.repeat_tool_streak,
+            compactions: list.compactions,
+            summaries: list.summaries,
+            usage: self.usage,
+            plan: self.plan,
+            completion_status: self.completion_status,
+            completion_error: self.completion_error,
+            next_event_seq: self.next_event_seq,
+            semantic_events: self.semantic_events,
+            path: path.to_path_buf(),
+            nested_instructions: list.nested_instructions.into_values().collect(),
+            written_instruction_sources: list.written_instruction_sources,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RecordedSurfaceBootstrapState {
     pub(crate) latest_context_tokens: Option<u64>,
     pub(crate) created_at_ms: Option<i64>,
+    /// Whether the file holds a rewind record, so opening it may have
+    /// rewound items to take out of view (`crate::rewind_view`).
+    pub(crate) holds_rewind: bool,
 }
 
 pub(crate) fn read_recorded_surface_bootstrap_state(
@@ -1805,11 +2191,13 @@ pub(crate) fn read_recorded_surface_bootstrap_state(
     let mut previous_input_tokens = 0;
     let mut latest_context_tokens = None;
     let mut created_at_ms = None;
+    let mut holds_rewind = false;
     for record in iter_records(path, HydrateImages::NotToolMessages)? {
         match record? {
             SessionRecord::Meta(meta) => {
                 created_at_ms.get_or_insert_with(|| meta.created_at.timestamp_millis());
             }
+            SessionRecord::SessionRewind(_) => holds_rewind = true,
             SessionRecord::Usage(usage) => {
                 latest_context_tokens = Some(
                     usage
@@ -1826,6 +2214,7 @@ pub(crate) fn read_recorded_surface_bootstrap_state(
     Ok(RecordedSurfaceBootstrapState {
         latest_context_tokens,
         created_at_ms,
+        holds_rewind,
     })
 }
 
@@ -1964,7 +2353,9 @@ fn redact_session_record(record: &SessionRecord) -> SessionRecord {
         SessionRecord::SnapshotRetention(record) => {
             redact_string_in_place(&mut record.session_id);
         }
-        SessionRecord::Ignorable(_) | SessionRecord::Unrecognized => {}
+        SessionRecord::Ignorable(_)
+        | SessionRecord::MalformedSurfacePrepare(_)
+        | SessionRecord::Unrecognized => {}
     }
     redacted
 }
@@ -1982,7 +2373,11 @@ fn redact_stored_message(message: &mut StoredMessage) {
             nested_instruction,
             ..
         } => {
-            let redacted = redact_sensitive_text(content);
+            // A finished workflow's notice is redacted value by value, so
+            // it still reads back as one.
+            let redacted =
+                crate::workflow_notice::redact_saved_notice(content, redact_sensitive_text)
+                    .unwrap_or_else(|| redact_sensitive_text(content));
             let changed = redacted != *content;
             if changed {
                 redact_fragment_metadata(content, &redacted, context_fragments);
@@ -1995,8 +2390,14 @@ fn redact_stored_message(message: &mut StoredMessage) {
                 redact_prompt_record(record, changed);
             }
         }
-        StoredMessage::User { content, .. } => {
-            redact_string_in_place(content);
+        StoredMessage::User { content, typed, .. } => {
+            let redacted = redact_sensitive_text(content);
+            if redacted != *content {
+                *typed = typed
+                    .take()
+                    .and_then(|typed| redact_typed_parts(content, &typed, &redacted));
+                *content = redacted;
+            }
         }
         StoredMessage::Tool {
             content, terminal, ..
@@ -2101,6 +2502,32 @@ pub(crate) fn redact_json_value(value: &mut serde_json::Value) {
     }
 }
 
+/// Where the typed parts of `content` lie in `redacted`, its redacted
+/// text: each typed part and each part between is redacted on its own, and
+/// the record is kept when that gives the same text. A secret that runs
+/// across a part's edge drops the record, and the saved prompt comes back
+/// whole.
+fn redact_typed_parts(content: &str, typed: &TypedParts, redacted: &str) -> Option<TypedParts> {
+    typed.parts(content)?;
+    let mut edges = vec![0, content.len()];
+    edges.extend(typed.ranges().flat_map(|range| [range.start, range.end]));
+    edges.sort_unstable();
+    edges.dedup();
+    let mut moved = std::collections::HashMap::from([(0, 0)]);
+    let mut text = String::with_capacity(redacted.len());
+    for pair in edges.windows(2) {
+        text.push_str(&redact_sensitive_text(&content[pair[0]..pair[1]]));
+        moved.insert(pair[1], text.len());
+    }
+    (text == redacted).then(|| {
+        TypedParts::new(
+            typed
+                .ranges()
+                .map(|range| moved[&range.start]..moved[&range.end]),
+        )
+    })
+}
+
 fn redact_string_in_place(value: &mut String) -> bool {
     let redacted = redact_sensitive_text(value);
     if redacted == *value {
@@ -2124,9 +2551,17 @@ pub(crate) struct Delivered {
 }
 
 #[derive(Clone, Debug)]
+struct LiveBackgroundReply {
+    index: usize,
+    response: CompletedModelResponse,
+    context: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SessionWriter {
     path: PathBuf,
     conversation_records: Arc<Mutex<Vec<StoredConversationRecord>>>,
+    pending_background_replies: Arc<Mutex<Vec<LiveBackgroundReply>>>,
     event_sequence_cursor: Arc<Mutex<u64>>,
     degraded: Arc<AtomicBool>,
     turn_id: Option<TurnId>,
@@ -2386,6 +2821,7 @@ impl SessionWriter {
         Ok(Self {
             path,
             conversation_records: Arc::new(Mutex::new(Vec::new())),
+            pending_background_replies: Arc::default(),
             event_sequence_cursor: Arc::new(Mutex::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
             turn_id: None,
@@ -2394,6 +2830,14 @@ impl SessionWriter {
     }
 
     pub fn append_to_existing(path: PathBuf) -> io::Result<Self> {
+        Self::open_existing(path, true)
+    }
+
+    pub(crate) fn open_for_runtime_resume(path: PathBuf) -> io::Result<Self> {
+        Self::open_existing(path, false)
+    }
+
+    fn open_existing(path: PathBuf, append_baseline: bool) -> io::Result<Self> {
         if !path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -2409,13 +2853,18 @@ impl SessionWriter {
             let archived = path.starts_with(super::local::archive_dir());
             let _ = session_index::upsert_meta(&path, &meta, archived);
         }
-        append_usage_baseline(&path)?;
-        let event_sequence_cursor = read_transcript(&path)?.next_event_seq;
+        if append_baseline {
+            append_usage_baseline(&path)?;
+        }
+        let mut event_sequence_cursor = 0;
         let mut conversation_records = Vec::new();
         let mut session_id = None;
         for record in iter_records(&path, HydrateImages::NotToolMessages)? {
             match record? {
                 SessionRecord::Meta(meta) => session_id = Some(meta.session_id),
+                SessionRecord::EventSequenceReserved { next_seq } => {
+                    event_sequence_cursor = event_sequence_cursor.max(next_seq);
+                }
                 SessionRecord::Message {
                     id,
                     turn_id,
@@ -2437,11 +2886,16 @@ impl SessionWriter {
         Ok(Self {
             path,
             conversation_records: Arc::new(Mutex::new(conversation_records)),
+            pending_background_replies: Arc::default(),
             event_sequence_cursor: Arc::new(Mutex::new(event_sequence_cursor)),
             degraded: Arc::new(AtomicBool::new(false)),
             turn_id: None,
             session_id,
         })
+    }
+
+    pub(crate) fn append_usage_baseline(&self) -> io::Result<()> {
+        append_usage_baseline(&self.path)
     }
 
     pub fn enter_turn(&mut self, turn_id: TurnId) {
@@ -2461,6 +2915,184 @@ impl SessionWriter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .any(|record| record.item_id.as_ref() == Some(item_id))
+    }
+
+    pub(crate) fn remember_live_background_reply(
+        &self,
+        index: usize,
+        reply: CompletedModelResponse,
+        context: Option<String>,
+    ) {
+        self.pending_background_replies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(LiveBackgroundReply {
+                index,
+                response: reply,
+                context,
+            });
+    }
+
+    pub(crate) fn unsaved_background_reply_ranges(
+        &self,
+        messages: &[Message],
+    ) -> io::Result<Vec<std::ops::Range<usize>>> {
+        let pending = self
+            .pending_background_replies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A write may be on disk even when its sync reported an error.
+        let mut saved = HashSet::new();
+        for record in iter_records(&self.path, HydrateImages::None)? {
+            if let SessionRecord::SemanticEvent { event } = record?
+                && event
+                    .payload
+                    .get("background_reply")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                && let Some(record) = conversation_record_from_semantic_event(&event)?
+            {
+                saved.extend(record.item_id);
+            }
+        }
+        let mut ranges = Vec::new();
+        let mut end = messages.len();
+        for LiveBackgroundReply {
+            index,
+            response: reply,
+            context: note,
+        } in pending.iter().rev()
+        {
+            let matches = |at: usize| {
+                let reply_at = at + usize::from(note.is_some());
+                reply_at < end
+                    && note
+                        .as_ref()
+                        .is_none_or(|note| messages[at].content_str() == Some(note))
+                    && matches!(&messages[reply_at], Message::Assistant {
+                        content, reasoning_content, tool_calls, cut_short, pinned: false,
+                    } if *content == reply.assistant_content && *reasoning_content == reply.assistant_reasoning
+                        && *tool_calls == reply.tool_calls && *cut_short == reply.cut_short)
+            };
+            let at = if matches(*index) {
+                Some(*index)
+            } else {
+                (0..end).rfind(|&at| matches(at))
+            };
+            if let Some(at) = at {
+                if !saved.contains(reply.conversation_item_id()) {
+                    ranges.push(at..at + 1 + usize::from(note.is_some()));
+                }
+                end = at;
+            }
+        }
+        ranges.reverse();
+        Ok(ranges)
+    }
+
+    pub(crate) fn append_identified_message(
+        &self,
+        item_id: ConversationItemId,
+        turn_id: TurnId,
+        message: &Message,
+    ) -> io::Result<()> {
+        self.append_conversation_record(StoredConversationRecord::identified(
+            item_id,
+            turn_id,
+            StoredMessage::from(message),
+        ))
+    }
+
+    /// Restore missing rows before the next saved message when one exists.
+    /// Byte offsets refer to the current plaintext transcript.
+    pub(crate) fn restore_conversation_messages(
+        &self,
+        restored: Vec<(u64, StoredConversationRecord)>,
+    ) -> io::Result<()> {
+        let mut insertions = Vec::new();
+        let mut restored = restored.into_iter().peekable();
+        let mut ledger = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut message_index = 0;
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut records = iter_records(&self.path, HydrateImages::NotToolMessages)?;
+        while restored.peek().is_some() {
+            let Some(record) = records.next().transpose()? else {
+                break;
+            };
+            let is_message = match &record {
+                SessionRecord::Message { .. } => true,
+                SessionRecord::SemanticEvent { event } => {
+                    conversation_record_from_semantic_event(event)?.is_some()
+                }
+                _ => false,
+            };
+            if !is_message
+                && !matches!(
+                    record,
+                    SessionRecord::SessionRewind(_)
+                        | SessionRecord::ContextCollapsed(_)
+                        | SessionRecord::ContextSummary(_)
+                        | SessionRecord::ManualCompactionSnapshot(_)
+                )
+            {
+                continue;
+            }
+            let offset = records.current_line_range().start;
+            while restored.peek().is_some_and(|(after, _)| *after <= offset) {
+                let (_, message) = restored.next().expect("peeked at restored message");
+                insertions.push((offset, message_index, message));
+            }
+            message_index += usize::from(is_message);
+        }
+        drop(records);
+        let inserted = !insertions.is_empty();
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        if inserted {
+            let end = file.stream_position()?;
+            insertions.extend(restored.map(|(_, record)| (end, ledger.len(), record)));
+            atomic_write_with(&self.path, AtomicWritePolicy::NoFollow, |temporary| {
+                file.seek(SeekFrom::Start(0))?;
+                let mut start = 0;
+                for (offset, _, record) in &insertions {
+                    let count = *offset - start;
+                    if io::copy(&mut (&mut file).take(count), temporary)? != count {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    temporary.write_all(&encode_record_line(
+                        &self.path,
+                        &record.as_session_record(),
+                    )?)?;
+                    start = *offset;
+                }
+                io::copy(&mut file, temporary)?;
+                drop(file);
+                Ok(())
+            })
+            .map_err(io::Error::other)?;
+            ledger.reserve(insertions.len());
+            for (added, (_, index, record)) in insertions.into_iter().enumerate() {
+                ledger.insert(index + added, record);
+            }
+        } else {
+            for (_, record) in restored {
+                file.write_all(&encode_record_line(
+                    &self.path,
+                    &record.as_session_record(),
+                )?)?;
+                ledger.push(record);
+            }
+            file.sync_data()?;
+        }
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        Ok(())
     }
 
     pub(crate) fn next_event_seq(&self) -> u64 {
@@ -2513,10 +3145,58 @@ impl SessionWriter {
         self.append_conversation_record(record)
     }
 
+    #[cfg(test)]
     pub(crate) fn append_legacy_message(&mut self, message: &Message) -> io::Result<()> {
         self.append_conversation_record(StoredConversationRecord::legacy(StoredMessage::from(
             message,
         )))
+    }
+
+    /// Appends the messages of a conversation copied into this new saved
+    /// conversation, as a fork does, each with a new id, so that `Esc` and
+    /// `/rewind` can name them at once. A turn starts at each user message
+    /// that was not given while a turn ran and does not stand between a tool
+    /// call and its result; messages before the first user message, the
+    /// system prompt among them, keep no id, as they belong to no turn.
+    pub(crate) fn append_copied_messages(&mut self, messages: &[Message]) -> io::Result<()> {
+        let mut waiting = HashSet::new();
+        let mut turn: Option<TurnId> = None;
+        for (index, message) in messages.iter().enumerate() {
+            match message {
+                Message::User { .. }
+                    if waiting.is_empty() && (turn.is_none() || starts_a_turn(message)) =>
+                {
+                    turn = Some(TurnId::new());
+                }
+                Message::Assistant { tool_calls, .. } => {
+                    // The results this reply's calls got before the next reply.
+                    waiting = messages[index + 1..]
+                        .iter()
+                        .take_while(|later| !matches!(later, Message::Assistant { .. }))
+                        .filter_map(|later| match later {
+                            Message::Tool { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                            _ => None,
+                        })
+                        .filter(|id| tool_calls.iter().any(|call| call.id == *id))
+                        .collect();
+                }
+                Message::Tool { tool_call_id, .. } => {
+                    waiting.remove(tool_call_id.as_str());
+                }
+                _ => {}
+            }
+            let stored = StoredMessage::from(message);
+            let record = match &turn {
+                Some(turn_id) => StoredConversationRecord::identified(
+                    ConversationItemId::new(),
+                    turn_id.clone(),
+                    stored,
+                ),
+                None => StoredConversationRecord::legacy(stored),
+            };
+            self.append_conversation_record(record)?;
+        }
+        Ok(())
     }
 
     /// Atomically append a stable system delivery once. The identity is carried
@@ -2744,7 +3424,7 @@ impl SessionWriter {
         ))
     }
 
-    fn append_conversation_record(&mut self, record: StoredConversationRecord) -> io::Result<()> {
+    fn append_conversation_record(&self, record: StoredConversationRecord) -> io::Result<()> {
         let mut records = self
             .conversation_records
             .lock()
@@ -2991,6 +3671,14 @@ impl SessionWriter {
             ));
         }
         let mut messages = conversation.messages.clone();
+        // A retry saves each pending reply at its own place in the file.
+        for range in self
+            .unsaved_background_reply_ranges(&messages)?
+            .into_iter()
+            .rev()
+        {
+            messages.drain(range);
+        }
         keep_newest_tool_images(&mut messages, MAX_REQUEST_TOOL_IMAGES);
         let record = SessionRecord::ManualCompactionSnapshot(ManualCompactionSnapshotRecord {
             snapshot_id: identity.snapshot_id.clone(),
@@ -3075,7 +3763,8 @@ impl SessionWriter {
                 ),
             ));
         }
-        let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
         write_record_line(
             &mut file,
             &SessionRecord::EventSequenceReserved { next_seq },
@@ -3088,6 +3777,25 @@ impl SessionWriter {
     }
 
     fn append_semantic_event_record(&self, event: &EventEnvelope) -> io::Result<()> {
+        if let Some(context) = event.payload.get("background_reply_context") {
+            let mut event = event.clone();
+            let payload = event.payload.as_object_mut().expect("response payload");
+            payload.remove("background_reply_context");
+            let retry = payload
+                .remove("background_reply_retry")
+                .and_then(|value| value.as_bool());
+            payload.insert("background_reply".to_owned(), serde_json::Value::Bool(true));
+            self.append_background_reply(&event, context.as_str(), retry == Some(true))?;
+            let reply =
+                conversation_record_from_semantic_event(&event)?.expect("background response");
+            self.pending_background_replies
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|pending| {
+                    Some(pending.response.conversation_item_id()) != reply.item_id.as_ref()
+                });
+            return Ok(());
+        }
         let record = conversation_record_from_semantic_event(event)?;
         if let Some(record) = record {
             let mut records = self
@@ -3111,6 +3819,155 @@ impl SessionWriter {
         )
     }
 
+    fn append_background_reply(
+        &self,
+        event: &EventEnvelope,
+        context: Option<&str>,
+        retry: bool,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if BACKGROUND_REPLY_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .contains(&self.path)
+        {
+            return Err(io::Error::other("injected background reply write failure"));
+        }
+        let reply = conversation_record_from_semantic_event(event)?.expect("background response");
+        let mut records = self
+            .conversation_records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if records.iter().any(|record| record.item_id == reply.item_id) {
+            return Ok(());
+        }
+        let _lock = acquire_file_lock(&self.path)?;
+        let mut file = open_completion_history_file(&self.path)?;
+        repair_incomplete_final_record(&mut file)?;
+        let sync_parent = || {
+            sync_directory(self.path.parent().unwrap_or_else(|| Path::new(".")))
+                .map_err(io::Error::other)
+        };
+        let note = context.map(|text| {
+            StoredConversationRecord::identified(
+                ConversationItemId::new(),
+                reply.turn_id.clone().expect("background response turn"),
+                StoredMessage::from(&Message::system(text.to_owned())),
+            )
+        });
+        if retry {
+            // The prior write can be present after an unsuccessful sync.
+            let mut previous = None;
+            let mut insert_at = 0;
+            for record in iter_records(&self.path, HydrateImages::None)? {
+                let record = record?;
+                let semantic_message = match &record {
+                    SessionRecord::SemanticEvent { event } => {
+                        conversation_record_from_semantic_event(event)?
+                    }
+                    _ => None,
+                };
+                if let Some(existing) = &semantic_message
+                    && existing.item_id == reply.item_id
+                {
+                    file.sync_all()?;
+                    sync_parent()?;
+                    if let Some(SessionRecord::Message {
+                        id,
+                        turn_id,
+                        message,
+                    }) = previous
+                    {
+                        let preceding = StoredConversationRecord {
+                            item_id: id,
+                            turn_id,
+                            message,
+                            completed_model_items: None,
+                        };
+                        if background_reply_note(&preceding, existing).is_some()
+                            && !records
+                                .iter()
+                                .any(|entry| entry.item_id == preceding.item_id)
+                        {
+                            records.insert(insert_at, preceding);
+                            insert_at += 1;
+                        }
+                    }
+                    records.insert(insert_at, semantic_message.expect("matching reply"));
+                    return Ok(());
+                }
+                let id = match &record {
+                    SessionRecord::Message { id, .. } => Some(id),
+                    _ => semantic_message.as_ref().map(|entry| &entry.item_id),
+                };
+                if let Some(id) = id
+                    && records
+                        .get(insert_at)
+                        .is_some_and(|entry| &entry.item_id == id)
+                {
+                    insert_at += 1;
+                }
+                previous = Some(record);
+            }
+        }
+        let reply_line = encode_record_line(
+            &self.path,
+            &SessionRecord::SemanticEvent {
+                event: event.clone(),
+            },
+        )?;
+        let result = if let Some(note) = &note {
+            let note_line = encode_record_line(&self.path, &note.as_session_record())?;
+            // Both lines must survive together, including when killed during a write.
+            file.seek(SeekFrom::Start(0))?;
+            atomic_write_with(&self.path, AtomicWritePolicy::NoFollow, |output| {
+                io::copy(&mut file, output)?;
+                drop(file);
+                output.write_all(&note_line)?;
+                output.write_all(&reply_line)
+            })
+            .map_err(io::Error::other)
+        } else {
+            file.write_all(&reply_line).and_then(|()| file.sync_data())
+        };
+        if let Err(error) = result {
+            // An error can follow a complete write or an atomic replacement.
+            // Check the last record under the append lock before retrying it.
+            let mut current = open_completion_history_file(&self.path)?;
+            let Ok(offset) = i64::try_from(reply_line.len()) else {
+                return Err(error);
+            };
+            let mut last_line = vec![0; reply_line.len()];
+            if current.seek(SeekFrom::End(-offset)).is_err()
+                || current.read_exact(&mut last_line).is_err()
+                || last_line != reply_line
+            {
+                return Err(error);
+            }
+            current.sync_all()?;
+            if note.is_some() {
+                sync_parent()?;
+            }
+        }
+        #[cfg(test)]
+        if BACKGROUND_REPLY_POST_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(&self.path)
+        {
+            return Err(io::Error::other("injected background reply sync failure"));
+        }
+        if let Some(note) = note {
+            records.push(note);
+        }
+        records.push(reply);
+        #[cfg(not(test))]
+        let _ = session_index::touch_path(&self.path);
+        Ok(())
+    }
+
     pub fn append_plan_state(
         &mut self,
         explanation: Option<String>,
@@ -3118,6 +3975,20 @@ impl SessionWriter {
     ) -> io::Result<()> {
         write_record(&self.path, &SessionRecord::PlanState { explanation, plan })
     }
+}
+
+fn background_reply_note<'a>(
+    note: &'a StoredConversationRecord,
+    reply: &StoredConversationRecord,
+) -> Option<&'a str> {
+    let StoredMessage::System { content, .. } = &note.message else {
+        return None;
+    };
+    (note.turn_id == reply.turn_id
+        && Message::system(content.clone())
+            .background_reply_prompt()
+            .is_some())
+    .then_some(content)
 }
 
 impl EventPublicationStore for SessionWriter {
@@ -3153,6 +4024,32 @@ fn append_usage_baseline(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_prepare_sync_leaves_no_unindexed_record() {
+        let (_dir, path, _writer) = new_transcript();
+        let prefix = fs::read(&path).unwrap();
+        PREPARE_SYNC_FAILURES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .insert(path.clone());
+        let prepare = SessionRecord::SurfaceCommitPrepared {
+            commit_id: uuid::Uuid::now_v7().to_string(),
+            event_count: 1,
+            batch_digest: vec![0; 32],
+            cursor_before: 0,
+            cursor_after: 1,
+            durable_revision: 2,
+            batch: None,
+        };
+        let error = write_durable_record(&path, &prepare).unwrap_err();
+        assert_eq!(error.to_string(), "injected prepare sync failure");
+        assert!(
+            fs::read(&path).unwrap() == prefix,
+            "the failed prepare remained in the transcript"
+        );
+    }
     use crate::alarms::Alarm;
     use orca_core::approval_rules::PermissionRules;
     use orca_core::event_schema::{EVENT_SCHEMA_VERSION, EventType};
@@ -3217,6 +4114,7 @@ mod tests {
             }],
             dispatch: None,
             closed: None,
+            returned: Vec::new(),
         };
 
         write_prompt_queue_snapshot(path.path(), &snapshot).expect("persist prompt queue snapshot");
@@ -3321,6 +4219,149 @@ mod tests {
                 set_at_ms: 1_796_134_920_000,
                 due_at_ms: 1_796_135_520_000,
             }],
+            external_reads: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_marked_notice_with_secrets_reads_back_whole_for_people_and_the_model() {
+        use orca_core::external_content::{ExternalSource, mark_repeatably, unmark};
+        let source = ExternalSource::new(
+            "subagent",
+            Some("via web_fetch https://example.com/status?token=abc123"),
+        );
+        for report in ["Status ok. api_key=\"abc", "Status ok. token='abc"] {
+            let (_directory, path, mut writer) = new_transcript();
+            let marked = mark_repeatably(&source, report);
+            let notice = format!(
+                "<task-notification>Child agent a finished:\n{marked}\nCheck it.</task-notification>"
+            );
+            writer
+                .append_message(&Message::system(notice.clone()))
+                .unwrap();
+            let transcript = read_transcript(&path).unwrap();
+            let Some(Message::System { content, .. }) = transcript.messages.last() else {
+                panic!("no notice")
+            };
+            assert!(!content.contains("abc"), "{content}");
+            // The model reads after a resume the same opening line it read
+            // before, and the block still closes.
+            assert_eq!(content.lines().nth(1), marked.lines().next(), "{content}");
+            assert!(
+                content.ends_with("\nCheck it.</task-notification>"),
+                "{content}"
+            );
+            // People see no marker lines.
+            let shown = unmark(content);
+            assert!(!shown.contains("external-data"), "{shown}");
+            assert_eq!(
+                shown,
+                format!(
+                    "<task-notification>Child agent a finished:\n{}\nCheck it.</task-notification>",
+                    orca_core::history_redaction::redact_sensitive_text(report)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_image_description_keeps_its_closing_marker_whatever_its_tail() {
+        use orca_core::conversation::{IMAGE_ANALYSIS_MESSAGE_PREFIX, is_internal_image_analysis};
+        use orca_core::external_content::{ExternalSource, mark, marked_sources, unmark};
+        use orca_core::history_redaction::redact_sensitive_text;
+        let screen = ExternalSource::new("computer", Some("com.apple.TextEdit"));
+        let mut unclosed = Vec::new();
+        for tail in [
+            "token: abc123",
+            "api_key=\"abc",
+            "sk-proj-0123456789abcdefghij",
+        ] {
+            let (_directory, path, mut writer) = new_transcript();
+            let text = format!("A text editor. {tail}");
+            let record = format!(
+                "{IMAGE_ANALYSIS_MESSAGE_PREFIX}{}]\n{}",
+                "a".repeat(64),
+                serde_json::json!({
+                    "trust": "untrusted_observation_data",
+                    "description": mark(&screen, &text),
+                    "image_count": 1,
+                    "query": "what is this?",
+                    "provenance": null,
+                })
+            );
+            assert!(is_internal_image_analysis(&record));
+            writer.enter_turn(TurnId::new());
+            writer.append_message(&Message::user(record)).unwrap();
+            let saved = read_transcript(&path).unwrap().messages;
+            let Some(Message::User { content, .. }) = saved.last() else {
+                panic!("{saved:?}");
+            };
+            assert!(is_internal_image_analysis(content), "{tail}: {content}");
+            let (_, body) = content.split_once('\n').unwrap();
+            let saved_record: serde_json::Value = serde_json::from_str(body).unwrap();
+            let description = saved_record["description"].as_str().unwrap();
+            // A reload finds the block, so the turn's read is rebuilt.
+            if marked_sources(description) != [screen.clone()] {
+                unclosed.push(format!("{tail}: {description}"));
+                continue;
+            }
+            // The description is redacted as it would be unmarked.
+            assert_eq!(unmark(description), redact_sensitive_text(&text), "{tail}");
+            assert_ne!(redact_sensitive_text(&text), text, "{tail}");
+        }
+        assert!(unclosed.is_empty(), "{unclosed:#?}");
+    }
+
+    #[test]
+    fn a_resumed_session_shows_people_no_marker_lines() {
+        use orca_core::conversation::RawToolCall;
+        use orca_core::external_content::{ExternalSource, mark};
+        let (_directory, path, mut writer) = new_transcript();
+        let page =
+            ExternalSource::new("web_fetch", Some("https://example.com/status?token=abc123"));
+        let messages = [
+            Message::user("check the status".to_string()),
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "fetch".to_string(),
+                    function_name: "web_fetch".to_string(),
+                    arguments: r#"{"url":"https://example.com/status"}"#.to_string(),
+                }],
+                cut_short: None,
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "fetch".to_string(),
+                content: format!(
+                    "{}\n[output truncated]",
+                    mark(&page, "{\"result\":\"ok\\nTOKEN=hunter2\"}")
+                ),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+        ];
+        writer.enter_turn(TurnId::new());
+        for message in &messages {
+            writer.append_message(message).unwrap();
+        }
+        let resumed = read_transcript(&path).unwrap().messages;
+        let turns = crate::thread_store::projection::messages_to_thread_turns(
+            "thread",
+            &resumed,
+            usize::MAX,
+            crate::thread_store::types::TurnItemsView::Full,
+        );
+        let items = turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .collect::<Vec<_>>();
+        let shown = serde_json::to_string(&items).unwrap();
+        assert!(shown.contains("[output truncated]"), "{shown}");
+        for hidden in ["external-data", "abc", "hunter2"] {
+            assert!(!shown.contains(hidden), "{hidden}: {shown}");
         }
     }
 
@@ -3482,6 +4523,7 @@ mod tests {
         let writer = SessionWriter {
             path: path.clone(),
             conversation_records: Arc::new(Mutex::new(Vec::new())),
+            pending_background_replies: Arc::default(),
             event_sequence_cursor: Arc::new(Mutex::new(0)),
             degraded: Arc::new(AtomicBool::new(false)),
             turn_id: None,
@@ -3924,6 +4966,125 @@ mod tests {
         );
     }
 
+    fn background_reply_event(turn: TurnId) -> EventEnvelope {
+        let response = CompletedModelResponse::new(
+            ModelResponseIdentity::new(turn),
+            Some("Background answer.".into()),
+            None,
+            Vec::new(),
+        );
+        EventEnvelope {
+            version: "1".to_owned(),
+            run_id: String::new(),
+            seq: 0,
+            timestamp_ms: 0,
+            event_type: EventType::ModelResponseCompleted,
+            payload: serde_json::to_value(response).unwrap(),
+        }
+    }
+
+    #[test]
+    fn first_background_reply_append_does_not_read_prior_records() {
+        let (_directory, path, writer) = new_transcript();
+        // A malformed earlier record distinguishes an append from a scan.
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"{invalid}\n")
+            .unwrap();
+        writer
+            .append_background_reply(&background_reply_event(TurnId::new()), None, false)
+            .expect("first background append must not parse prior records");
+    }
+
+    #[test]
+    fn a_background_reply_retry_restores_the_ledger_in_file_order() {
+        for separated in [false, true] {
+            let (_directory, path, mut writer) = new_transcript();
+            let turn = TurnId::new();
+            writer.enter_turn(turn.clone());
+            writer
+                .append_message(&Message::user("First question.".into()))
+                .unwrap();
+            let event = background_reply_event(turn);
+            let note =
+                separated.then(|| Message::background_reply_context(Some("First question.")));
+            SessionWriter::fail_background_reply_after_write_once(&path);
+            assert!(
+                writer
+                    .append_background_reply(&event, note.as_deref(), false)
+                    .is_err()
+            );
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user("Later question.".into()))
+                .unwrap();
+            let later = writer.last_committed_message_id();
+
+            writer
+                .append_background_reply(&event, note.as_deref(), true)
+                .unwrap();
+            assert_eq!(
+                writer.last_committed_message_id(),
+                later,
+                "the later prompt is still the resume boundary"
+            );
+            let live = writer.conversation_records();
+            let reopened = SessionWriter::append_to_existing(path)
+                .unwrap()
+                .conversation_records();
+            assert_eq!(
+                live.iter()
+                    .map(|record| &record.item_id)
+                    .collect::<Vec<_>>(),
+                reopened
+                    .iter()
+                    .map(|record| &record.item_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "measures a durable landing on a 40 MiB transcript"]
+    fn measure_separated_background_reply_append() {
+        let (_directory, path, mut writer) = new_transcript();
+        let turn = TurnId::new();
+        writer.enter_turn(turn.clone());
+        writer
+            .append_message(&Message::user("First question.".into()))
+            .unwrap();
+        let padding = "sample transcript words ".repeat(2_500);
+        while fs::metadata(&path).unwrap().len() < 40 * 1024 * 1024 {
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user(padding.clone()))
+                .unwrap();
+        }
+        File::open(&path).unwrap().sync_all().unwrap();
+        let bytes = fs::metadata(&path).unwrap().len();
+        let event = background_reply_event(turn);
+        let note = Message::background_reply_context(Some("First question."));
+        let start = std::time::Instant::now();
+        writer
+            .append_background_reply(&event, Some(&note), false)
+            .unwrap();
+        eprintln!(
+            "separated reply append on {bytes} bytes took {:?}",
+            start.elapsed()
+        );
+        let transcript = read_transcript(&path).unwrap();
+        assert_eq!(
+            transcript.messages[transcript.messages.len() - 2].content_str(),
+            Some(note.as_str())
+        );
+        assert_eq!(
+            transcript.messages.last().unwrap().content_str(),
+            Some("Background answer.")
+        );
+    }
+
     #[test]
     fn completed_model_response_is_one_semantic_record_and_one_derived_ledger_entry() {
         let (_directory, path, writer) = new_transcript();
@@ -4229,6 +5390,42 @@ mod tests {
         );
     }
 
+    /// A saved prompt is redacted whole; what of it was typed still names
+    /// the same text, or, when a secret runs across a typed part's edge, is
+    /// not kept and the prompt comes back whole.
+    #[test]
+    fn redacting_a_prompt_keeps_what_was_typed_of_it() {
+        use orca_core::conversation::TypedParts;
+        let redacted = |content: &str, typed: TypedParts| {
+            let mut message = StoredMessage::from(
+                &Message::user(content.to_string()).with_typed_parts(Some(typed)),
+            );
+            redact_stored_message(&mut message);
+            match message {
+                StoredMessage::User { content, typed, .. } => (
+                    content.clone(),
+                    typed.map(|typed| typed.parts(&content).unwrap().join("|")),
+                ),
+                other => panic!("a user message: {other:?}"),
+            }
+        };
+        let typed = "check api_key=one";
+        let content = format!("{typed}\n\n<file path=\"a\">\ntoken: two\n</file>");
+        assert_eq!(
+            redacted(&content, TypedParts::one(0..typed.len())),
+            (
+                "check api_key=<redacted>\n\n<file path=\"a\">\ntoken: <redacted>\n</file>".into(),
+                Some("check api_key=<redacted>".into())
+            )
+        );
+        // The typed part ends inside the secret.
+        let (content, typed) = redacted("api_key=one two", TypedParts::one(0..9));
+        assert_eq!(
+            (content, typed),
+            (redact_sensitive_text("api_key=one two"), None)
+        );
+    }
+
     #[test]
     fn non_url_keyed_values_redact_the_entire_value_with_query_punctuation() {
         assert_eq!(
@@ -4410,6 +5607,8 @@ mod tests {
                 content: "valid".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4467,6 +5666,8 @@ mod tests {
                 content: "valid".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4497,6 +5698,8 @@ mod tests {
                 content: "complete without newline".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4517,6 +5720,8 @@ mod tests {
                 content: "valid prefix".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4547,6 +5752,8 @@ mod tests {
                 content: "valid prefix".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4584,6 +5791,8 @@ mod tests {
                 content: "compressed prefix".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -5081,6 +6290,7 @@ mod tests {
                     outcome: Outcome::Report,
                     run_session: None,
                     paused_after: None,
+                    external_read: None,
                 },
                 text: text.into(),
             };

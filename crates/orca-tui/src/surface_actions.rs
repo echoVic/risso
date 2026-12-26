@@ -240,7 +240,9 @@ impl TuiSurfaceActions {
         self.thread.discover_mention_catalog(roots)
     }
 
-    pub(crate) fn backtrack_last_user(&self) -> Result<Option<String>, String> {
+    pub(crate) fn backtrack_last_user(
+        &self,
+    ) -> Result<Option<orca_core::conversation::RestoredPrompt>, String> {
         self.thread
             .backtrack_last_user()
             .map_err(|error| error.to_string())
@@ -320,9 +322,11 @@ impl TuiSurfaceActions {
         crate::surface_client::resume_goal_and_run(&self.thread, prompt, control, event_tx)
     }
 
+    /// `typed` is what of `prompt` the person typed, when not all of it.
     pub(crate) fn resume_goal_and_run_multimodal(
         &self,
         prompt: String,
+        typed: Option<orca_core::conversation::TypedParts>,
         images: Vec<orca_core::conversation::ImageInput>,
         control: &TuiSurfaceTaskControl,
         event_tx: &mpsc::Sender<TuiEvent>,
@@ -330,6 +334,7 @@ impl TuiSurfaceActions {
         crate::surface_client::resume_goal_and_run_multimodal(
             &self.thread,
             prompt,
+            typed,
             images,
             control,
             event_tx,
@@ -418,17 +423,24 @@ impl TuiSurfaceActions {
         &self,
         approval_id: &str,
         approved: bool,
+        confirmed_mcp_definition_digest: Option<&str>,
         control: &TuiSurfaceTaskControl,
         event_tx: &mpsc::Sender<TuiEvent>,
-    ) -> Result<(String, SurfaceProjectionState), String> {
-        let (task_id, tasks) = crate::surface_client::resolve_background_approval(
+    ) -> Result<
+        (
+            crate::surface_client::BackgroundApprovalAnswer,
+            SurfaceProjectionState,
+        ),
+        String,
+    > {
+        crate::surface_client::resolve_background_approval(
             &self.thread,
             approval_id,
             approved,
+            confirmed_mcp_definition_digest,
             control,
             event_tx,
-        )?;
-        Ok((task_id, tasks))
+        )
     }
 
     pub(crate) fn launch_workflow(

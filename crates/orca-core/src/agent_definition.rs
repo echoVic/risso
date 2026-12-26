@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::config::folder_trust;
+use crate::config::{ReasoningEffort, folder_trust};
 use crate::model;
 use crate::subagent_types::SubagentType;
 
@@ -28,6 +28,8 @@ struct Frontmatter {
     tools: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present_string")]
     model: Option<String>,
+    #[serde(default, deserialize_with = "present_effort")]
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 fn ascii_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -46,6 +48,19 @@ fn yaml_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::
 
 fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     ascii_string(deserializer).map(Some)
+}
+
+fn present_effort<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReasoningEffort>, D::Error> {
+    match serde_yaml_ng::Value::deserialize(deserializer)? {
+        serde_yaml_ng::Value::String(value) if value == "low" => Ok(Some(ReasoningEffort::Low)),
+        serde_yaml_ng::Value::String(value) if value == "high" => Ok(Some(ReasoningEffort::High)),
+        serde_yaml_ng::Value::String(value) if value == "max" => Ok(Some(ReasoningEffort::Max)),
+        _ => Err(serde::de::Error::custom(
+            "reasoning_effort must be low, high or max",
+        )),
+    }
 }
 
 fn present_tools<'de, D: Deserializer<'de>>(
@@ -78,6 +93,13 @@ pub struct EffectiveAgentDefinition {
     pub system_prompt: String,
     pub allowed_tools: Vec<String>,
     pub model: Option<String>,
+    /// The effort the agent's file sets. Never written: v0.6.5 reads a
+    /// frozen definition with `deny_unknown_fields`, so a frozen effort is
+    /// saved beside the definition (the launch request's and the
+    /// continuation's `reasoning_effort`). Read for a definition a build
+    /// that saved it here wrote.
+    #[serde(default, skip_serializing)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl EffectiveAgentDefinition {
@@ -457,6 +479,7 @@ fn resolve(
                 .map(|name| canonical_tool_name(name).to_string())
                 .collect(),
             model: None,
+            reasoning_effort: None,
         }
     } else {
         resolve(parent_name, definitions, visiting)?
@@ -473,6 +496,9 @@ fn resolve(
     }
     if definition.header.model.is_some() {
         effective.model = definition.header.model.clone();
+    }
+    if definition.header.reasoning_effort.is_some() {
+        effective.reasoning_effort = definition.header.reasoning_effort;
     }
     effective.allowed_tools.sort();
     effective.allowed_tools.dedup();
@@ -535,6 +561,9 @@ mod tests {
             valid.replace("name: audit", "name: audit\ntools: null"),
             valid.replace("name: audit", "name: audit\nmodel: not-a-model"),
             valid.replace("name: audit", "name: audit\nmodel: null"),
+            valid.replace("name: audit", "name: audit\nreasoning_effort: medium"),
+            valid.replace("name: audit", "name: audit\nreasoning_effort: null"),
+            valid.replace("name: audit", "name: audit\nreasoning_effort: [low]"),
             valid.replace("description: Review source", "description: ''"),
             valid.replace("description: Review source", "description: 42"),
             valid.replace("Review source", "Review\u{1b} source"),
@@ -702,6 +731,127 @@ mod tests {
                 .ends_with("Parent policy.\n\nChild policy.")
         );
         assert!(catalog.agents["empty"].allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_reasoning_effort_names_the_accepted_values() {
+        for value in ["medium", "null", "[low]", "3"] {
+            let text = format!(
+                "---\nname: audit\ndescription: Review source\nreasoning_effort: {value}\n---\nInspect code.\n"
+            );
+            let error = parse_definition(&text, Path::new("audit.md"), &tools(), &[]).unwrap_err();
+            assert!(
+                error.contains("reasoning_effort must be low, high or max"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_is_read_from_frontmatter_and_inherited() {
+        use crate::config::ReasoningEffort;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let directory = home.path().join("agents");
+        write_agent(
+            &directory,
+            "parent.md",
+            "finder",
+            "reasoning_effort: low\n",
+            "Search quickly.",
+        );
+        write_agent(
+            &directory,
+            "child.md",
+            "deep-finder",
+            "extends: finder\nreasoning_effort: max\n",
+            "Think it through.",
+        );
+        write_agent(
+            &directory,
+            "inherit.md",
+            "quick-finder",
+            "extends: finder\n",
+            "Stay brief.",
+        );
+        write_agent(&directory, "plain.md", "plain", "", "No effort set.");
+        let catalog = AgentCatalog::discover_in(project.path(), Some(home.path()), &tools(), &[]);
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+
+        assert_eq!(
+            catalog.agents["finder"].reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            catalog.agents["deep-finder"].reasoning_effort,
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(
+            catalog.agents["quick-finder"].reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(catalog.agents["plain"].reasoning_effort, None);
+    }
+
+    #[test]
+    fn a_frozen_definition_without_effort_keeps_its_old_shape() {
+        // Frozen definitions are hashed into continuation records, so an agent
+        // that sets no effort must serialize exactly as it did before.
+        let old = serde_json::json!({
+            "name": "audit",
+            "description": "Review source",
+            "system_prompt": "Inspect code.",
+            "allowed_tools": ["read_file"],
+            "model": null
+        });
+        let definition: EffectiveAgentDefinition = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(definition.reasoning_effort, None);
+        assert_eq!(serde_json::to_value(&definition).unwrap(), old);
+    }
+
+    /// v0.6.5 reads a frozen definition with `deny_unknown_fields`, so the
+    /// effort an agent's file sets is never written into one; a definition
+    /// a build of this branch wrote with it still reads here.
+    #[test]
+    fn a_definition_reads_an_effort_but_never_writes_one() {
+        use crate::config::ReasoningEffort;
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct EarlierDefinition {
+            name: String,
+            description: String,
+            system_prompt: String,
+            allowed_tools: Vec<String>,
+            model: Option<String>,
+        }
+
+        let definition = EffectiveAgentDefinition {
+            name: "audit".into(),
+            description: "Review source".into(),
+            system_prompt: "Inspect code.".into(),
+            allowed_tools: vec!["read_file".into()],
+            model: None,
+            reasoning_effort: Some(ReasoningEffort::High),
+        };
+        let value = serde_json::to_value(&definition).unwrap();
+        assert!(value.get("reasoning_effort").is_none(), "{value}");
+        serde_json::from_value::<EarlierDefinition>(value).expect("v0.6.5 reads it");
+
+        let written_by_this_branch = serde_json::json!({
+            "name": "audit",
+            "description": "Review source",
+            "system_prompt": "Inspect code.",
+            "allowed_tools": ["read_file"],
+            "model": null,
+            "reasoning_effort": "high"
+        });
+        assert_eq!(
+            serde_json::from_value::<EffectiveAgentDefinition>(written_by_this_branch).unwrap(),
+            definition
+        );
     }
 
     #[test]

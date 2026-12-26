@@ -215,6 +215,15 @@ fn run_call(
         Some(warning) => format!("{warning}\n{text}"),
         None => text,
     };
+    // What the screen shows (app and window titles, text, screenshots) is
+    // someone else's content; the warning before it is Risso's.
+    let from_screen = |result: ToolResult, text: &str| {
+        let start = warning.as_ref().map_or(0, |warning| warning.len() + 1);
+        result.with_external_span(
+            orca_core::external_content::ExternalSource::new("computer", Some(app)),
+            start..text.len(),
+        )
+    };
     let reply = match reply {
         Ok(reply) => reply,
         Err(error) if cancel.is_cancelled() => {
@@ -252,14 +261,22 @@ fn run_call(
                 );
             }
             let mut message = error.message;
-            if matches!(error.kind, ErrorKind::AppAmbiguous | ErrorKind::AppNotFound) {
+            let lists_apps = matches!(error.kind, ErrorKind::AppAmbiguous | ErrorKind::AppNotFound)
+                && !error.candidates.is_empty();
+            if lists_apps {
                 for app in &error.candidates {
                     message.push('\n');
                     message.push_str(&app_line(app));
                     append_windows(&mut message, app, &service, &turn_windows);
                 }
             }
-            return ToolResult::failed(request, noted(message), None);
+            let message = noted(message);
+            let failed = ToolResult::failed(request, message.clone(), None);
+            return if lists_apps {
+                from_screen(failed, &message)
+            } else {
+                failed
+            };
         }
     };
     let mut images = Vec::new();
@@ -339,7 +356,11 @@ fn run_call(
             );
         }
     };
-    ToolResult::completed(request, noted(output), false).with_images(images)
+    let output = noted(output);
+    from_screen(
+        ToolResult::completed(request, output.clone(), false).with_images(images),
+        &output,
+    )
 }
 
 fn app_line(app: &AppInfo) -> String {
@@ -1608,6 +1629,111 @@ mod tests {
             Some(1),
             14
         ));
+    }
+
+    #[test]
+    fn what_the_screen_shows_is_external_and_a_refusal_is_not() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let run = |request: &ToolRequest| {
+            execute(
+                request,
+                &flash_config(),
+                0,
+                RuntimeExtensionStores::new(&thread_store, &turn_store),
+                Path::new("/"),
+                &CancelToken::new(),
+            )
+        };
+        let label = |result: &ToolResult| {
+            result
+                .external
+                .as_ref()
+                .map(|source| source.label().to_string())
+        };
+
+        let observed = run(&observe_request("com.apple.TextEdit"));
+        assert_eq!(observed.status, ToolStatus::Completed);
+        assert_eq!(
+            label(&observed).as_deref(),
+            Some("computer com.apple.TextEdit")
+        );
+        let apps = run(&request(json!({"action":"list_apps"}), None));
+        assert_eq!(apps.status, ToolStatus::Completed);
+        assert_eq!(label(&apps).as_deref(), Some("computer"));
+        let refused = run(&request(
+            json!({"action":"observe", "app":"TextEdit"}),
+            None,
+        ));
+        assert_eq!(refused.status, ToolStatus::Failed);
+        assert_eq!(label(&refused), None);
+    }
+
+    #[test]
+    fn risso_s_warning_stays_outside_the_mark_and_listed_apps_are_marked() {
+        use crate::agent_common::format_tool_result_for_model;
+        use orca_core::external_content::unmark;
+        let launcher = FakeLauncher::new(FakeDesktop::with_app("com.apple.finder", "Finder"));
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let service = thread_store.get::<ComputerUseService>().unwrap();
+        let call = request(json!({"action":"observe", "app":"Finder"}), None);
+        let mut invocation = crate::tool_invocation::ToolInvocation {
+            requested: call.clone(),
+            effective: call,
+            action: Some(ActionKind::Computer),
+            approval_preview: None,
+        };
+        crate::computer_use::prepare::prepare_invocation(
+            &mut invocation,
+            &flash_config(),
+            &service,
+        )
+        .unwrap();
+        let observed = execute(
+            &invocation.effective,
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(observed.status, ToolStatus::Completed);
+        let read = format_tool_result_for_model(&observed);
+        assert!(
+            read.starts_with("warning: Finder can read and write any file\n<external-data id=\""),
+            "{read}"
+        );
+        assert_eq!(unmark(&read), observed.output.unwrap());
+
+        // Two apps share the name: the failure lists them, with their windows.
+        let launcher = FakeLauncher::new(FakeDesktop::with_two_apps_named("Code"));
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let ambiguous = execute(
+            &request(json!({"action":"launch_app", "app":"Code"}), Some("Code")),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(ambiguous.status, ToolStatus::Failed);
+        assert_eq!(
+            ambiguous.external.as_ref().map(|source| source.label()),
+            Some("computer Code")
+        );
+        let read = format_tool_result_for_model(&ambiguous);
+        assert!(
+            read.starts_with("ERROR: <external-data id=\"")
+                && read.contains("com.todesktop.230313mzl4w4u92"),
+            "{read}"
+        );
+        assert_eq!(
+            unmark(&read),
+            format!("ERROR: {}", ambiguous.error.as_deref().unwrap())
+        );
     }
 
     #[test]

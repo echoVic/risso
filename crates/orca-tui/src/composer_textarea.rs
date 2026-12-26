@@ -1,6 +1,8 @@
 use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea};
 use unicode_segmentation::UnicodeSegmentation;
 
+use orca_runtime::mentions::{MentionBindings, normalize_line_breaks};
+
 use crate::theme::Theme;
 use crate::vim::VimState;
 
@@ -21,19 +23,16 @@ pub(crate) fn make_textarea_with_text<'a>(
     make_textarea_with_text_at_cursor(text, text.len(), vim_state, theme)
 }
 
+/// The input holding `text` as it is, but for its line breaks: `\r\n` and a
+/// lone `\r` become `\n`, as `MentionBindings::normalize_line_breaks` makes
+/// them in the bindings, so that the text the person sees is the text the
+/// bindings are for. The cursor, a byte in `text`, moves along.
 pub(crate) fn make_textarea_with_text_at_cursor<'a>(
     text: &str,
     cursor: usize,
     vim_state: &VimState,
     theme: &Theme,
 ) -> TextArea<'a> {
-    let lines: Vec<String> = if text.is_empty() {
-        vec![String::new()]
-    } else {
-        text.lines().map(str::to_string).collect()
-    };
-    let mut textarea = TextArea::from(lines);
-    configure_textarea(&mut textarea, vim_state, theme);
     let cursor = cursor.min(text.len());
     let cursor = if text.is_char_boundary(cursor) {
         cursor
@@ -43,30 +42,59 @@ pub(crate) fn make_textarea_with_text_at_cursor<'a>(
             .find(|index| text.is_char_boundary(*index))
             .unwrap_or(0)
     };
-    let before_cursor = &text[..cursor];
+    // A `\r\n` the cursor is inside of becomes one `\n` the cursor is before.
+    let cursor_in_pair =
+        cursor > 0 && text.as_bytes()[cursor - 1] == b'\r' && text[cursor..].starts_with('\n');
+    let before_cursor = normalize_line_breaks(&text[..cursor - usize::from(cursor_in_pair)]);
+    let text = normalize_line_breaks(text);
+    let mut textarea = TextArea::from(text.split('\n'));
+    configure_textarea(&mut textarea, vim_state, theme);
+    let before_cursor = before_cursor.as_str();
     let row = before_cursor.bytes().filter(|byte| *byte == b'\n').count();
     let column = before_cursor
         .rsplit_once('\n')
         .map_or(before_cursor, |(_, line)| line)
         .chars()
         .count();
-    textarea.move_cursor(CursorMove::Jump(
-        row.min(u16::MAX as usize) as u16,
-        column.min(u16::MAX as usize) as u16,
-    ));
+    place_cursor(&mut textarea, row, column);
     textarea
 }
 
-pub(crate) fn make_textarea_with_returned_text<'a>(
+/// Puts the cursor at `column` of line `row`. `CursorMove::Jump` holds no
+/// more than a u16 of either: the end of the text and of a line are reached
+/// without it.
+pub(crate) fn place_cursor(textarea: &mut TextArea<'_>, row: usize, column: usize) {
+    let last_row = textarea.lines().len() - 1;
+    let row = row.min(last_row);
+    let at_line_end = column >= textarea.lines()[row].chars().count();
+    let clamped = |at: usize| u16::try_from(at).unwrap_or(u16::MAX);
+    if row == last_row && row > usize::from(u16::MAX) {
+        textarea.move_cursor(CursorMove::Bottom);
+    } else {
+        textarea.move_cursor(CursorMove::Jump(clamped(row), clamped(column)));
+    }
+    if at_line_end {
+        textarea.move_cursor(CursorMove::End);
+    }
+}
+
+/// The input for `text` and the bindings for it, made together: the one way
+/// text with bindings comes back to the composer, so that the two can never
+/// be for different texts. Bindings made for another text are read against
+/// `text` as a change Risso made, not the person (what it cannot place stays
+/// untyped); then both hold the text with its line breaks as `\n`. The cursor
+/// is at the end.
+pub(crate) fn make_composer_with_bindings<'a>(
     text: &str,
+    bindings: &mut MentionBindings,
     vim_state: &VimState,
     theme: &Theme,
 ) -> TextArea<'a> {
-    let mut textarea = TextArea::from(text.split('\n'));
-    configure_textarea(&mut textarea, vim_state, theme);
-    textarea.move_cursor(CursorMove::Bottom);
-    textarea.move_cursor(CursorMove::End);
-    textarea
+    if bindings.text() != text {
+        bindings.reconcile(text);
+    }
+    bindings.normalize_line_breaks();
+    make_textarea_with_text(bindings.text(), vim_state, theme)
 }
 
 const COMPOSER_PLACEHOLDER: &str = "Message Risso…  / commands · @ files · $ skills";
@@ -94,18 +122,40 @@ pub(crate) fn textarea_text(textarea: &TextArea) -> String {
 
 pub(crate) fn textarea_cursor_byte_index(textarea: &TextArea) -> usize {
     let DataCursor(row, column) = textarea.cursor();
-    let mut cursor = 0usize;
-    for (index, line) in textarea.lines().iter().enumerate() {
-        if index == row {
-            cursor += line
+    byte_index(textarea.lines(), row, column)
+}
+
+/// Where the selection is in the text, in bytes, when there is one.
+/// What text put in the input replaces: the selection, or the empty range at
+/// the cursor.
+pub(crate) fn textarea_typing_range(textarea: &TextArea) -> std::ops::Range<usize> {
+    textarea_selection_byte_range(textarea).unwrap_or_else(|| {
+        let cursor = textarea_cursor_byte_index(textarea);
+        cursor..cursor
+    })
+}
+
+pub(crate) fn textarea_selection_byte_range(textarea: &TextArea) -> Option<std::ops::Range<usize>> {
+    let ((start_row, start_column), (end_row, end_column)) = textarea.selection_range()?;
+    let lines = textarea.lines();
+    Some(byte_index(lines, start_row, start_column)..byte_index(lines, end_row, end_column))
+}
+
+/// The byte in the text, its lines joined with `\n`, of the character at
+/// `column` of line `row`.
+fn byte_index(lines: &[String], row: usize, column: usize) -> usize {
+    let mut index = 0usize;
+    for (at, line) in lines.iter().enumerate() {
+        if at == row {
+            index += line
                 .char_indices()
                 .nth(column)
                 .map_or(line.len(), |(offset, _)| offset);
-            return cursor;
+            return index;
         }
-        cursor += line.len() + 1;
+        index += line.len() + 1;
     }
-    cursor
+    index
 }
 
 /// `TextArea::input` for the composer. Left, Right, Up and Down, and their
@@ -308,9 +358,10 @@ pub(crate) fn expand_pending_pastes_with_bindings(
 
     let mut expanded = visible_text.to_string();
     bindings.reconcile(&expanded);
+    // Each paste is its own edit, at the place it is known to be.
     for (start, end, actual) in replacements.into_iter().rev() {
         expanded.replace_range(start..end, actual);
-        bindings.reconcile(&expanded);
+        bindings.replace_range(start..end, actual);
     }
     expanded
 }
@@ -467,6 +518,46 @@ mod tests {
         );
     }
 
+    /// The input holds the text it is given as it is, but for its line
+    /// breaks, which it keeps as `\n` only: what bindings are made for, and
+    /// what the person sees, are the same text. A tab, a control character,
+    /// NUL, U+2028 and U+2029 stay; a last line break stays; `\r\n` and a lone
+    /// `\r` become `\n`.
+    #[test]
+    fn the_input_holds_the_text_it_is_given_with_line_breaks_as_newlines() {
+        let vim = VimState::new(false);
+        let theme = Theme::named(ThemeName::Dark);
+        for (given, held) in [
+            ("a tab\there", "a tab\there"),
+            (
+                "a bell\u{7}, an escape\u{1b}[0m, a NUL\0",
+                "a bell\u{7}, an escape\u{1b}[0m, a NUL\0",
+            ),
+            (
+                "line\u{2028}and paragraph\u{2029}seps",
+                "line\u{2028}and paragraph\u{2029}seps",
+            ),
+            ("a last line break\n", "a last line break\n"),
+            ("two at the end\n\n", "two at the end\n\n"),
+            ("crlf\r\nlines\r\n", "crlf\nlines\n"),
+            ("a lone\rreturn\r", "a lone\nreturn\n"),
+            ("\r\r\n\n", "\n\n\n"),
+            ("", ""),
+        ] {
+            let textarea = make_textarea_with_text(given, &vim, &theme);
+            assert_eq!(textarea_text(&textarea), held, "given {given:?}");
+            assert_eq!(
+                textarea_cursor_byte_index(&textarea),
+                held.len(),
+                "given {given:?}"
+            );
+        }
+        // A cursor given in the text as it came stays before what it was
+        // before.
+        let textarea = make_textarea_with_text_at_cursor("ab\r\ncd", 5, &vim, &theme);
+        assert_eq!(textarea_cursor_byte_index(&textarea), "ab\nc".len());
+    }
+
     #[test]
     fn cursor_byte_index_tracks_unicode_and_multiple_lines() {
         let mut textarea = make_textarea_with_text_at_cursor(
@@ -482,5 +573,21 @@ mod tests {
             textarea_cursor_byte_index(&textarea),
             "first\n你好吗 @src".len()
         );
+    }
+
+    /// The cursor goes to the end of a text of any length, a line or a
+    /// number of lines past what a `CursorMove::Jump` holds included.
+    #[test]
+    fn the_cursor_goes_to_the_end_of_a_very_long_text() {
+        let vim = VimState::new(false);
+        let theme = Theme::named(ThemeName::Dark);
+        for text in [
+            "x".repeat(70_000),
+            "x\n".repeat(70_000),
+            format!("{}{}", "x\n".repeat(70_000), "y".repeat(70_000)),
+        ] {
+            let textarea = make_textarea_with_text_at_cursor(&text, text.len(), &vim, &theme);
+            assert_eq!(textarea_cursor_byte_index(&textarea), text.len());
+        }
     }
 }

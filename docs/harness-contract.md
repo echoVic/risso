@@ -243,7 +243,7 @@ that client's request path. Payload:
 {"session_id":"...","target_message_id":"item_...","ordinal":12,
  "mode":"both","dry_run":false,
  "files":{"changed":3,"deleted":1,"unchanged":5,
-          "skipped":[{"path":"a.bin","reason":"blob_missing"}]},
+          "skipped":[{"path":"a.bin","reason":"blob_unreadable: ..."}]},
  "conversation":{"kind":"truncate","kept_messages":12},
  "rewind_id":"rw_...","duration_ms":41}
 ```
@@ -389,10 +389,11 @@ value wins when set, even if it is empty. A configuration error falls back to th
 documented defaults.
 
 A `session.snapshot` record carries the turn's user message id
-(`at_message_id`), its `ordinal` among rewindable user messages, the canonical
-workspace `root`, and a `files` map whose `pre` entry is the state before the
-first write of that turn (`null` = the file did not exist, so a rewind deletes
-it) and `post_sha256` the digest after the last successful write:
+(`at_message_id`), its `ordinal` among rewindable user messages (for display
+only: the numbers start again after `Esc`, `/rewind` or a compaction), the
+canonical workspace `root`, and a `files` map whose `pre` entry is the state
+before the first write of that turn (`null` = the file did not exist, so a
+rewind deletes it) and `post_sha256` the digest after the last successful write:
 
 ```json
 {"type":"session.snapshot","schema_version":1,"snapshot_id":"snap_...",
@@ -422,20 +423,57 @@ rewind appends a `session.rewind` record that the transcript loader folds in:
  "recorded_at":"..."}
 ```
 
+The loader places the record at the user message `at_message_id` names, also
+when that message is from before a compaction or in a conversation an earlier
+rewind replaced; its counts are used only when it names no message, and a
+record that names a message the conversation never held is skipped with a
+warning. A summary at a message from before a compaction still in effect is
+refused with `InvalidInput`: it would bring back the conversation from before
+the compaction and lose the turns sent after it. "Summarize up to" gives the
+summarizer the compaction's summary before the messages it replaces.
+
+In a running conversation, the runtime then removes the items of the removed
+turns from the conversation's surface, so the terminal UI, a switch back to the
+conversation and a resume show the kept conversation. The view shows first the
+saved messages no surface item stands for, such as the turns a fork took over,
+found by the turn each message was saved in. They are read as saved up to the
+first message the surface shows, so a later summary or `/compact` does not take
+them off the view, and text Risso pinned there for the model, such as a
+remembered note or a child agent's instructions, is not shown as a message. A
+removal that cannot be saved after its tries ends the operation failed; the next
+turn goes on, and the items go at the next rewind or the next open. If the end
+of that operation cannot be saved either, the runtime tries it again about every
+100 ms and refuses a new turn with `RuntimeUnavailable` until it is saved; a
+shutdown tries it a few times, then leaves it to the next open, which ends it.
+The same holds for the removal an open makes. After `risso rewind`, which runs
+outside the conversation, the removal happens the next time the conversation is
+opened.
+
+In a running conversation, a conversation rewind, a summary and `Esc` change
+nothing while a turn they would change runs or waits in the background, and
+fail with `a turn it would take back still runs in the background. Wait for it
+to end, or stop it.` A rewind of files only is not held back. Only an operation
+with a prompt of its own in the conversation holds them back (a user turn, a
+goal run, the turn that hands a finished workflow's result to the model); a
+standalone workflow, a manual compaction and a backtrack do not.
+
 Rewind never changes recorded token usage or budget history, and it keeps the
 same session id. A file restore is refused when the workspace moved: the
 session metadata's `cwd` and the target snapshot's `root` are compared after
 canonicalization, and a mismatch returns an `InvalidInput` error (the session
 workspace vs. the checkpoint workspace) instead of writing pre-images into a
 different tree. The CLI refuses to overwrite files whose current contents were
-changed outside tracked tool writes unless `--force` is passed; the TUI asks
-for explicit confirmation instead. A session keeps its most recent
-`max_checkpoints` (default 100) checkpoints; evicting older ones appends a
-`session.snapshot_retention` watermark, after which their records stay in the
-transcript for audit but only their conversation rewind remains available
-(`snapshot_evicted`). Eviction also garbage-collects, best effort, the
-pre-image blobs that only evicted snapshots referenced; a failure is logged and
-never fails the turn. An interrupted file restore leaves a journal behind: the
+changed outside tracked tool writes unless `--force` is passed; the TUI asks for
+explicit confirmation instead. Files are restored from the target message's own
+checkpoint and the ones saved after it, in the order they were saved. A session
+keeps the `max_checkpoints` (default 100) checkpoints saved last; evicting the
+ones saved before appends a `session.snapshot_retention` record whose
+`evicted_snapshots` counts them, in the order they were saved (it also writes
+`evicted_through_ordinal`, which earlier versions read). Their records stay in
+the transcript for audit but only their conversation rewind remains available
+(`snapshot_evicted`). Eviction also garbage-collects, best effort, the pre-image
+blobs that only evicted snapshots referenced; a failure is logged and never
+fails the turn. An interrupted file restore leaves a journal behind: the
 next rewind reports `pending_rewind_recovery` and
 `risso rewind --rollback OP_ID` restores the workspace to its pre-restore
 state. `risso rewind --prune` still garbage-collects on demand.

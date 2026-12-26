@@ -378,8 +378,11 @@ impl RendererRuntimeEventOwner {
         }
         let text = textarea_text(textarea);
         let cursor = textarea_cursor_byte_index(textarea);
+        // The person's edits were read at their cursor as their keys came: a
+        // change left now is none of theirs, and what it puts inside untyped
+        // text stays untyped.
         state.mention_bindings.reconcile(&text);
-        state.atomic_skill_tokens.reconcile(&text);
+        state.atomic_skill_tokens.reconcile_at(&text, cursor);
         state.composer_images.reconcile(&text);
         self.mention_search
             .sync_at_cursor(&text, cursor, mention_enabled, state, now);

@@ -16,6 +16,7 @@ use orca_runtime::surface::{
     RuntimeSurfaceThreadHandle, SurfaceOperationId, SurfaceReadError, SurfaceReadErrorCode,
     SurfaceReadResult, SurfaceReadRevision, TaskTranscriptSnapshot,
 };
+use orca_runtime::workflow_notice::WorkflowResultNotice;
 
 use crate::clipboard_image::ImagePasteRequest;
 use crate::composer_images::ComposerImageAttachment;
@@ -66,7 +67,9 @@ impl From<String> for GoalDraft {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWorkflowNotification {
     pub id: String,
-    pub prompt: String,
+    /// The result, which the runtime delivers to the conversation as a
+    /// notice, not as a prompt.
+    pub notice: WorkflowResultNotice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -492,6 +495,16 @@ pub enum TuiEvent {
     },
     #[doc(hidden)]
     SurfaceProjectionSynced(Box<crate::surface_projection::SurfaceProjectionState>),
+    #[doc(hidden)]
+    BackgroundReplyLanded(Box<crate::surface_projection::BackgroundReply>),
+    #[doc(hidden)]
+    BackgroundReplyHandoff(orca_runtime::surface::SurfaceOperationId),
+    #[doc(hidden)]
+    BackgroundReplyDiscarded(orca_runtime::surface::SurfaceOperationId),
+    #[doc(hidden)]
+    BackgroundTurnDiagnostic(Box<crate::surface_projection::BackgroundTurnDiagnostic>),
+    #[doc(hidden)]
+    BackgroundReplySnapshot(orca_runtime::surface::SurfaceCursor),
     TurnStarted {
         turn: u32,
         task: Option<TuiTaskLifecycle>,
@@ -591,6 +604,10 @@ pub enum TuiEvent {
         diff: Option<String>,
         kind: Option<String>,
     },
+    /// Calls whose turn ended before they did, as the runtime's record has
+    /// them: the row of each that still runs ends as the call did. A call
+    /// with no row gets none.
+    CallsEndedWithTheirTurn(Vec<crate::surface_projection::CallEndedWithItsTurn>),
     PlanUpdated {
         explanation: Option<String>,
         plan: Vec<PlanItem>,
@@ -622,7 +639,7 @@ pub enum TuiEvent {
     },
     WorkflowNotification {
         id: String,
-        prompt: String,
+        notice: WorkflowResultNotice,
         status: String,
         summary: String,
     },
@@ -631,6 +648,11 @@ pub enum TuiEvent {
         tool: String,
         target: Option<String>,
         preview: Option<String>,
+        /// The runtime says this call is to an MCP tool whose definition
+        /// changed since the person last confirmed it. Only the person may
+        /// answer it: no session "always allow" does, whatever the MCP
+        /// catalog says yet.
+        mcp_definition_changed: bool,
     },
     SurfaceRequestSettled(String),
     OperationReleased,
@@ -660,6 +682,14 @@ pub enum TuiEvent {
         label: String,
     },
     ConversationReprojected {
+        agent_lines: crate::subagent_lines::AnnouncedAgentLines,
+        messages: Vec<ChatMessage>,
+        plan: Option<(Option<String>, Vec<PlanItem>)>,
+    },
+    /// The conversation a rewind or Esc kept, read again from the surface
+    /// after the runtime removed the turns it cut.
+    ConversationRewound {
+        cursor: orca_runtime::surface::SurfaceCursor,
         agent_lines: crate::subagent_lines::AnnouncedAgentLines,
         messages: Vec<ChatMessage>,
         plan: Option<(Option<String>, Vec<PlanItem>)>,
@@ -721,6 +751,11 @@ pub enum TuiEvent {
     BackgroundApprovalNeeded {
         call_id: Option<String>,
         tool: Option<String>,
+    },
+    /// Letting the parked call `call_id` go on, as the mode does, failed:
+    /// the call waits for the person.
+    BackgroundReleaseFailed {
+        call_id: String,
     },
     MentionSearchDirty {
         generation: orca_file_search::SessionGeneration,
@@ -855,6 +890,12 @@ pub enum TuiEvent {
     GoalStatus(Option<orca_core::goal_types::ThreadGoal>),
     Backtracked {
         prompt: String,
+        /// The conversation has no surface to read again, as with history
+        /// off: its only view is cut where the person's last message began.
+        cut_in_view: bool,
+        /// The person typed none of `prompt`: it goes back to the composer
+        /// marked so, and sent again, invokes nothing.
+        untyped: bool,
     },
     NothingToBacktrack,
     /// The rewindable checkpoints of the conversation in view, listed when
@@ -881,6 +922,12 @@ pub enum TuiEvent {
     /// catalog names `server` is over, however it went.
     McpActionFinished {
         server: String,
+    },
+    /// The person accepted, in `/mcp`, the definition `digest` of the
+    /// changed MCP tool `tool` (`mcp__<server>__<tool>`): it is trusted now.
+    McpToolDefinitionAccepted {
+        tool: String,
+        digest: String,
     },
     /// The login `/mcp` runs for the MCP server the catalog names `server`
     /// asked the browser to open `url`, which the panel shows for a user who
@@ -1146,6 +1193,16 @@ pub struct ScheduleRunRequest {
     pub(crate) run_id: String,
 }
 
+/// Where the "always allow" rule chosen with an answer to an approval was
+/// kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptApprovalRule {
+    /// In the session's allowlist.
+    ForTheSession,
+    /// In the session's allowlist, and saved to the user config.
+    InTheConfig,
+}
+
 #[derive(Debug, Clone)]
 pub enum UserAction {
     OpenToolImages {
@@ -1264,6 +1321,15 @@ pub enum UserAction {
     ResolveBackgroundApproval {
         id: String,
         approved: bool,
+        /// On an approval, the digest of the changed MCP tool definition
+        /// whose change the card showed, which the approval confirms.
+        confirmed_mcp_definition_digest: Option<String>,
+        /// The "always allow" rule the person chose with the answer, which
+        /// the TUI kept as they chose it, whatever becomes of the answer.
+        kept_rule: Option<KeptApprovalRule>,
+        /// The approval mode let the call go on, not a person, and a line
+        /// said so already.
+        by_the_mode: bool,
     },
     StopTask {
         task_id: String,
@@ -1336,6 +1402,14 @@ pub enum UserAction {
     /// config name, then reconnect it.
     McpLogout {
         server: String,
+    },
+    /// `a` in `/mcp`'s tools tab, confirmed: trust the new definition of
+    /// the MCP tool named `tool` (`mcp__<server>__<tool>`), which changed
+    /// since the person last confirmed it. `digest` names the definition
+    /// they were shown; one that changed again since is not trusted.
+    McpAcceptToolDefinition {
+        tool: String,
+        digest: String,
     },
     /// `/mcp__{server}__{prompt} args…` in the conversation `attachment`:
     /// have the MCP server the catalog names `server` expand its prompt

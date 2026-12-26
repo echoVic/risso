@@ -1,8 +1,8 @@
 use std::io;
 
-use orca_core::conversation::{Conversation, Message};
+use orca_core::conversation::{Conversation, Message, UserOrigin};
 
-use crate::lifecycle::RuntimeTurnContext;
+use crate::lifecycle::{RuntimeTurnContext, SteerInput};
 use crate::thread_store::SessionWriter;
 
 pub(crate) struct RuntimeSteerStep;
@@ -24,11 +24,12 @@ impl RuntimeSteerStep {
         };
 
         let mut injected = 0;
-        while steer_handle.consume_next(|text| {
-            let message = Message::user(text.to_owned());
+        while steer_handle.consume_next(|steer| {
+            let message = Message::user(steer.text.clone()).with_user_origin(UserOrigin::Steer);
             if let Some(writer) = input.history_writer.as_deref_mut() {
-                writer.append_message(&message)?;
+                append_steer(writer, steer, &message)?;
             }
+            note_steered_resources(input.conversation, &steer.text);
             input.conversation.messages.push(message);
             input.conversation.note_provider_turn_steer();
             Ok(())
@@ -37,6 +38,25 @@ impl RuntimeSteerStep {
         }
         Ok(injected)
     }
+}
+
+pub(crate) fn append_steer(
+    writer: &mut SessionWriter,
+    steer: &SteerInput,
+    message: &Message,
+) -> io::Result<()> {
+    if let Some((id, turn)) = &steer.item {
+        writer.append_identified_message(id.clone(), turn.clone(), message)
+    } else {
+        writer.append_message(message)
+    }
+}
+
+/// Counts an MCP resource marked in a message a person gave while a turn ran
+/// as read by that turn, as a reload counts it: a queued prompt, stored with
+/// its mentions expanded, can be sent as such a message.
+pub(crate) fn note_steered_resources(conversation: &mut Conversation, text: &str) {
+    conversation.note_external_reads(&crate::mentions::mentioned_resource_reads(text));
 }
 
 #[cfg(test)]
@@ -50,9 +70,10 @@ mod tests {
         use crate::runtime_surface::SurfaceItemId;
         let handle = ThreadSteerHandle::default();
         let input = SurfaceItemId::new();
+        let turn = orca_core::thread_identity::TurnId::new();
         assert!(
             handle
-                .commit_steer(input.clone(), "same text".into(), || {
+                .commit_steer(input.clone(), turn.clone(), "same text".into(), || {
                     assert!(!handle.has_pending());
                     Err(io::Error::other("steer commit failed"))
                 })
@@ -61,7 +82,7 @@ mod tests {
         assert!(!handle.has_pending());
         assert!(
             handle
-                .commit_steer(input, "same text".into(), || {
+                .commit_steer(input, turn, "same text".into(), || {
                     assert!(!handle.has_pending());
                     Ok(())
                 })

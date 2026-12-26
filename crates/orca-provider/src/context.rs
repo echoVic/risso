@@ -426,6 +426,19 @@ impl ContextConfig {
         config
     }
 
+    /// The context settings for the model `selection` sends the main
+    /// conversation to (`deepseek-flash` for `auto`): that model's
+    /// `[models."<name>"]` values, then `runtime`'s, then the built-in
+    /// defaults.
+    pub fn for_selection(
+        selection: &orca_core::model::ModelSelection,
+        runtime: &ModelRuntimeConfig,
+        effort: ReasoningEffort,
+    ) -> Self {
+        let model = selection.routed_model();
+        Self::for_model_with_runtime(Some(model), &selection.runtime_for(model, runtime), effort)
+    }
+
     /// Reply tokens one request can reserve once its prompt measures
     /// `prompt_tokens`: the reply reservation, trimmed to the room the window
     /// has left. `None` when not even a minimal reply fits; the request has
@@ -1734,8 +1747,8 @@ fn leading_system_count(messages: &[Message]) -> usize {
 
 /// Compaction works on units: a user message that opens a turn, or an
 /// assistant message together with the tool results that answer it. System
-/// notices and image-analysis messages ride with the unit before them, so a
-/// cut never separates a tool call from its result.
+/// notices and image-analysis messages ride with the unit before them. The
+/// context line of a background reply rides with its assistant message.
 struct CompactionUnit {
     range: std::ops::Range<usize>,
     opens_turn: bool,
@@ -1743,11 +1756,18 @@ struct CompactionUnit {
 
 fn compaction_units(messages: &[Message]) -> Vec<CompactionUnit> {
     let mut units: Vec<CompactionUnit> = Vec::new();
-    for (index, message) in messages
-        .iter()
-        .enumerate()
-        .skip(leading_system_count(messages))
-    {
+    let mut index = leading_system_count(messages);
+    while let Some(message) = messages.get(index) {
+        if message.background_reply_prompt().is_some()
+            && matches!(messages.get(index + 1), Some(Message::Assistant { .. }))
+        {
+            units.push(CompactionUnit {
+                range: index..index + 2,
+                opens_turn: false,
+            });
+            index += 2;
+            continue;
+        }
         let opens_turn = matches!(message, Message::User { content, images, .. }
             if !images.is_empty() || !orca_core::conversation::is_internal_image_analysis(content));
         if units.is_empty() || opens_turn || matches!(message, Message::Assistant { .. }) {
@@ -1758,6 +1778,7 @@ fn compaction_units(messages: &[Message]) -> Vec<CompactionUnit> {
         } else if let Some(unit) = units.last_mut() {
             unit.range.end = index + 1;
         }
+        index += 1;
     }
     units
 }
@@ -2363,6 +2384,8 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                 content,
                 images,
                 pinned,
+                origin,
+                typed,
             } => {
                 let mut summary_content = content.clone();
                 if !images.is_empty() {
@@ -2379,6 +2402,8 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                     content: rendered,
                     images: Vec::new(),
                     pinned: *pinned,
+                    origin: *origin,
+                    typed: if compacted { None } else { typed.clone() },
                 }
             }
             Message::Assistant {
@@ -3774,6 +3799,59 @@ mod tests {
     }
 
     #[test]
+    fn context_config_follows_the_model_the_selection_routes_to() {
+        use orca_core::model::{ModelDefinition, ModelSelection};
+        let models = std::collections::BTreeMap::from([
+            (
+                "small-model".to_string(),
+                ModelDefinition {
+                    context_window: Some(128_000),
+                    max_output_tokens: Some(20_000),
+                    ..ModelDefinition::default()
+                },
+            ),
+            (
+                orca_core::model::FLASH_MODEL.to_string(),
+                ModelDefinition {
+                    context_window: Some(500_000),
+                    ..ModelDefinition::default()
+                },
+            ),
+        ]);
+        let small = ModelSelection::parse_with_models(Some("small-model".to_string()), models)
+            .expect("selection");
+        let global = ModelRuntimeConfig {
+            context_window: Some(200_000),
+            ..ModelRuntimeConfig::default()
+        };
+        let config = |selection: &ModelSelection, runtime: &ModelRuntimeConfig| {
+            ContextConfig::for_selection(selection, runtime, ReasoningEffort::Max)
+        };
+
+        let on_small = config(&small, &global);
+        assert_eq!(on_small.max_tokens, 128_000);
+        assert_eq!(on_small.reserved_for_response, 20_000);
+        // 0.9 x 128_000 - 20_000.
+        assert_eq!(on_small.effective_limit(), 95_200);
+
+        // Switching models moves the window: a model without its own value
+        // takes the global one, then the built-in default.
+        let other = small
+            .with_value(Some("vendor/other".to_string()))
+            .expect("other model");
+        assert_eq!(config(&other, &global).max_tokens, 200_000);
+        assert_eq!(
+            config(&other, &ModelRuntimeConfig::default()).max_tokens,
+            1_000_000
+        );
+        // `auto` runs on deepseek-flash, so it takes flash's window.
+        for auto in [None, Some(orca_core::model::AUTO_MODEL.to_string())] {
+            let auto = small.with_value(auto).expect("auto");
+            assert_eq!(config(&auto, &global).max_tokens, 500_000);
+        }
+    }
+
+    #[test]
     fn reply_budget_follows_reasoning_effort_and_override() {
         let runtime = ModelRuntimeConfig::default();
         let budget = |effort| {
@@ -4260,6 +4338,50 @@ mod tests {
         }));
         assert!(
             matches!(compacted.messages.last(), Some(Message::User { content, .. }) if content == "newest request")
+        );
+    }
+
+    #[test]
+    fn repeated_compaction_keeps_a_background_reply_and_its_note_together() {
+        let config = ContextConfig {
+            max_tokens: 16,
+            compaction_threshold: 1.0,
+            reserved_for_response: 0,
+            auto_compact_token_limit: None,
+            soft_compact_token_limit: None,
+        };
+        let mut conversation = Conversation::new();
+        conversation.add_system("Instructions.".into());
+        conversation.add_assistant(Some("Earlier assistant response.".into()), None, vec![]);
+        let note = Message::background_reply_context(Some("Earlier question."));
+        conversation.add_system(note.clone());
+        conversation.add_assistant(Some("Background answer.".into()), None, vec![]);
+
+        let mut compacted = compact_with_counter(&conversation, &config, &FixedCounter);
+        assert!(compacted.messages[2..].windows(2).any(|pair| {
+            pair[0].content_str() == Some(note.as_str())
+                && pair[1].content_str() == Some("Background answer.")
+        }));
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.content_str() == Some("Earlier assistant response."))
+        );
+        compacted.add_user("Next question.".into());
+        let compacted = compact_with_counter(&compacted, &config, &FixedCounter);
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.content_str() == Some("Background answer."))
+        );
+        assert!(
+            !compacted
+                .messages
+                .iter()
+                .any(|message| message.background_reply_prompt().is_some()),
+            "the second compaction kept the background note after collapsing its reply"
         );
     }
 

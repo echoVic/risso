@@ -79,17 +79,29 @@ pub(crate) fn handle_mention_menu_key(
                         vim_state,
                         theme,
                     );
+                    let binds =
+                        token.sigil != mentions::MentionSigil::Dollar && !candidate.is_directory();
                     if token.sigil == mentions::MentionSigil::Dollar {
                         state.atomic_skill_tokens.apply_selection(
                             &text,
                             &edit,
                             candidate.target.clone(),
                         );
-                    } else if !candidate.is_directory() {
+                    }
+                    if binds {
                         state.mention_bindings.apply_selection(
                             &text,
                             &edit,
                             candidate.target.clone(),
+                        );
+                    } else {
+                        // The person chose what the menu put in in place of
+                        // their token: it is theirs.
+                        let chosen_end = edit.text.len() - (text.len() - token.end);
+                        state.mention_bindings.reconcile(&text);
+                        state.mention_bindings.replace_range(
+                            token.start..token.end,
+                            &edit.text[token.start..chosen_end],
                         );
                     }
                     state.mention.clear_projection();

@@ -3,6 +3,9 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 pub const PROMPT_QUEUE_CAPACITY: usize = 256;
+/// How many messages given back a queue keeps for its clients to take: as
+/// many as it holds, so a drain that gives back every one of them loses none.
+const RETURNED_CAPACITY: usize = PROMPT_QUEUE_CAPACITY;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -186,6 +189,20 @@ pub struct PromptQueueSnapshot {
     pub dispatch: Option<QueueDispatchFence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<PromptQueueClosed>,
+    /// Messages the runtime could not start and gave back, oldest first,
+    /// with why. A client puts each back in its composer once, by its id.
+    /// They are kept while this thread's actor runs and are not saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<ReturnedSubmission>,
+}
+
+/// A queued message the runtime gave back to the person instead of starting
+/// it, such as one whose mentions could no longer be read. The queue went on
+/// without it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReturnedSubmission {
+    pub submission: QueuedSubmission,
+    pub reason: String,
 }
 
 impl PromptQueueSnapshot {
@@ -479,6 +496,32 @@ impl PromptQueueState {
         Some(self.snapshot())
     }
 
+    /// Gives the prepared head back to the person instead of starting it,
+    /// with why: it leaves the queue, which goes on with the next message.
+    pub(crate) fn return_prepared(
+        &mut self,
+        id: &QueuedSubmissionId,
+        reason: String,
+    ) -> Option<PromptQueueSnapshot> {
+        if !matches!(
+            self.snapshot.dispatch.as_ref(),
+            Some(QueueDispatchFence::Prepared { submission_id, .. }) if submission_id == id
+        ) || self.snapshot.items.first().map(|item| &item.id) != Some(id)
+        {
+            return None;
+        }
+        let submission = self.snapshot.items.remove(0);
+        self.snapshot.dispatch = None;
+        if self.snapshot.returned.len() >= RETURNED_CAPACITY {
+            self.snapshot.returned.remove(0);
+        }
+        self.snapshot
+            .returned
+            .push(ReturnedSubmission { submission, reason });
+        self.snapshot.revision = self.snapshot.revision.next();
+        Some(self.snapshot())
+    }
+
     pub(crate) fn rollback_dispatch(&mut self) -> PromptQueueSnapshot {
         self.snapshot.revision = self.snapshot.revision.next();
         self.snapshot.dispatch = None;
@@ -495,6 +538,9 @@ impl PromptQueueState {
             };
             Some(self.snapshot())
         } else {
+            // Messages given back went to the clients of the actor that
+            // gave them; none is saved, and none is given twice.
+            self.snapshot.returned.clear();
             self.recover_dispatch(accepted_turn)
         }
     }
@@ -555,8 +601,12 @@ fn normalized_input(
     mut input: PromptQueueInput,
     current: &PromptQueueSnapshot,
 ) -> Result<PromptQueueInput, PromptQueueMutationError> {
-    input.text = input.text.trim().to_string();
+    // A trim at each end, each its own edit: what the person did not type
+    // stays untyped.
     input.mention_bindings.reconcile(&input.text);
+    input.mention_bindings.trim();
+    input.text = input.text.trim().to_string();
+    debug_assert_eq!(input.mention_bindings.text(), input.text);
     if input.text.is_empty() && input.images.is_empty() {
         return Err(PromptQueueMutationError::InvalidInput {
             message: "queued input must not be blank".to_string(),
@@ -664,6 +714,31 @@ mod tests {
         assert_eq!(snapshot.items.len(), 1);
         assert!(snapshot.items[0].input.text.is_empty());
         assert_eq!(snapshot.items[0].input.images.len(), 1);
+    }
+
+    /// The queue trims what it is given: an MCP prompt with white space at
+    /// both ends stays untyped.
+    #[test]
+    fn a_queued_message_trimmed_at_both_ends_keeps_what_was_not_typed() {
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let spaced = format!("  {server}\n");
+        let mut state = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        let snapshot = state
+            .apply(
+                PromptQueueAction::Add {
+                    input: PromptQueueInput {
+                        text: spaced.clone(),
+                        mention_bindings: crate::mentions::MentionBindings::untyped(&spaced),
+                        images: Vec::new(),
+                    },
+                },
+                1,
+            )
+            .expect("queued");
+
+        let input = &snapshot.items[0].input;
+        assert_eq!(input.text, server);
+        assert!(input.mention_bindings.is_untyped(), "{input:?}");
     }
 
     #[test]
@@ -844,5 +919,93 @@ mod tests {
             ),
             Err(PromptQueueMutationError::DispatchInProgress { .. })
         ));
+    }
+
+    /// A prepared head given back leaves the queue with why, and the next
+    /// message is the head; a later actor for the saved queue starts
+    /// without what was given back, and only the latest are kept.
+    #[test]
+    fn a_prepared_message_given_back_leaves_the_queue_with_why() {
+        let mut state = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        for text in ["first", "second"] {
+            state
+                .apply(PromptQueueAction::Add { input: text.into() }, 1)
+                .unwrap();
+        }
+        let (_, item) = state.prepare_dispatch().unwrap();
+        let other = QueuedSubmissionId::new();
+        assert_eq!(state.return_prepared(&other, "not this one".into()), None);
+
+        let returned = state
+            .return_prepared(&item.id, "the file is gone".into())
+            .unwrap();
+
+        assert_eq!(returned.dispatch, None);
+        assert!(!returned.paused);
+        assert_eq!(returned.items.len(), 1);
+        assert_eq!(returned.items[0].input.text, "second");
+        assert_eq!(
+            returned.returned,
+            vec![ReturnedSubmission {
+                submission: item,
+                reason: "the file is gone".into(),
+            }]
+        );
+        let (_, next) = state.prepare_dispatch().unwrap();
+        assert_eq!(next.input.text, "second");
+        state
+            .return_prepared(&next.id, "second gone".into())
+            .unwrap();
+
+        for at in 0..RETURNED_CAPACITY {
+            state
+                .apply(
+                    PromptQueueAction::Add {
+                        input: "again".into(),
+                    },
+                    2,
+                )
+                .unwrap();
+            let (_, item) = state.prepare_dispatch().unwrap();
+            state
+                .return_prepared(&item.id, format!("reason {at}"))
+                .unwrap();
+        }
+        let kept = state.snapshot().returned;
+        assert_eq!(kept.len(), RETURNED_CAPACITY);
+        assert_eq!(kept[0].reason, "reason 0");
+
+        let mut restored = PromptQueueState::from_snapshot(state.snapshot());
+        restored.restore_for_actor(false);
+        assert!(restored.snapshot().returned.is_empty());
+    }
+
+    /// A full queue whose every message comes back in one drain gives all
+    /// of them back, the oldest first.
+    #[test]
+    fn a_full_queue_given_back_in_one_drain_loses_none_of_it() {
+        let mut state = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        for at in 0..PROMPT_QUEUE_CAPACITY {
+            state
+                .apply(
+                    PromptQueueAction::Add {
+                        input: format!("message {at}").into(),
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        while let Some((_, item)) = state.prepare_dispatch() {
+            let reason = format!("{} came back", item.input.text);
+            state.return_prepared(&item.id, reason).unwrap();
+        }
+
+        let returned = state.snapshot().returned;
+        assert_eq!(returned.len(), PROMPT_QUEUE_CAPACITY);
+        assert_eq!(returned[0].reason, "message 0 came back");
+        assert_eq!(
+            returned[PROMPT_QUEUE_CAPACITY - 1].submission.input.text,
+            format!("message {}", PROMPT_QUEUE_CAPACITY - 1)
+        );
     }
 }

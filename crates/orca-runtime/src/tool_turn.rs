@@ -32,7 +32,7 @@ use crate::runtime_readonly_tool_turn::{
 };
 use crate::runtime_surface::{RuntimeProviderResponseIngress, RuntimeWorkflowLifecycleIngress};
 use crate::runtime_tool_scheduler::{
-    NetworkReadScheduling, RuntimeToolDispatch, RuntimeToolDispatchScheduler,
+    NetworkReadBudget, NetworkReadScheduling, RuntimeToolDispatch, RuntimeToolDispatchScheduler,
 };
 use crate::session::record_tool_result_for_agent;
 use crate::step_context::{
@@ -543,19 +543,15 @@ pub(crate) fn run_tool_turns<W: io::Write>(
         }
 
         let remaining_tool_calls = remaining_tool_call_allowance(operation.as_deref());
-        let operation_has_budget = operation
-            .as_ref()
-            .is_some_and(|operation| !operation.controller.spec().is_unlimited());
-        let Some(dispatch) = RuntimeToolDispatchScheduler::new(config, subagent_depth)
+        let Some(mut dispatch) = RuntimeToolDispatchScheduler::new(config, subagent_depth)
             .with_parallel_limit(remaining_tool_calls)
-            .with_network_sequential(
-                operation_has_budget || !config.budget.to_spec().is_unlimited(),
-            )
+            .with_network_budget(network_read_budget(operation.as_deref(), config))
             .next_dispatch(
                 sampling_state,
                 tool_requests,
                 Some(NetworkReadScheduling {
                     policy,
+                    cwd,
                     mcp_registry,
                     sequential_until: &mut sequential_read_window_end,
                     tool_allowed: &|request| {
@@ -573,6 +569,24 @@ pub(crate) fn run_tool_turns<W: io::Write>(
         else {
             break;
         };
+
+        // A network batch holds its worst-case fees from the cost budget
+        // until they are charged, so nothing else is granted that headroom.
+        let mut fee_reservation = None;
+        if let RuntimeToolDispatch::NetworkReadBatch(window) = &dispatch
+            && let Some(operation) = operation.as_deref_mut()
+        {
+            let batch = window.tool_requests();
+            let fees = batch
+                .iter()
+                .filter_map(crate::runtime_tool_scheduler::worst_case_service_fee_usd_micros)
+                .fold(0_u64, u64::saturating_add);
+            match operation.controller.reserve_cost(fees) {
+                Some(reservation) => fee_reservation = Some(reservation),
+                // The fees no longer fit: run the calls one at a time.
+                None => dispatch = RuntimeToolDispatch::Normal(&batch[0]),
+            }
+        }
 
         let dispatch_len = match &dispatch {
             RuntimeToolDispatch::Normal(_) => 1,
@@ -965,6 +979,8 @@ pub(crate) fn run_tool_turns<W: io::Write>(
                     usage_error = Some(error);
                 }
             }
+            // The fees are charged; whatever the batch did not spend is free.
+            drop(fee_reservation.take());
             let outcome = match outcome {
                 Ok(outcome) => {
                     sampling_state.advance_tool_cursor_to_window_end(&dispatch_window);
@@ -1389,6 +1405,28 @@ pub(crate) fn remaining_tool_call_allowance(operation: Option<&OperationContext>
                 .unwrap_or(usize::MAX)
         })
     })
+}
+
+/// What the operation budget leaves for a parallel batch of network reads.
+/// A budget set without an operation to account for it keeps network reads
+/// one at a time.
+pub(crate) fn network_read_budget(
+    operation: Option<&OperationContext>,
+    config: &RunConfig,
+) -> NetworkReadBudget {
+    match operation {
+        Some(operation) if !operation.controller.spec().is_unlimited() => {
+            let headroom = operation.controller.batch_headroom();
+            NetworkReadBudget::Remaining {
+                tool_calls: headroom
+                    .tool_calls
+                    .map(|left| usize::try_from(left).unwrap_or(usize::MAX)),
+                cost_usd_micros: headroom.cost_usd_micros,
+            }
+        }
+        _ if !config.budget.to_spec().is_unlimited() => NetworkReadBudget::Sequential,
+        _ => NetworkReadBudget::UNLIMITED,
+    }
 }
 
 /// Settles a child budget lease exactly once: the child's consumed usage

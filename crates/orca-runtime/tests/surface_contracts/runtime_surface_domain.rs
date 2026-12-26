@@ -207,6 +207,7 @@ fn goal_set_and_run_commits_the_goal_store_binding_and_requested_operation_atomi
                             text: DisplayText::new("ship one typed Goal operation"),
                         }])
                         .unwrap(),
+                        typed: None,
                     },
                 },
             },
@@ -573,6 +574,7 @@ fn goal_pause_commits_goal_state_and_operation_cancellation_before_terminal_wake
                             text: DisplayText::new("pause this typed Goal"),
                         }])
                         .unwrap(),
+                        typed: None,
                     },
                 },
             },

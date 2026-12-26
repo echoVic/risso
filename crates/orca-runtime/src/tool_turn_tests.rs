@@ -507,17 +507,90 @@ mod scheduler_network {
         requests: &[ToolRequest],
         failed_id: Option<&'static str>,
     ) -> (Conversation, Duration, usize, Vec<String>) {
-        let cwd = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
         let count = requests
             .iter()
             .filter(|request| request.name == ToolName::WebFetch)
             .count();
+        let run = run_fetches_with(config, requests, failed_id, None, DELAY, count);
+        if failed_id == Some("indeterminate") {
+            assert!(matches!(
+                run.outcome,
+                ToolTurnOutcome::Return {
+                    status: RunStatus::Failed,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(run.outcome, ToolTurnOutcome::Continue));
+        }
+        assert_eq!(run.billed_fetches, count - usize::from(failed_id.is_some()));
+        (run.conversation, run.elapsed, run.peak, run.approvals)
+    }
+
+    /// What one `run_tool_turns` over a model reply's fetches left behind.
+    struct FetchRun {
+        conversation: Conversation,
+        elapsed: Duration,
+        peak: usize,
+        approvals: Vec<String>,
+        outcome: ToolTurnOutcome,
+        /// The fetches the fixture answered, in the order they arrived.
+        served: Vec<String>,
+        /// From the first fetch reaching the fixture to the last answer.
+        fetch_span: Duration,
+        billed_fetches: usize,
+        events: Vec<serde_json::Value>,
+    }
+
+    /// Runs `requests` against a local server that holds each response for
+    /// `delay` (50 ms less for every fetch but `a`) and answers `served`
+    /// fetches; a fetch past those finds the server gone.
+    fn run_fetches_with(
+        config: RunConfig,
+        requests: &[ToolRequest],
+        failed_id: Option<&'static str>,
+        operation: Option<&mut OperationContext>,
+        delay: Duration,
+        served: usize,
+    ) -> FetchRun {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        run_fetches_at(
+            listener,
+            Some(Arc::new(LocalFetch { address })),
+            config,
+            requests,
+            failed_id,
+            operation,
+            delay,
+            served,
+        )
+    }
+
+    /// Runs `requests` while `listener` answers each fetch with its path.
+    /// Without a `handler`, `web_fetch` is Risso's own tool, so the requests
+    /// must point at the listener.
+    #[allow(clippy::too_many_arguments)]
+    fn run_fetches_at(
+        listener: TcpListener,
+        handler: Option<Arc<dyn RuntimeNormalToolHandler>>,
+        config: RunConfig,
+        requests: &[ToolRequest],
+        failed_id: Option<&'static str>,
+        operation: Option<&mut OperationContext>,
+        delay: Duration,
+        served: usize,
+    ) -> FetchRun {
+        let cwd = tempfile::tempdir().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let count = served;
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
+        let served_ids = Arc::new(Mutex::new(Vec::new()));
+        let span = Arc::new(Mutex::new((None::<Instant>, None::<Instant>)));
         let server_peak = Arc::clone(&peak);
+        let server_served = Arc::clone(&served_ids);
+        let server_span = Arc::clone(&span);
         let server = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             thread::scope(|scope| {
@@ -544,6 +617,8 @@ mod scheduler_network {
                     accepted += 1;
                     let active = &active;
                     let peak = &server_peak;
+                    let served = &server_served;
+                    let span = &server_span;
                     scope.spawn(move || {
                         let mut reader = BufReader::new(&stream);
                         let mut line = String::new();
@@ -562,12 +637,17 @@ mod scheduler_network {
                                 break;
                             }
                         }
+                        served.lock().unwrap().push(id.clone());
+                        span.lock().unwrap().0.get_or_insert_with(Instant::now);
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
-                        thread::sleep(if id == "a" { DELAY } else { DELAY - Duration::from_millis(50) });
+                        thread::sleep(if id == "a" { delay } else { delay - Duration::from_millis(50) });
                         active.fetch_sub(1, Ordering::SeqCst);
                         let status = if failed_id == Some(id.as_str()) { "404 Not Found" } else { "200 OK" };
                         write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{id}", id.len()).unwrap();
+                        let answered = Instant::now();
+                        let last = &mut span.lock().unwrap().1;
+                        *last = Some(last.map_or(answered, |last| last.max(answered)));
                     });
                 }
             });
@@ -576,7 +656,8 @@ mod scheduler_network {
         let mut events = EventFactory::new("network-batch".to_string());
         let mut conversation = Conversation::new();
         let mut cost_tracker = CostTracker::new(None);
-        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let mut output = Vec::new();
+        let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
         let policy = policy_for_tool_execution(&config);
         let approvals = Approvals::default();
         let instructions = ProjectInstructions::default();
@@ -605,11 +686,11 @@ mod scheduler_network {
             None,
         );
         let start = Instant::now();
-        let outcome = with_test_normal_handler(Arc::new(LocalFetch { address }), || {
+        let run = || {
             run_tool_turns(RuntimeToolTurnsContext {
                 step_context: step,
                 sampling_state: &mut RuntimeSamplingRequestState::new(),
-                operation: None,
+                operation,
                 io: RuntimeToolTurnsIo {
                     events: &mut events,
                     sink: &mut sink,
@@ -625,31 +706,31 @@ mod scheduler_network {
                     batch_child_executor: unused_child_executor::<io::Sink>,
                 },
             })
-        })
+        };
+        let outcome = match handler {
+            Some(handler) => with_test_normal_handler(handler, run),
+            None => run(),
+        }
         .unwrap();
         let elapsed = start.elapsed();
         server.join().unwrap();
-        if failed_id == Some("indeterminate") {
-            assert!(matches!(
-                outcome,
-                ToolTurnOutcome::Return {
-                    status: RunStatus::Failed,
-                    ..
-                }
-            ));
-        } else {
-            assert!(matches!(outcome, ToolTurnOutcome::Continue));
-        }
-        assert_eq!(
-            cost_tracker.totals().service.deepseek_fetches as usize,
-            count - usize::from(failed_id.is_some())
-        );
-        (
+        drop(sink);
+        let served = served_ids.lock().unwrap().clone();
+        let fetch_span = match *span.lock().unwrap() {
+            (Some(first), Some(last)) => last.duration_since(first),
+            _ => Duration::ZERO,
+        };
+        FetchRun {
             conversation,
             elapsed,
-            peak.load(Ordering::SeqCst),
-            approvals.0.into_inner().unwrap(),
-        )
+            peak: peak.load(Ordering::SeqCst),
+            approvals: approvals.0.into_inner().unwrap(),
+            outcome,
+            served,
+            fetch_span,
+            billed_fetches: cost_tracker.totals().service.deepseek_fetches as usize,
+            events: parsed_events(output),
+        }
     }
 
     fn fetch(id: &str) -> ToolRequest {
@@ -809,6 +890,320 @@ mod scheduler_network {
         );
         assert_eq!(peak, 2);
         assert_eq!(tool_results(&conversation).len(), 3);
+    }
+
+    /// How long the fixture holds each response in the budget timing test.
+    const BUDGET_DELAY: Duration = Duration::from_millis(400);
+
+    fn budgeted_network_config(
+        limit: usize,
+        max_tool_calls: Option<u32>,
+        max_cost_usd_micros: Option<u64>,
+    ) -> (RunConfig, OperationContext) {
+        let mut config = network_config(ApprovalMode::FullAuto, limit);
+        config.budget.max_tool_calls = max_tool_calls;
+        config.budget.max_cost_usd_micros = max_cost_usd_micros;
+        let operation =
+            OperationContext::for_tests(config.budget.to_spec(), "network-batch-budget");
+        (config, operation)
+    }
+
+    fn fetch_fee() -> u64 {
+        crate::runtime_tool_scheduler::worst_case_service_fee_usd_micros(&fetch("a"))
+            .expect("a fetch has a known fee")
+    }
+
+    fn four_fetches() -> [ToolRequest; 4] {
+        [fetch("a"), fetch("b"), fetch("c"), fetch("d")]
+    }
+
+    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+        ids.sort();
+        ids
+    }
+
+    /// The operation journal's tool records, by call id.
+    fn journaled_tools(operation: &OperationContext) -> Vec<(String, String)> {
+        let mut records = operation
+            .journal
+            .committed()
+            .iter()
+            .filter_map(|record| match record {
+                crate::execution_journal::JournalRecord::ToolStarted { tool_call_id, .. } => {
+                    Some((tool_call_id.clone(), "started".to_string()))
+                }
+                crate::execution_journal::JournalRecord::ToolCompleted {
+                    tool_call_id,
+                    status,
+                    ..
+                } => Some((tool_call_id.clone(), status.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        records.sort();
+        records
+    }
+
+    #[test]
+    fn network_reads_run_in_parallel_under_a_tool_call_budget_that_covers_them() {
+        let (config, mut operation) = budgeted_network_config(4, Some(10), None);
+        let run = run_fetches_with(
+            config,
+            &four_fetches(),
+            None,
+            Some(&mut operation),
+            BUDGET_DELAY,
+            4,
+        );
+
+        // The fixture's span leaves out the journal writes before and after
+        // the fetches, which wait on the disk.
+        eprintln!(
+            "four fetches of {BUDGET_DELAY:?} each under a 10-call budget: first to last {:?}, whole tool turn {:?}",
+            run.fetch_span, run.elapsed
+        );
+        assert!(
+            run.fetch_span < BUDGET_DELAY * 3,
+            "fetches took {:?}",
+            run.fetch_span
+        );
+        assert_eq!(run.peak, 4);
+        assert!(matches!(run.outcome, ToolTurnOutcome::Continue));
+        assert_eq!(
+            tool_results(&run.conversation),
+            [
+                ("a", ToolStatus::Completed),
+                ("b", ToolStatus::Completed),
+                ("c", ToolStatus::Completed),
+                ("d", ToolStatus::Completed)
+            ]
+        );
+        assert_eq!(operation.controller.usage().tool_calls, 4);
+    }
+
+    #[test]
+    fn a_network_batch_never_starts_a_call_past_the_tool_call_budget() {
+        let (config, mut operation) = budgeted_network_config(4, Some(3), None);
+        let run = run_fetches_with(
+            config,
+            &four_fetches(),
+            None,
+            Some(&mut operation),
+            DELAY,
+            3,
+        );
+
+        assert_eq!(sorted(run.served), ["a", "b", "c"]);
+        assert_eq!(run.peak, 3);
+        assert!(matches!(
+            run.outcome,
+            ToolTurnOutcome::Return {
+                status: RunStatus::Failed,
+                ..
+            }
+        ));
+        assert_eq!(
+            tool_results(&run.conversation),
+            [
+                ("a", ToolStatus::Completed),
+                ("b", ToolStatus::Completed),
+                ("c", ToolStatus::Completed),
+                ("d", ToolStatus::Cancelled)
+            ]
+        );
+        assert_eq!(operation.controller.usage().tool_calls, 3);
+        assert!(
+            !journaled_tools(&operation).iter().any(|(id, _)| id == "d"),
+            "the call past the budget never started"
+        );
+        assert!(matches!(
+            operation.controller.terminal(),
+            orca_core::budget::OperationTerminal::Stopped {
+                reason: orca_core::budget::StopReason::ToolCallBudget { max_tool_calls: 3 },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_cost_budget_runs_together_only_the_fetches_whose_fees_fit() {
+        let fee = fetch_fee();
+        // Room for two fees with one left over, not for three.
+        let (config, mut operation) = budgeted_network_config(4, None, Some(3 * fee - 1));
+        let run = run_fetches_with(
+            config,
+            &four_fetches(),
+            None,
+            Some(&mut operation),
+            DELAY,
+            4,
+        );
+
+        assert_eq!(run.peak, 2);
+        assert_eq!(&run.served[2..], ["c", "d"]);
+        assert_eq!(tool_results(&run.conversation).len(), 4);
+        assert_eq!(run.billed_fetches, 4);
+        // The last fetch runs on its own and passes the budget, as it would
+        // one by one; the stop lands at the next admission.
+        assert_eq!(operation.controller.usage().cost_usd_micros, 3_000);
+        assert!(matches!(
+            operation.controller.terminal(),
+            orca_core::budget::OperationTerminal::Stopped {
+                reason: orca_core::budget::StopReason::CostBudget { .. },
+                ..
+            }
+        ));
+    }
+
+    /// Each page a parallel batch fetched is marked as data, as it is when
+    /// the fetches run one by one, and the turn counts every page it read.
+    #[test]
+    fn fetches_in_a_parallel_batch_are_marked_like_fetches_run_one_by_one() {
+        use orca_core::external_content::{marked_sources, unmark};
+        let run_with = |parallel: usize| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let fetch_at = |id: &str| ToolRequest {
+                id: id.to_string(),
+                name: ToolName::WebFetch,
+                action: ActionKind::Network,
+                target: None,
+                raw_arguments: Some(json!({"url": format!("http://{address}/{id}")}).to_string()),
+            };
+            let (config, mut operation) = budgeted_network_config(parallel, Some(10), None);
+            let run = run_fetches_at(
+                listener,
+                None,
+                config,
+                &[fetch_at("a"), fetch_at("b")],
+                None,
+                Some(&mut operation),
+                DELAY,
+                2,
+            );
+            assert!(matches!(run.outcome, ToolTurnOutcome::Continue));
+            (run, address.to_string())
+        };
+        // What the model reads of each page, and the source it names, with
+        // the fixture's address left out.
+        let read = |run: &FetchRun, address: &str| {
+            let results = run
+                .conversation
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Tool {
+                        tool_call_id,
+                        content,
+                        ..
+                    } => {
+                        let sources = marked_sources(content)
+                            .iter()
+                            .map(|source| source.label().replace(address, "fixture"))
+                            .collect::<Vec<_>>();
+                        Some((tool_call_id.clone(), sources, unmark(content).into_owned()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let reads = run
+                .conversation
+                .external_reads()
+                .iter()
+                .map(|source| source.label().replace(address, "fixture"))
+                .collect::<Vec<_>>();
+            (results, reads)
+        };
+        let (together, together_at) = run_with(2);
+        let (one_by_one, one_by_one_at) = run_with(1);
+        assert_eq!(together.peak, 2, "the two fetches ran together");
+        assert_eq!(one_by_one.peak, 1);
+
+        let (results, reads) = read(&together, &together_at);
+        for (id, sources, text) in &results {
+            assert_eq!(sources, &[format!("web_fetch http://fixture/{id}")]);
+            assert!(text.contains(id.as_str()), "{id}: {text}");
+            assert!(!text.contains("external-data"), "{id}: {text}");
+        }
+        assert_eq!(
+            results
+                .iter()
+                .map(|(id, ..)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            reads,
+            ["web_fetch http://fixture/a", "web_fetch http://fixture/b"]
+        );
+        assert_eq!(
+            (results, reads),
+            read(&one_by_one, &one_by_one_at),
+            "a parallel batch is marked like fetches run one by one"
+        );
+    }
+
+    #[test]
+    fn a_budgeted_network_batch_settles_like_fetches_run_one_by_one() {
+        let limit = 1_000_000;
+        let run_with = |parallel: usize| {
+            let (config, mut operation) = budgeted_network_config(parallel, Some(10), Some(limit));
+            let run = run_fetches_with(
+                config,
+                &four_fetches(),
+                None,
+                Some(&mut operation),
+                DELAY,
+                4,
+            );
+            (run, operation)
+        };
+        let (together, together_operation) = run_with(4);
+        let (one_by_one, one_by_one_operation) = run_with(1);
+        assert_eq!(together.peak, 4);
+        assert_eq!(one_by_one.peak, 1);
+
+        assert_eq!(
+            format!("{:?}", together.conversation.messages),
+            format!("{:?}", one_by_one.conversation.messages)
+        );
+        assert_eq!(together.billed_fetches, one_by_one.billed_fetches);
+        let usage = |operation: &OperationContext| {
+            let usage = operation.controller.usage();
+            (usage.turns, usage.tool_calls, usage.cost_usd_micros)
+        };
+        assert_eq!(usage(&together_operation), (0, 4, 3_000));
+        assert_eq!(usage(&together_operation), usage(&one_by_one_operation));
+        assert_eq!(
+            journaled_tools(&together_operation),
+            journaled_tools(&one_by_one_operation)
+        );
+        let fee_ids = |operation: &OperationContext| {
+            sorted(
+                tool_service_accounting_ids(operation)
+                    .into_iter()
+                    .map(|id| id.rsplit_once(':').unwrap().0.to_string())
+                    .collect(),
+            )
+        };
+        assert_eq!(fee_ids(&together_operation), fee_ids(&one_by_one_operation));
+        let event_types = |run: &FetchRun| {
+            sorted(
+                run.events
+                    .iter()
+                    .map(|event| event["type"].as_str().unwrap_or_default().to_string())
+                    .collect(),
+            )
+        };
+        assert_eq!(event_types(&together), event_types(&one_by_one));
+        // Nothing stays reserved: the unspent budget is all available again.
+        assert_eq!(
+            together_operation
+                .controller
+                .batch_headroom()
+                .cost_usd_micros,
+            Some(limit - 3_000)
+        );
     }
 }
 

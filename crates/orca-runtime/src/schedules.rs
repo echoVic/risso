@@ -245,6 +245,10 @@ pub struct PendingDelivery {
     pub outcome: Outcome,
     pub run_session: Option<String>,
     pub paused_after: Option<u32>,
+    /// What the run, or an agent under it, read from outside the workspace,
+    /// redacted as it is saved. Its report is marked with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_read: Option<String>,
 }
 
 pub struct Report {
@@ -820,7 +824,7 @@ impl ScheduleStore {
         end: RunEnd,
         tz: &Tz,
     ) -> Result<(Task, RunRecord), ScheduleError> {
-        self.settle_run_with_details(run_id, end, tz, None, 0)
+        self.settle_run_with_details(run_id, end, tz, None, 0, None)
     }
 
     pub(crate) fn settle_run_with_details<Tz: TimeZone>(
@@ -830,6 +834,7 @@ impl ScheduleStore {
         tz: &Tz,
         duration: Option<Duration>,
         background_stopped: u32,
+        external_read: Option<&str>,
     ) -> Result<(Task, RunRecord), ScheduleError> {
         if end.outcome == Outcome::Failed
             && let Some(reason) = end.reason.as_deref()
@@ -885,6 +890,7 @@ impl ScheduleStore {
                                 by: PausedBy::Failures,
                             })
                     .then_some(task.failures_in_a_row),
+                    external_read: external_read.map(crate::thread_store::redact_sensitive_text),
                 });
             }
             Ok((task.clone(), record))
@@ -968,7 +974,22 @@ impl ScheduleStore {
         Ok(state.files.notes(id)?)
     }
 
-    pub fn write_notes(&self, id: &str, text: &str) -> Result<(), ScheduleError> {
+    /// What the run that wrote the task's notes had read from outside the
+    /// workspace, when it had: the next run is shown them marked.
+    pub fn notes_read(&self, id: &str) -> Result<Option<String>, ScheduleError> {
+        let state = self.state.lock().expect("schedule state lock");
+        state.snapshot.index(id)?;
+        Ok(state.files.notes_read(id)?)
+    }
+
+    /// Replaces the task's notes. `read` is what the writing run had read
+    /// from outside the workspace; it is saved redacted.
+    pub fn write_notes(
+        &self,
+        id: &str,
+        text: &str,
+        read: Option<&str>,
+    ) -> Result<(), ScheduleError> {
         let mut state = self.state.lock().expect("schedule state lock");
         state.ensure_writable()?;
         state.snapshot.live_index(id)?;
@@ -977,7 +998,8 @@ impl ScheduleStore {
                 "Task notes can be at most {MAX_NOTES_BYTES} bytes."
             )));
         }
-        Ok(state.files.write_notes(id, text)?)
+        let read = read.map(crate::thread_store::redact_sensitive_text);
+        Ok(state.files.write_notes(id, text, read.as_deref())?)
     }
 
     pub fn runs(&self, id: &str, limit: usize) -> Result<Vec<RunRecord>, ScheduleError> {
@@ -2026,7 +2048,7 @@ mod tests {
             Err(ScheduleError::ReadOnly)
         ));
         assert_eq!(
-            restored.write_notes("s1", "test"),
+            restored.write_notes("s1", "test", None),
             Err(ScheduleError::ReadOnly)
         );
         assert!(restored.take_due(&Utc).is_empty());
@@ -2359,7 +2381,7 @@ mod tests {
             store.resume("s1", &Utc).unwrap().next_due_at_ms,
             Some(22 * MINUTE)
         );
-        store.write_notes("s1", "keep me").unwrap();
+        store.write_notes("s1", "keep me", None).unwrap();
         store.delete("s1").unwrap();
         assert_eq!(store.list().len(), 2);
         assert_eq!(store.notes("s1").unwrap(), "keep me");
@@ -2753,6 +2775,39 @@ mod tests {
                 .filter(|row| row.outcome != Outcome::Report)
                 .all(|row| row.text.is_none())
         );
+    }
+
+    #[test]
+    fn a_report_keeps_what_its_run_read_from_outside_the_workspace() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let restore = || ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        let store = restore();
+        clock(&store, 0);
+        create(&store, interval());
+        for read in [Some("web_fetch https://example.com/a token=\"demo"), None] {
+            let run = store.run_now("s1", &Utc).unwrap();
+            store
+                .settle_run_with_details(&run.run_id, end(Outcome::Report, 0), &Utc, None, 0, read)
+                .unwrap();
+        }
+        // Saved as people may see it, the same in memory and on disk.
+        for store in [store, restore()] {
+            let reads = store
+                .deliverable()
+                .into_iter()
+                .map(|report| report.pending.external_read)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reads,
+                [
+                    Some("web_fetch https://example.com/a token=\"<redacted>".to_owned()),
+                    None
+                ]
+            );
+            let unread = serde_json::to_value(&store.deliverable()[1].pending).unwrap();
+            assert!(unread.get("external_read").is_none(), "{unread}");
+        }
     }
 
     #[test]

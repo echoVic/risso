@@ -53,6 +53,8 @@ fn session_store_thread_store_appends_live_thread_items() {
                     content: "thread store prompt".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -315,6 +317,8 @@ fn session_store_paginates_thread_summaries_and_search_hits() {
                 content: "shared search needle first".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             }])
             .expect("append first");
         let first_id = first.thread_id().to_string();
@@ -330,6 +334,8 @@ fn session_store_paginates_thread_summaries_and_search_hits() {
                 content: "shared search needle second".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             }])
             .expect("append second");
         let second_id = second.thread_id().to_string();
@@ -610,6 +616,8 @@ fn session_store_projects_thread_turns_and_items() {
                     content: "turn projection user".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -690,6 +698,8 @@ fn session_store_projects_mcp_tool_calls_as_thread_items() {
                     content: "call mcp search".to_string(),
                 images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -748,6 +758,8 @@ fn session_store_preserves_failed_mcp_tool_metadata_in_thread_items() {
                     content: "search failed".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -804,6 +816,8 @@ fn session_store_projects_error_prefixed_mcp_tool_content_as_failed_item() {
                     content: "slow mcp".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -860,6 +874,8 @@ fn session_store_projects_external_tool_calls_as_dynamic_thread_items() {
                     content: "deploy staging".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -921,6 +937,8 @@ fn session_store_preserves_failed_external_tool_metadata_in_dynamic_thread_items
                     content: "deploy staging".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -977,6 +995,8 @@ fn session_store_preserves_denied_external_tool_metadata_in_dynamic_thread_items
                     content: "deploy production".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1040,6 +1060,8 @@ fn session_store_preserves_truncated_tool_metadata_in_thread_items() {
                     content: "run verbose command".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1103,6 +1125,8 @@ fn session_store_preserves_failed_command_projection_without_aggregated_output()
                     content: "run failing command".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1371,6 +1395,8 @@ fn session_store_projects_file_edit_calls_as_file_change_thread_items() {
                     content: "edit note".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1437,6 +1463,8 @@ fn session_store_projects_write_file_calls_as_file_change_thread_items() {
                     content: "write note".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1508,6 +1536,8 @@ fn session_store_projects_builtin_read_tool_as_dynamic_thread_item() {
                     content: "read readme".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1565,6 +1595,8 @@ fn session_store_projects_multiple_user_turns_with_stable_item_ids() {
                     content: "first user".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1582,6 +1614,8 @@ fn session_store_projects_multiple_user_turns_with_stable_item_ids() {
                     content: "second user".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1666,6 +1700,8 @@ fn session_store_paginates_thread_turns_and_items_with_cursors() {
                     content: "first user".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,
@@ -1683,6 +1719,8 @@ fn session_store_paginates_thread_turns_and_items_with_cursors() {
                     content: "second user".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 },
                 Message::Assistant {
                     cut_short: None,

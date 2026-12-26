@@ -3,6 +3,10 @@ name = "orca-tools"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Lets tests fetch pages from a plain-HTTP server on this machine.
+test-utils = []
+
 [dependencies]
 cap-std = "3.4"
 orca-core = { path = "../orca-core" }

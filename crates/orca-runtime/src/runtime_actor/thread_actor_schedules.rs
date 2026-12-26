@@ -187,12 +187,18 @@ impl ScheduleRuns {
             Some(StopCause::Wake { duration, .. }) => Some(*duration),
             _ => None,
         };
+        // Its report is marked when the run, or an agent under it, read
+        // content from outside the workspace.
+        let external_read = Some(run.view.agent_task_id.as_str())
+            .filter(|id| !id.is_empty())
+            .and_then(|id| registry.external_read_in_tree(id));
         let outcome = store.settle_run_with_details(
             id,
             pending.end.clone(),
             &Local,
             duration,
             pending.background_stopped,
+            external_read.as_deref(),
         );
         if let Err(error) = &outcome
             && !matches!(error, ScheduleError::NotFound(_))
@@ -365,11 +371,14 @@ impl ThreadActor {
             let notes = store
                 .notes(&run.task.id)
                 .map_err(|error| error.to_string())?;
+            let notes_read = store
+                .notes_read(&run.task.id)
+                .map_err(|error| error.to_string())?;
             let controller = self
                 .agent_controller
                 .clone()
                 .ok_or_else(|| "the agent runtime is unavailable".to_string())?;
-            Ok::<_, String>((owner_session.to_owned(), notes, controller))
+            Ok::<_, String>((owner_session.to_owned(), (notes, notes_read), controller))
         };
         let registry = &self.handle.task_registry;
         let description = format!("{} · scheduled", run.task.name);
@@ -435,14 +444,22 @@ impl ThreadActor {
             },
         );
         let previous_thread = self.schedule_runs.ended_threads.get(&run.task.id).cloned();
-        let started = prepared.and_then(|(owner_session, notes, controller)| {
+        let started = prepared.and_then(|(owner_session, (notes, notes_read), controller)| {
             let agent = agent.as_ref().expect("prepared admitted run");
+            // Notes a run wrote after reading outside the workspace: this run
+            // reads them too, and its report counts that.
+            if let Some(read) = notes_read.as_deref() {
+                registry.record_external_read(&agent.id, read)?;
+            }
+            let (prompt, typed) = run_prompt(&run, &notes, notes_read.as_deref(), &Local);
             let launch = AgentLaunchRequest {
                 agent_id: agent.id.clone(),
                 task_registry: registry.clone(),
                 description,
-                prompt: run_prompt(&run, &notes, &Local),
+                prompt,
+                typed: Some(typed),
                 model: None,
+                reasoning_effort: None,
                 subagent_type: SubagentType::General,
                 mode: AgentRunMode::Sync,
                 config: run_config(&self.config, &run.task),

@@ -281,7 +281,9 @@ fn tool_target(name: &ToolName, arguments: &Value) -> Option<String> {
             .as_str()
             .or_else(|| arguments["prompt"].as_str())
             .map(String::from),
-        ToolName::WebSearch => arguments["query"].as_str().map(String::from),
+        ToolName::WebSearch | ToolName::HistorySearch => {
+            arguments["query"].as_str().map(String::from)
+        }
         ToolName::UpdatePlan => arguments["plan"]
             .as_array()
             .map(|plan| format!("{} items", plan.len())),
@@ -338,6 +340,11 @@ mod tests {
                 ToolName::ReadSkill,
                 serde_json::json!({"id":"review"}),
                 Some("review"),
+            ),
+            (
+                ToolName::HistorySearch,
+                serde_json::json!({"query":"release script","scope":"all"}),
+                Some("release script"),
             ),
             (
                 ToolName::Workflow,

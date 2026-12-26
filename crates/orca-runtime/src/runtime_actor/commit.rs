@@ -277,6 +277,20 @@ where
             || !self.admission_terminals.is_empty()
     }
 
+    /// Whether the end of an operation whose admission failed is still being
+    /// tried: its stop (a repair) or its terminal.
+    pub(crate) fn has_admission_recovery(&self) -> bool {
+        !self.admission_repairs.is_empty() || !self.admission_terminals.is_empty()
+    }
+
+    pub(crate) fn admission_recovery_operation_ids(&self) -> Vec<surface::SurfaceOperationId> {
+        self.admission_repairs
+            .keys()
+            .chain(self.admission_terminals.keys())
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn has_admission_repair(&self, operation_id: &surface::SurfaceOperationId) -> bool {
         self.admission_repairs.contains_key(operation_id)
     }

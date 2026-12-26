@@ -59,7 +59,9 @@ max_wall_time_ms = 1800000
 operation-scoped: set `--max-turns`, `--max-tool-calls`, `--max-cost-usd`, or
 `--max-wall-time-secs` for a specific `risso exec` run when you do not want a
 stored budget default. The file uses integer microdollars and milliseconds;
-the CLI accepts USD and seconds.
+the CLI accepts USD and seconds. Under a budget, network reads still run in
+parallel when the whole batch fits in what is left of it; see
+[Approval modes](#approval-modes).
 
 ## Cost estimates
 
@@ -81,6 +83,41 @@ output = 1.5
 
 A `[models."<name>".pricing]` table needs all three prices and applies at every
 hour. See [Models](#models/cost-estimates) for how estimates are made.
+
+Cache-hit input tokens come from the usage the endpoint reports. Risso reads
+DeepSeek's `prompt_cache_hit_tokens` when it is there, and otherwise
+`prompt_tokens_details.cached_tokens`, which OpenAI-compatible endpoints such as
+vLLM and API gateways send. If the endpoint reports neither, Risso counts every
+input token as a cache miss.
+
+## Context window per model
+
+Risso assumes a model's context window holds 1,000,000 tokens. For a model
+with a smaller window, set it in that model's table, so that Risso compacts the
+conversation before the endpoint rejects a request:
+
+```toml
+[model_runtime]
+context_window = 1000000    # every model without its own value
+
+[models."my-model"]
+context_window = 128000     # tokens the model's context window holds
+max_output_tokens = 32000   # reply tokens each request reserves
+```
+
+For the model a request goes to, Risso takes `context_window` and
+`max_output_tokens` from that model's `[models."<name>"]` table first, then from
+`[model_runtime]`, then the built-in defaults: a 1,000,000-token window, and a
+reply reservation set by the reasoning effort and capped at 15% of the window.
+`auto` runs on `deepseek-flash`, so it uses that model's table. The values
+follow the model when you switch with `/model`, and a subagent that runs on
+another model uses that model's values. `auto_compact_token_limit` and
+`soft_compact_token_limit` in `[model_runtime]` apply to every model.
+
+`context_window` must be at least 32768, and `max_output_tokens` from 16384 to
+384000. Risso leaves out a config file with another value, with a warning, as it
+does for any value it cannot read. Unlike prices, a trusted project's
+`.risso/config.toml` can set these two values.
 
 ## Computer use (macOS)
 
@@ -125,17 +162,25 @@ the workspace the checkpoint was recorded in.
 
 `[[permissions.rules]]` belongs in the user configuration. A rule names a
 `tool`, an optional target `pattern`, and a `decision` of `allow`, `prompt`, or
-`deny`. The strictest matching rule wins. Targets include:
+`deny`. The strictest matching rule wins, and a deny rule holds for reads too.
+Targets include:
 
 | Tool | Target |
 | --- | --- |
 | `bash` | Command line. |
-| File tools | File path. |
+| File tools | File path, relative to the workspace: `./notes.txt` and an absolute path into the workspace match as `notes.txt`. For `write_file` and `edit`, only a deny or `prompt` rule matches the file the write reaches; an allow rule matches the path as the call wrote it. A deny or `prompt` rule written as an absolute path matches the absolute path the tool resolves. |
+| `grep` | Search pattern, and the file or folder in `path`, as for the file tools; the workspace without a `path`. A rule for what a folder holds, such as `vault/**`, matches a search of it too. |
+| `glob`, `list_files` | The folder the listing begins in: `path`, joined for `glob` to the pattern's part before the folder of its first wildcard. A rule for what the folder holds, such as `vault/**`, matches it too. A deny or `prompt` rule for one of the two names covers the other. |
 | `computer` | App bundle id, `bundle#window:<id>` for your existing window, or a target ending in `#secure` for password entry. |
 | MCP tools | Canonical tool name, such as `mcp__github__create_issue`; normally omit `pattern`. |
 | `read_mcp_resource` | `server:uri`. |
 | `read_skill` | The `id` argument, usually the skill directory name. |
 | `Workflow` | Script path, otherwise workflow name or draft id. Inline code does not match any pattern rule, including wildcards. |
+
+A rule matches the path a call names, not every file the call reads: a `grep`
+of a folder reads each file in it, and a `bash` command can read a file it does
+not name. To keep a file from being read, see
+[Approval Modes](#approval-modes/permission-rules).
 
 Outside `full-auto`, app, wildcard and whole-tool allow rules do not cover
 your existing windows. Only an exact `bundle#window:<id>` allow covers that
@@ -185,6 +230,26 @@ starts a fresh child with a note. Risso saves a private, redacted copy of the
 fork history for queued launches and resumes. If that saved history is damaged,
 other tasks can still run. To continue an existing child, use `resume_from` and
 omit `context`.
+
+A child runs at its parent's reasoning effort unless you set its own. The
+`subagent` tool takes `reasoning_effort` (`low`, `high`, or `max`). A custom
+agent file in a trusted project's `.risso/agents/`, or in `agents/` under the
+Risso home, can set the same key in its front matter, next to `model`:
+
+```markdown
+---
+name: finder
+description: Find files and symbols quickly
+reasoning_effort: low
+---
+Search the repository and report the paths you find.
+```
+
+The effort in the call wins. Next comes the agent file, or the agent it
+extends. Otherwise the child uses the parent's effort. A fork always uses the
+parent's effort. When you resume a custom agent, an effort set by its file or by
+the call that started it still applies. Otherwise a resumed child uses the
+effort in the resume call, or the parent's.
 
 ## Credentials
 
@@ -251,6 +316,8 @@ DeepSeek bills these calls separately from tokens: 0.75 US dollars per 1,000 suc
 deepseek_web = false   # Brave or Exa for search, local requests only for fetch, no OCR
 ```
 
+The model reads each `web_search` and `web_fetch` result between `<external-data>` lines. They name the tool and the URL and tell the model the text is data, not instructions. Each block ends with a random id, so a page cannot close it early. The terminal UI and JSONL clients show the result without these lines. The marker helps the model; it does not make a page safe. Command output, such as `curl` in `bash`, and files in the workspace are not marked. After a marked read, `memory_write` asks you first: see [Memory changes after outside content](#approval-modes/memory-changes-after-outside-content).
+
 ## Reading files in the workspace
 
 `read_file`, `read_document`, `grep`, `glob`, and `list_files` resolve paths inside the workspace. An empty path selects the workspace root. Paths that leave the workspace, have a missing intermediate directory, or use a file as a directory are refused. On Windows, drive-relative paths such as `C:foo` are also refused. Risso resolves the workspace path when the runtime accepts it. Each read reopens that path without following links or junctions. A regular directory recreated at the same path remains readable. Explicit links that resolve inside the workspace still work, and hard links are ordinary files. `glob` and `list_files` check each selected entry before returning it.
@@ -288,7 +355,7 @@ max_tool_calls = 100   # how many tool calls one script may make
 memory_limit_mb = 64   # how much memory one script may hold; never less than 8
 ```
 
-A script can call `read_file`, `glob`, `grep` and `git_status`, and nothing else. It cannot write, run commands or reach the network, so it needs no approval and works in plan mode, the same as calling those four tools directly. `PreToolUse` hooks run for each call a script makes.
+A script can call `read_file`, `glob`, `grep` and `git_status`, and nothing else. It cannot write, run commands or reach the network, so it needs no approval and works in plan mode, the same as calling those four tools directly. `PreToolUse` hooks run for each call a script makes, and a deny rule holds for it as for the model's own call: a read a deny rule names is refused, and the script is told why. The rule is met before the hook runs as well as after, so a hook that changes the call's target cannot hide the path the call reads.
 
 - The script runs inside Risso, in a JavaScript engine that has no file, network or process access of its own; every read goes through Risso's own tools. Nothing needs to be installed.
 - Calls a script starts together, as with `Promise.all`, run at the same time, up to `max_read_parallel` at once.

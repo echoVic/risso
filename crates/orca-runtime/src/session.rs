@@ -57,6 +57,7 @@ pub struct InteractiveSession {
     pub(crate) user_workflow_directory: Option<PathBuf>,
     conversation: Conversation,
     writer: Option<SessionWriter>,
+    deferred_resume_updates: Option<Vec<Message>>,
     session_id: Option<String>,
     completion_error: Option<String>,
     instructions: ProjectInstructions,
@@ -72,6 +73,30 @@ pub struct InteractiveSession {
     task_registry: TaskRegistry,
     last_manual_compaction: Option<ManualCompactionOutcome>,
     runtime_extensions: Option<std::sync::Arc<crate::extension::ExtensionData>>,
+}
+
+fn persist_resume_prompt_updates(writer: &mut SessionWriter, updates: &[Message]) {
+    for update in updates {
+        if let Err(error) = writer.append_message(update) {
+            eprintln!("risso: warning: history write failed: {error}");
+            writer.mark_degraded();
+            break;
+        }
+    }
+}
+
+fn load_resumed_conversation(
+    transcript: &SessionTranscript,
+    system_prompt: String,
+    cwd: &Path,
+) -> Conversation {
+    let mut conversation =
+        crate::history::resume_conversation_in_cwd(transcript, system_prompt, cwd);
+    conversation.strip_legacy_pinned_volatile();
+    conversation.strip_legacy_summary_messages();
+    conversation.unpin_delivered_notices();
+    crate::instructions::refresh_nested_instructions(&mut conversation, cwd);
+    conversation
 }
 
 pub(crate) struct InteractiveSessionRuntimeParts<'a> {
@@ -386,7 +411,7 @@ pub(crate) fn bootstrap_agent_conversation(
     }
     crate::skill_context::refresh_catalog(&mut conversation, cwd);
     conversation.add_user(prompt.to_string());
-    crate::skill_context::append_mentions(&mut conversation, None, cwd, prompt)
+    crate::skill_context::append_mentions(&mut conversation, None, cwd, prompt, None)
         .expect("appending skill context without a writer cannot fail");
     conversation
 }
@@ -476,6 +501,7 @@ impl InteractiveSession {
             mcp_registry,
             prepared_record_meta,
             None,
+            false,
         )
     }
 
@@ -486,6 +512,7 @@ impl InteractiveSession {
         mcp_registry: McpRegistry,
         prepared_record_meta: Option<SessionMeta>,
         runtime_thread_id: Option<String>,
+        defer_resume_writes: bool,
     ) -> io::Result<Self> {
         crate::pricing::refresh::ensure_background_refresh(config.pricing_refresh);
         // Like build_run_config (also used by detached workers), install the
@@ -530,12 +557,7 @@ impl InteractiveSession {
                     Some(t) => t,
                     None => store.load_session(selector)?,
                 };
-                let mut conv =
-                    crate::history::resume_conversation_in_cwd(&transcript, system_prompt, &cwd);
-                conv.strip_legacy_pinned_volatile();
-                conv.strip_legacy_summary_messages();
-                conv.unpin_delivered_notices();
-                crate::instructions::refresh_nested_instructions(&mut conv, &cwd);
+                let conv = load_resumed_conversation(&transcript, system_prompt, &cwd);
                 (conv, Some(transcript))
             }
             HistoryMode::ResumeAt {
@@ -551,12 +573,7 @@ impl InteractiveSession {
                 // calls) are not replayed to the model.
                 let transcript =
                     crate::thread_store::truncate_transcript_at_boundary(&transcript, resume_at)?;
-                let mut conv =
-                    crate::history::resume_conversation_in_cwd(&transcript, system_prompt, &cwd);
-                conv.strip_legacy_pinned_volatile();
-                conv.strip_legacy_summary_messages();
-                conv.unpin_delivered_notices();
-                crate::instructions::refresh_nested_instructions(&mut conv, &cwd);
+                let conv = load_resumed_conversation(&transcript, system_prompt, &cwd);
                 (conv, Some(transcript))
             }
             HistoryMode::Record | HistoryMode::Disabled => {
@@ -586,7 +603,9 @@ impl InteractiveSession {
             &current_prompt,
             resume_boundary,
         );
-        conversation.messages.extend(prompt_updates.iter().cloned());
+        if !defer_resume_writes {
+            conversation.messages.extend(prompt_updates.iter().cloned());
+        }
         let usage_baseline = if matches!(
             config.history_mode,
             HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. }
@@ -599,6 +618,7 @@ impl InteractiveSession {
             UsageTotals::default()
         };
         let mut session_id = None;
+        let mut deferred_resume_updates = None;
         let writer = match &config.history_mode {
             HistoryMode::Disabled => None,
             // Resume continues the original thread: keep its session id and
@@ -607,15 +627,18 @@ impl InteractiveSession {
             HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. } => match loaded_transcript {
                 Some(transcript) => {
                     let thread_session_id = transcript.meta.session_id.clone();
-                    match SessionWriter::append_to_existing(transcript.path) {
+                    let writer = if defer_resume_writes {
+                        SessionWriter::open_for_runtime_resume(transcript.path)
+                    } else {
+                        SessionWriter::append_to_existing(transcript.path)
+                    };
+                    match writer {
                         Ok(mut writer) => {
                             session_id = Some(thread_session_id);
-                            for update in &prompt_updates {
-                                if let Err(error) = writer.append_message(update) {
-                                    eprintln!("risso: warning: history write failed: {error}");
-                                    writer.mark_degraded();
-                                    break;
-                                }
+                            if defer_resume_writes {
+                                deferred_resume_updates = Some(prompt_updates);
+                            } else {
+                                persist_resume_prompt_updates(&mut writer, &prompt_updates);
                             }
                             Some(writer)
                         }
@@ -732,6 +755,7 @@ impl InteractiveSession {
             user_workflow_directory,
             conversation,
             writer,
+            deferred_resume_updates,
             session_id,
             completion_error: None,
             instructions,
@@ -783,9 +807,69 @@ impl InteractiveSession {
         self.writer.as_mut()
     }
 
+    pub(crate) fn append_runtime_resume_usage(&self) -> io::Result<()> {
+        if let Some(writer) = self.writer.as_ref()
+            && self.deferred_resume_updates.is_some()
+        {
+            writer.append_usage_baseline()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_runtime_resume(&mut self) -> io::Result<()> {
+        if let (Some(writer), Some(updates)) =
+            (&mut self.writer, self.deferred_resume_updates.take())
+        {
+            for update in &updates {
+                writer.append_message(update)?;
+            }
+            self.conversation.messages.extend(updates);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reload_runtime_resume_history(&mut self, config: &RunConfig) -> io::Result<()> {
+        let Some(path) = self.writer_path() else {
+            return Ok(());
+        };
+        let transcript = match &config.history_mode {
+            HistoryMode::ResumeAt { resume_at, .. } => {
+                crate::thread_store::read_transcript_until(path, resume_at)?
+            }
+            _ => crate::thread_store::read_transcript(path)?,
+        };
+        let cwd = config
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let prompt = self
+            .conversation
+            .compaction_system_prompt
+            .as_ref()
+            .or_else(|| self.conversation.messages.first())
+            .and_then(Message::content_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut conversation = load_resumed_conversation(&transcript, prompt, &cwd);
+        conversation.compaction_system_prompt = self.conversation.compaction_system_prompt.take();
+        self.replace_conversation(conversation);
+        self.mcp_registry =
+            crate::mcp_startup::restore_tool_scope(self.mcp_registry.clone(), &self.conversation);
+        Ok(())
+    }
+
     /// Path of the live transcript, when this session is being recorded.
     pub(crate) fn writer_path(&self) -> Option<&Path> {
         self.writer.as_ref().map(SessionWriter::path)
+    }
+
+    pub(crate) fn unsaved_background_reply_ranges(
+        &self,
+    ) -> io::Result<Vec<std::ops::Range<usize>>> {
+        self.writer.as_ref().map_or_else(
+            || Ok(Vec::new()),
+            |writer| writer.unsaved_background_reply_ranges(&self.conversation.messages),
+        )
     }
 
     /// Durable session id of the live transcript, when known.
@@ -1066,6 +1150,25 @@ impl InteractiveSession {
         }
     }
 
+    pub(crate) fn append_pending_steer(&mut self, steer: &crate::lifecycle::SteerInput) {
+        use orca_core::conversation::UserOrigin;
+
+        let message = Message::user(steer.text.clone()).with_user_origin(UserOrigin::Steer);
+        crate::runtime_steer::note_steered_resources(&mut self.conversation, &steer.text);
+        self.conversation.messages.push(message.clone());
+        if let Some((id, turn)) = &steer.item {
+            if let Some(writer) = &self.writer
+                && let Err(error) =
+                    writer.append_identified_message(id.clone(), turn.clone(), &message)
+            {
+                eprintln!("risso: warning: history write failed: {error}");
+                self.writer = None;
+            }
+        } else {
+            self.append_message(&message);
+        }
+    }
+
     pub fn complete(&mut self, status: &str) {
         self.complete_with_error(status, None);
     }
@@ -1111,8 +1214,22 @@ impl InteractiveSession {
         self.complete_with_error_durable(status, error)
     }
 
-    pub fn backtrack_last_user(&mut self) -> Option<String> {
-        self.conversation.backtrack_last_user()
+    /// Takes back the last message the person sent, with everything after
+    /// it, and returns what they typed of it, for the composer. A recorded
+    /// conversation saves it: see [`crate::rewind::take_back_last_message`].
+    pub fn backtrack_last_user(&mut self, config: &RunConfig) -> io::Result<Option<String>> {
+        Ok(self
+            .take_back_last_message(config)?
+            .map(|prompt| prompt.text))
+    }
+
+    /// [`Self::backtrack_last_user`], saying when the person typed none of
+    /// the message: then it comes back whole, marked untyped.
+    pub fn take_back_last_message(
+        &mut self,
+        config: &RunConfig,
+    ) -> io::Result<Option<orca_core::conversation::RestoredPrompt>> {
+        crate::rewind::take_back_last_message(self, config)
     }
 
     pub fn set_model(&mut self, model: Option<&str>) {
@@ -1129,18 +1246,23 @@ impl InteractiveSession {
         if parts.recorded && parts.writer.is_none() {
             return Ok(());
         }
+        // Between turns: the next turn reads what is delivered now.
         feed.deliver_reports(
             store,
             parts.conversation,
             parts.writer,
             || surface_seq,
             |_| Ok(()),
+            crate::schedules::delivery::NoticeReader::NextTurn,
         )
     }
 
     pub fn add_pinned_context(&mut self, content: String) {
         self.conversation.add_user_pinned(content);
-        if let Some(message) = self.conversation.messages.last().cloned() {
+        // Risso wrote it: a reload must not take it for a person's prompt.
+        if let Some(message) = self.conversation.messages.pop() {
+            let message = message.with_user_origin(orca_core::conversation::UserOrigin::Risso);
+            self.conversation.messages.push(message.clone());
             self.append_message(&message);
         }
     }
@@ -1215,8 +1337,8 @@ impl InteractiveSession {
         let compaction = orca_provider::context::compact_with_summary_settled(
             config.provider,
             &candidate,
-            &orca_provider::context::ContextConfig::for_model_with_runtime(
-                provider_config.model.as_deref(),
+            &orca_provider::context::ContextConfig::for_selection(
+                &config.model,
                 &config.model_runtime,
                 config.reasoning_effort,
             ),
@@ -1286,31 +1408,27 @@ fn start_writer_with_messages(
 ) -> Option<SessionWriter> {
     match store.start_writer_from_meta(meta) {
         Ok(mut writer) => {
-            for message in &conversation.messages {
-                if let Err(error) = writer.append_legacy_message(message) {
-                    eprintln!("risso: warning: history write failed: {error}");
-                    return None;
-                }
-            }
-            for version in conversation.nested_instructions.versions.values() {
-                if let Err(error) = writer.append_nested_instruction(version) {
-                    eprintln!("risso: warning: history write failed: {error}");
-                    return None;
-                }
-            }
+            // The summary stands for what came before the messages, so it is
+            // saved before them: a cut among them keeps it.
             if !conversation.summary.is_empty() {
                 let inherited_marker = conversation
                     .summary
                     .latest_rolling()
                     .map(|text| text.to_string())
                     .unwrap_or_default();
-                let count = conversation.messages.len();
-                if let Err(error) = writer.append_summary_state(
-                    count,
-                    count,
-                    inherited_marker,
-                    &conversation.summary,
-                ) {
+                if let Err(error) =
+                    writer.append_summary_state(0, 0, inherited_marker, &conversation.summary)
+                {
+                    eprintln!("risso: warning: history write failed: {error}");
+                    return None;
+                }
+            }
+            if let Err(error) = writer.append_copied_messages(&conversation.messages) {
+                eprintln!("risso: warning: history write failed: {error}");
+                return None;
+            }
+            for version in conversation.nested_instructions.versions.values() {
+                if let Err(error) = writer.append_nested_instruction(version) {
                     eprintln!("risso: warning: history write failed: {error}");
                     return None;
                 }
@@ -2177,6 +2295,7 @@ mod tests {
                     system_prompt: "Report source findings.".to_string(),
                     allowed_tools: vec!["computer".to_string(), "read_file".to_string()],
                     model: None,
+                    reasoning_effort: None,
                 },
             );
             let session = InteractiveSession::new_with_preloaded_and_mcp_registry(
@@ -2547,6 +2666,7 @@ mod tests {
                     system_prompt: "Report source findings.".into(),
                     allowed_tools: vec!["read_file".into()],
                     model: None,
+                    reasoning_effort: None,
                 },
             );
             assert!(
@@ -3044,7 +3164,7 @@ mod tests {
             session.append_message(&last);
 
             assert_eq!(
-                session.backtrack_last_user(),
+                session.backtrack_last_user(&cfg).expect("backtrack"),
                 Some("first prompt".to_string())
             );
             assert_eq!(session.conversation().messages.len(), 1);
@@ -3063,6 +3183,8 @@ mod tests {
                     content: "previous".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 })
                 .expect("message");
             writer.complete("success").expect("complete");
@@ -3159,6 +3281,8 @@ mod tests {
                     content: "previous".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 })
                 .expect("message");
             writer.complete("success").expect("complete");

@@ -591,7 +591,20 @@ impl AppState {
         let tool = pending_tool_call.name.clone();
         let target = pending_tool_call.target.clone();
         let background_task_id = task.id.clone();
-        let preview = pending_tool_call.arguments.clone();
+        // What changed in a changed MCP tool leads the card, as it leads
+        // the card of a call waiting in the conversation, until the person
+        // accepts that definition in `/mcp`. Only a card that shows it can
+        // confirm that definition.
+        let accepted =
+            self.mcp_definition_accepted(&tool, pending_tool_call.mcp_definition_digest.as_deref());
+        let (preview, shown_mcp_definition_digest) = match &pending_tool_call.mcp_definition_change
+        {
+            Some(change) if !accepted => (
+                format!("{change}\n\n{}", pending_tool_call.arguments),
+                pending_tool_call.mcp_definition_digest.clone(),
+            ),
+            _ => (pending_tool_call.arguments.clone(), None),
+        };
         let options = ApprovalDialog::options_for(&tool, target.as_deref());
         self.set_status(AppStatus::WaitingApproval);
         self.approval_dialog = Some(ApprovalDialog {
@@ -601,6 +614,7 @@ impl AppState {
             target,
             permission_kind: None,
             background_task_id: Some(background_task_id),
+            shown_mcp_definition_digest,
             selected: 0,
             options,
             diff: Some(preview),
@@ -663,7 +677,10 @@ impl AppState {
         if self.conversation_target().task_id().is_none() {
             self.background_workflow_tasks = tasks.clone();
         }
-        let was_suppressing_background_output = self.suppress_background_main_session_output;
+        let had_backgrounded_running_main_session = self
+            .workflow_tasks()
+            .iter()
+            .any(is_backgrounded_running_main_session);
         let has_backgrounded_running_main_session =
             tasks.iter().any(is_backgrounded_running_main_session);
         let had_backgrounded_approval_main_session = self
@@ -672,12 +689,8 @@ impl AppState {
             .any(is_backgrounded_approval_main_session);
         let has_backgrounded_approval_main_session =
             tasks.iter().any(is_backgrounded_approval_main_session);
-        self.suppress_background_main_session_output = has_backgrounded_running_main_session;
-        if has_backgrounded_running_main_session {
-            self.set_status(AppStatus::Idle);
-        }
         let should_reveal_background_task =
-            has_backgrounded_running_main_session && !was_suppressing_background_output;
+            has_backgrounded_running_main_session && !had_backgrounded_running_main_session;
         let should_reveal_background_approval =
             has_backgrounded_approval_main_session && !had_backgrounded_approval_main_session;
         let selected_was_backgrounded_main_session = self

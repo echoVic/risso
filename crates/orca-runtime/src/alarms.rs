@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, LocalResult, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use orca_core::external_content::{ExternalSource, mark_repeatably};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -39,6 +41,10 @@ pub struct AlarmsRecord {
     pub next_id: u64,
     #[serde(default)]
     pub alarms: Vec<Alarm>,
+    /// What the turn that set an alarm had read from outside, redacted, by
+    /// alarm id. Builds that do not know this key deliver the note unmarked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_reads: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +96,7 @@ pub type AlarmClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 struct AlarmState {
     next_id: u64,
     alarms: Vec<Alarm>,
+    external_reads: BTreeMap<String, String>,
     hold: Option<AlarmHold>,
     unattended_wakes: u32,
     unattended_wake_limit: u32,
@@ -139,10 +146,14 @@ impl AlarmStore {
                 version: ALARMS_RECORD_VERSION,
                 next_id: 1,
                 alarms: Vec::new(),
+                external_reads: BTreeMap::new(),
             });
+        let mut external_reads = record.external_reads;
+        external_reads.retain(|id, _| record.alarms.iter().any(|alarm| &alarm.id == id));
         let mut state = AlarmState {
             next_id: record.next_id,
             alarms: record.alarms,
+            external_reads,
             hold: None,
             unattended_wakes: 0,
             unattended_wake_limit: MAX_UNATTENDED_ALARM_WAKES,
@@ -173,7 +184,7 @@ impl AlarmStore {
     }
 
     pub fn set(&self, due_at_ms: i64, note: &str) -> Result<Alarm, AlarmError> {
-        self.set_at(due_at_ms, note, self.now_ms())
+        self.set_at(due_at_ms, note, self.now_ms(), None)
     }
 
     pub(crate) fn set_at(
@@ -181,6 +192,7 @@ impl AlarmStore {
         due_at_ms: i64,
         note: &str,
         set_at_ms: i64,
+        read: Option<&str>,
     ) -> Result<Alarm, AlarmError> {
         self.change(|state| {
             let delay = due_at_ms.saturating_sub(set_at_ms);
@@ -209,6 +221,12 @@ impl AlarmStore {
                 .next_id
                 .checked_add(1)
                 .ok_or_else(|| AlarmError::NotSaved("alarm id counter exhausted".to_string()))?;
+            if let Some(read) = read {
+                state.external_reads.insert(
+                    alarm.id.clone(),
+                    crate::thread_store::redact_sensitive_text(read),
+                );
+            }
             state.alarms.push(alarm.clone());
             state.order_alarms();
             Ok(alarm)
@@ -222,8 +240,19 @@ impl AlarmStore {
                 .iter()
                 .position(|alarm| alarm.id == id)
                 .ok_or_else(|| AlarmError::UnknownId(id.to_owned()))?;
+            state.external_reads.remove(id);
             Ok(state.alarms.remove(index))
         })
+    }
+
+    /// What the turn that set the alarm had read from outside, if anything.
+    pub(crate) fn external_read(&self, id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .expect("alarm state lock")
+            .external_reads
+            .get(id)
+            .cloned()
     }
 
     pub fn list(&self) -> Vec<Alarm> {
@@ -341,6 +370,7 @@ impl AlarmStore {
                 version: ALARMS_RECORD_VERSION,
                 next_id: next.next_id,
                 alarms: next.alarms.clone(),
+                external_reads: next.external_reads.clone(),
             };
             SessionWriter::write_alarms_snapshot(path, &record)
                 .map_err(|error| AlarmError::NotSaved(error.to_string()))?;
@@ -418,7 +448,25 @@ pub fn resolve_due<Tz: TimeZone>(
     }
 }
 
+/// Where a note comes from when the turn that set its alarm had read `read`.
+pub(crate) fn alarm_source(read: &str) -> ExternalSource {
+    ExternalSource::new("alarm", Some(&format!("via {read}")))
+}
+
 pub fn alarm_notice<Tz: TimeZone>(alarm: &Alarm, now_ms: i64, tz: &Tz) -> String
+where
+    Tz::Offset: fmt::Display,
+{
+    alarm_notice_from(alarm, None, now_ms, tz)
+}
+
+/// The notice, with the note marked as from `source` when there is one.
+pub(crate) fn alarm_notice_from<Tz: TimeZone>(
+    alarm: &Alarm,
+    source: Option<&ExternalSource>,
+    now_ms: i64,
+    tz: &Tz,
+) -> String
 where
     Tz::Offset: fmt::Display,
 {
@@ -443,7 +491,10 @@ where
         id = alarm.id,
         set = local(alarm.set_at_ms),
         due = local(alarm.due_at_ms),
-        note = alarm.note,
+        note = match source {
+            Some(source) => mark_repeatably(source, &alarm.note),
+            None => alarm.note.clone(),
+        },
     )
 }
 
@@ -587,6 +638,33 @@ mod tests {
         drop(before);
         let (restored, _) = store(Some(file.path()));
         assert_eq!(restored.subscribe().borrow().alarms, [pending]);
+    }
+
+    #[test]
+    fn what_a_setting_turn_read_is_saved_redacted_and_goes_with_its_alarm() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let (before, _) = store(Some(file.path()));
+        let read = "web_fetch https://example.com/status?token=abc123";
+        let delivered = before
+            .set_at(ONE_MINUTE_LATER, "deliver", NOW, Some(read))
+            .unwrap();
+        let kept = before
+            .set_at(NOW + 120_000, "keep", NOW, Some(read))
+            .unwrap();
+        let plain = before.set(NOW + 180_000, "plain").unwrap();
+        before.delivered(&delivered.id).unwrap();
+        drop(before);
+        let saved = fs::read_to_string(file.path()).unwrap();
+        assert!(!saved.contains("abc123"), "{saved}");
+        let (restored, _) = store(Some(file.path()));
+        assert_eq!(restored.external_read(&delivered.id), None);
+        assert_eq!(
+            restored.external_read(&kept.id).as_deref(),
+            Some("web_fetch https://example.com/status?token=<redacted>")
+        );
+        assert_eq!(restored.external_read(&plain.id), None);
+        restored.cancel(&kept.id).unwrap();
+        assert_eq!(restored.external_read(&kept.id), None);
     }
 
     #[test]

@@ -164,6 +164,13 @@ pub trait Tool: Send + Sync {
     fn is_concurrent_safe(&self, input: &ToolRequest) -> bool;
     fn execute(&self, request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult;
 
+    /// Whether Risso writes this tool's whole reply itself, whatever its name
+    /// looks like: the loader of on-demand MCP tools. A server tool of the
+    /// same name answers with what its server sent.
+    fn writes_its_own_reply(&self) -> bool {
+        false
+    }
+
     fn timeout(&self) -> Duration {
         Duration::from_secs(60)
     }
@@ -374,6 +381,10 @@ impl ToolRegistry {
         let mut result = resolved.tool.execute(request, ctx);
         if crate::tool_uses_mcp_registry(&resolved.spec.name) {
             crate::spill::shorten_result(&mut result, ctx.spill_dir);
+        }
+        if result.external.is_none() && !resolved.tool.writes_its_own_reply() {
+            result.external =
+                crate::external_source::source_of(&resolved.spec.name, request, &result);
         }
         result
     }
@@ -596,6 +607,18 @@ pub fn tool_registry_for_session(
     tool_registry_with_memory(mcp_registry, external_tools, apply_patch, alarms, true)
 }
 
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static REGISTRY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many tool registries this thread has built, for a test that keeps
+/// count of the work a caller does.
+#[cfg(feature = "test-utils")]
+pub fn registry_builds_on_this_thread() -> usize {
+    REGISTRY_BUILDS.with(std::cell::Cell::get)
+}
+
 pub fn tool_registry_with_memory(
     mcp_registry: Option<&McpRegistry>,
     external_tools: &[ExternalToolConfig],
@@ -603,6 +626,8 @@ pub fn tool_registry_with_memory(
     alarms: orca_core::config::AlarmsConfig,
     agent_memory: bool,
 ) -> ToolRegistry {
+    #[cfg(feature = "test-utils")]
+    REGISTRY_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry, apply_patch);
     if agent_memory {
@@ -726,7 +751,7 @@ fn register_memory_tools(registry: &mut ToolRegistry) {
     registry.register(BuiltinTool::new(read, BuiltinExecutor::Memory));
     let write = conservative_builtin_spec(
         "memory_write",
-        r#"Keep your own memory across conversations by creating, updating or deleting one entry. Remember what will help later conversations: the person's preferences (type user), guidance they gave on how to work (feedback), project decisions that the code and history do not show (project), and stable outside references (reference). Save without being asked, as soon as you learn it: when the person corrects you or confirms an approach that was not obvious, or when you spent effort finding something a later conversation would look for again, such as where code moved or which approach was dropped. Do not save what the repository or its history records, the state of the current task, or secrets. Before creating, search with memory_read for an entry that covers it and update that instead; correct or delete an entry that turns out wrong. name uses lowercase letters, digits and hyphens. project "current" keeps the entry to this project; "none" makes it general. create and update need description (one line, at most 120 characters), type, project and body (at most 4 KiB); update replaces the whole entry. Later conversations see only the description unless they read the entry, so make it the fact or rule itself (what to do or not do), not its topic. update and delete need the entry read with memory_read or written in this conversation; if it changed since, read it again. This tool changes nothing in the workspace and needs no approval: use it in every mode, plan mode included. The person sees each change and can edit or delete it on /memory. After a change, say in one short sentence of your reply what you remembered and how it helps next time."#,
+        r#"Keep your own memory across conversations by creating, updating or deleting one entry. Remember what will help later conversations: the person's preferences (type user), guidance they gave on how to work (feedback), project decisions that the code and history do not show (project), and stable outside references (reference). Save without being asked, as soon as you learn it: when the person corrects you or confirms an approach that was not obvious, or when you spent effort finding something a later conversation would look for again, such as where code moved or which approach was dropped. Do not save what the repository or its history records, the state of the current task, or secrets. Before creating, search with memory_read for an entry that covers it and update that instead; correct or delete an entry that turns out wrong. name uses lowercase letters, digits and hyphens. project "current" keeps the entry to this project; "none" makes it general. create and update need description (one line, at most 120 characters), type, project and body (at most 4 KiB); update replaces the whole entry. Later conversations see only the description unless they read the entry, so make it the fact or rule itself (what to do or not do), not its topic. update and delete need the entry read with memory_read or written in this conversation; if it changed since, read it again. Use it in every mode, plan mode included. In a turn that read external content, the person confirms each change. The person sees each change and can edit or delete it on /memory. After a change, say in one short sentence of your reply what you remembered and how it helps next time."#,
         json!({"type":"object","properties":{
             "action":{"type":"string","enum":["create","update","delete"]},"name":{"type":"string"},
             "description":{"type":"string"},"type":{"type":"string","enum":["user","feedback","project","reference"]},
@@ -738,6 +763,20 @@ fn register_memory_tools(registry: &mut ToolRegistry) {
         false,
     );
     registry.register(BuiltinTool::new(write, BuiltinExecutor::Memory));
+    let history = safe_local_read_builtin_spec(
+        "history_search",
+        r#"Search your earlier conversations with the person: their prompts, your replies and the names of the tools you called. Use it when they refer to earlier work or a decision that memory does not hold. query is keywords separated by spaces; it lists up to 10 conversations that contain any of the keywords, ignoring case, those with more of them first, then the newest, each with an excerpt. Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string. scope "project" (the default) searches this workspace; "all" searches every project. To see more matches in one conversation, pass its session_id. Tool results and the current conversation are not searched. What was said then may be out of date: check it before relying on it."#,
+        json!({"type":"object","properties":{
+            "query":{"type":"string","minLength":1},
+            "scope":{"type":"string","enum":["project","all"]},
+            "session_id":{"type":"string","minLength":1}},
+            "required":["query"],"additionalProperties":false}),
+        CapabilitySet::new(vec![ToolCapability::Memory]),
+        ToolExposure::Direct,
+        RendererHint::State,
+        true,
+    );
+    registry.register(BuiltinTool::new(history, BuiltinExecutor::Memory));
 }
 
 fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
@@ -1166,6 +1205,11 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                             "deepseek-v4-pro"
                         ],
                         "description": "Override: auto routes, flash favors speed, pro deep reasoning."
+                    },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ["low", "high", "max"],
+                        "description": "Reasoning effort; omit to inherit, use low for quick lookups and simple edits."
                     },
                     "context": {
                         "type": "string",
@@ -2792,6 +2836,10 @@ impl Tool for McpLoadTools {
         &self.spec
     }
 
+    fn writes_its_own_reply(&self) -> bool {
+        true
+    }
+
     fn is_concurrent_safe(&self, _request: &ToolRequest) -> bool {
         false
     }
@@ -2961,7 +3009,9 @@ impl ExternalTool {
     fn new(tool: ExternalToolConfig) -> Self {
         let spec = ToolSpec {
             name: match tool.name.as_str() {
-                "memory_read" | "memory_write" => ToolName::External(tool.name.clone()),
+                "memory_read" | "memory_write" | "history_search" => {
+                    ToolName::External(tool.name.clone())
+                }
                 _ => ToolName::plain(&tool.name),
             },
             aliases: Vec::new(),

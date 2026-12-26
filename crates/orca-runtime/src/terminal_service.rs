@@ -2356,21 +2356,8 @@ mod tests {
     fn background_command_settles_without_poll() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (service, registry) = service(temp.path());
-        let overlay = TurnPermissionOverlay::default();
-        let started = start(
-            &service,
-            request(
-                "sleep 0.1; printf done",
-                temp.path(),
-                &overlay,
-                ShellTerminalMode::pipe(),
-            ),
-            Duration::from_millis(10),
-            8 * 1024,
-            || false,
-        )
-        .expect("start background command");
-        assert_eq!(started.status, "running", "{started:?}");
+        let started = start_output_command(&service, temp.path());
+        release_output(temp.path(), "done");
 
         wait_for_status(&registry, &started.task_id, TaskStatus::Completed);
         let completions = service.drain_completions();
@@ -2410,21 +2397,8 @@ mod tests {
     fn completion_is_queued_once() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (service, registry) = service(temp.path());
-        let overlay = TurnPermissionOverlay::default();
-        let started = start(
-            &service,
-            request(
-                "sleep 0.1; printf once",
-                temp.path(),
-                &overlay,
-                ShellTerminalMode::pipe(),
-            ),
-            Duration::from_millis(10),
-            8 * 1024,
-            || false,
-        )
-        .expect("start background command");
-        assert_eq!(started.status, "running", "{started:?}");
+        let started = start_output_command(&service, temp.path());
+        release_output(temp.path(), "once");
 
         wait_for_status(&registry, &started.task_id, TaskStatus::Completed);
         thread::sleep(POLL_INTERVAL * 3);
@@ -2626,26 +2600,27 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let (service, _, mut inbox) = service_with_end_sink(temp.path());
         let overlay = TurnPermissionOverlay::default();
+        let command = host_shell_command(
+            "while [ ! -f go ]; do sleep 0.01; done; exit 3",
+            "while (!(Test-Path go)) { Start-Sleep -Milliseconds 10 }; exit 3",
+            "for /l %i in (1,1,10000000) do @if exist go exit 3",
+        );
         let started = start(
             &service,
-            request(
-                "sleep 0.2; exit 3",
-                temp.path(),
-                &overlay,
-                ShellTerminalMode::pipe(),
-            ),
+            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
             Duration::from_millis(10),
             8 * 1024,
             || false,
         )
         .expect("start background command");
         assert_eq!(started.status, "running", "{started:?}");
+        std::fs::write(temp.path().join("go"), "").unwrap();
 
         let ends = wait_for_ends(&inbox, 1);
         assert_eq!(ends.len(), 1, "{ends:?}");
         let end = &ends[0];
         assert_eq!(end.task_id, started.task_id);
-        assert_eq!(end.description, "sleep 0.2; exit 3");
+        assert_eq!(end.description, command);
         assert_eq!(end.status, TaskStatus::Failed);
         assert_eq!(end.exit_code, Some(3));
         assert!(!end.deadline_reached);
@@ -3111,21 +3086,8 @@ mod tests {
     fn polling_terminal_suppresses_completion_notification() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (service, registry) = service(temp.path());
-        let overlay = TurnPermissionOverlay::default();
-        let started = start(
-            &service,
-            request(
-                "sleep 0.1; printf observed",
-                temp.path(),
-                &overlay,
-                ShellTerminalMode::pipe(),
-            ),
-            Duration::from_millis(10),
-            8 * 1024,
-            || false,
-        )
-        .expect("start background command");
-        assert_eq!(started.status, "running", "{started:?}");
+        let started = start_output_command(&service, temp.path());
+        release_output(temp.path(), "observed");
 
         wait_for_status(&registry, &started.task_id, TaskStatus::Completed);
         let completed = service
@@ -3211,35 +3173,11 @@ mod tests {
     fn multiple_background_sessions_keep_outputs_separate() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (service, registry) = service(temp.path());
-        let overlay = TurnPermissionOverlay::default();
-        let first = start(
-            &service,
-            request(
-                "sleep 0.1; printf first",
-                temp.path(),
-                &overlay,
-                ShellTerminalMode::pipe(),
-            ),
-            Duration::from_millis(10),
-            8 * 1024,
-            || false,
-        )
-        .expect("start first command");
-        let second = start(
-            &service,
-            request(
-                "sleep 0.15; printf second",
-                temp.path(),
-                &overlay,
-                ShellTerminalMode::pipe(),
-            ),
-            Duration::from_millis(10),
-            8 * 1024,
-            || false,
-        )
-        .expect("start second command");
-        assert_eq!(first.status, "running", "{first:?}");
-        assert_eq!(second.status, "running", "{second:?}");
+        let other = tempfile::tempdir().expect("tempdir");
+        let first = start_output_command(&service, temp.path());
+        let second = start_output_command(&service, other.path());
+        release_output(temp.path(), "first");
+        release_output(other.path(), "second");
 
         wait_for_status(&registry, &first.task_id, TaskStatus::Completed);
         wait_for_status(&registry, &second.task_id, TaskStatus::Completed);

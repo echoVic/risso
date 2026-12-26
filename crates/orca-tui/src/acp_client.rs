@@ -676,9 +676,12 @@ impl ClientHandler for TuiClient {
                         if let Some(diagnostic) =
                             crate::diagnostics::TuiDiagnostic::from_surface_terminal(terminal)
                         {
-                            projection
-                                .messages
-                                .push(ChatMessage::Diagnostic(diagnostic));
+                            let line = crate::approval_actions::closing_line(
+                                diagnostic,
+                                &projection.messages,
+                                false,
+                            );
+                            projection.messages.push(line);
                             projection.dirty = true;
                             projection.terminal_diagnostic_seen = true;
                         }
@@ -1815,6 +1818,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_shows_the_background_reply_once_live_and_after_replay() {
+        const PREFIX: &str = "Background reply begins. ";
+        const SUFFIX: &str = "The reply ends here.";
+        const REPLY: &str = "Background reply begins. The reply ends here.";
+        for replay in [false, true] {
+            let (client, events, _) = client();
+            let mut renderer = Renderer::new();
+            client
+                .session_notification(phase("reset", false))
+                .await
+                .unwrap();
+            if replay {
+                client
+                    .session_notification(text("reply", 0, REPLY))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(phase("ready", false))
+                    .await
+                    .unwrap();
+            } else {
+                client
+                    .session_notification(phase("ready", true))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(text("reply", 0, PREFIX))
+                    .await
+                    .unwrap();
+                client.flush();
+                renderer.drain(&events);
+                client
+                    .session_notification(text("reply", PREFIX.len() as u64, SUFFIX))
+                    .await
+                    .unwrap();
+                client
+                    .session_notification(phase("terminal", false))
+                    .await
+                    .unwrap();
+            }
+            renderer.drain(&events);
+            let replies: Vec<_> = renderer
+                .state
+                .transcript
+                .messages
+                .iter()
+                .filter_map(|row| match row {
+                    ChatMessage::Assistant(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(replies, [REPLY]);
+            assert!(!client.reload.get());
+        }
+    }
+
+    #[tokio::test]
     async fn standard_plan_settings_and_usage_update_existing_owners() {
         let (client, events, _) = client();
         let mut renderer = Renderer::new();
@@ -2151,6 +2211,67 @@ mod tests {
         assert_eq!(diagnostics[0].code(), "provider.failed");
         assert!(diagnostics[0].detail().contains("503 Service Unavailable"));
         assert!(diagnostics[0].action().is_some());
+    }
+
+    /// A call a deny rule refused ends the turn with what the person can do
+    /// about it, as in a conversation of the TUI's own.
+    #[tokio::test]
+    async fn a_turn_a_deny_rule_stopped_says_so() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("ready", true))
+            .await
+            .unwrap();
+        client
+            .session_notification(note(
+                SessionUpdate::ToolCall(
+                    agent_client_protocol::schema::v1::ToolCall::new("call-1", "bash")
+                        .status(ToolCallStatus::Failed)
+                        .content(vec![ToolCallContent::from(ContentBlock::from(
+                            "permission deny rule matches bash pwd".to_string(),
+                        ))]),
+                ),
+                json!({"version": 1}),
+            ))
+            .await
+            .unwrap();
+        let terminal = orca_runtime::surface::OperationTerminal::Failed {
+            class: orca_runtime::surface::FailureClass::LegacyApprovalRequired,
+            message: orca_runtime::surface::SafeDiagnosticText::try_new("approval required")
+                .unwrap(),
+        };
+        client
+            .session_notification(note(
+                SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+                json!({
+                    "version": 1,
+                    "phase": "terminal",
+                    "active": false,
+                    "terminal": terminal,
+                    "stopReason": null,
+                }),
+            ))
+            .await
+            .unwrap();
+
+        renderer.drain(&events);
+
+        let messages = &renderer.state.transcript.messages;
+        assert!(
+            matches!(
+                messages.last(),
+                Some(ChatMessage::System { text, .. })
+                    if text.starts_with("Stopped: a deny rule refused a call.")
+            ),
+            "{messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message, ChatMessage::Diagnostic(_))),
+            "{messages:?}"
+        );
     }
 
     #[test]

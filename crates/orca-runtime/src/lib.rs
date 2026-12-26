@@ -41,6 +41,8 @@ pub use compaction::{
 mod acp_stall_trace;
 pub mod controller;
 pub mod cost;
+mod deny_rules;
+pub use deny_rules::{meets_deny_rules_itself, parked_call_gate_denial, parked_call_resolution};
 pub mod pricing;
 
 pub mod diagnostics;
@@ -55,11 +57,14 @@ pub mod goal_store;
 pub mod goal_tracker;
 pub mod goal_verifier;
 pub mod history;
+mod history_search;
 pub mod home_migration;
 pub mod hooks;
 mod image_routing;
 pub mod instructions;
 mod investigation_convergence;
+pub(crate) mod irreversible_command;
+pub use irreversible_command::background_shell_call_needs_person;
 pub mod lifecycle;
 mod mcp_catalog;
 pub use mcp_catalog::mcp_catalog_snapshot;
@@ -79,7 +84,12 @@ pub mod provider_stream;
 pub mod provider_turn;
 pub mod recap;
 pub(crate) mod rewind;
+mod rewind_background;
+mod rewind_view;
+pub mod saved_view;
 pub use rewind::is_rewind_enabled;
+#[cfg(test)]
+mod rewind_model_tests;
 #[cfg(test)]
 mod rewind_tests;
 mod runtime_actor;
@@ -100,6 +110,7 @@ pub mod runtime_state;
 mod runtime_steer;
 mod runtime_subagent_call;
 mod shell_readiness;
+pub(crate) mod shell_words;
 mod skill_context;
 pub mod subagent_event_relay;
 mod subagent_placement;
@@ -403,6 +414,7 @@ pub mod tool_turn;
 pub mod update_check;
 pub mod workflow;
 pub mod workflow_execution;
+pub mod workflow_notice;
 mod workspace_git;
 pub mod worktree;
 

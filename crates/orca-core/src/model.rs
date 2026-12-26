@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::ModelRuntimeConfig;
 use crate::subagent_types::SubagentType;
 
 pub const FLASH_MODEL: &str = "deepseek-flash";
@@ -60,6 +61,98 @@ pub struct ModelDefinition {
     pub supports_images: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPriceOverride>,
+    /// Tokens this model's context window holds, in place of
+    /// `[model_runtime] context_window`: at least
+    /// [`MIN_MODEL_CONTEXT_WINDOW`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_context_window"
+    )]
+    pub context_window: Option<usize>,
+    /// Reply tokens each request to this model reserves, in place of
+    /// `[model_runtime] max_output_tokens`: within
+    /// [`ModelRuntimeConfig::MIN_OUTPUT_TOKENS`] and
+    /// [`ModelRuntimeConfig::MAX_OUTPUT_TOKENS`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_max_output_tokens"
+    )]
+    pub max_output_tokens: Option<usize>,
+}
+
+/// The smallest `[models."<name>"] context_window` Risso accepts. The
+/// request prefix (system prompt and tools) is about 10K tokens and every
+/// request keeps an 8K-token margin and a reply; in a smaller window,
+/// compaction cannot bring the conversation under its target.
+pub const MIN_MODEL_CONTEXT_WINDOW: usize = 32_768;
+
+fn deserialize_context_window<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_token_count(
+        deserializer,
+        MIN_MODEL_CONTEXT_WINDOW..=usize::MAX,
+        "at least 32768 tokens",
+    )
+}
+
+fn deserialize_max_output_tokens<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_token_count(
+        deserializer,
+        ModelRuntimeConfig::MIN_OUTPUT_TOKENS..=ModelRuntimeConfig::MAX_OUTPUT_TOKENS,
+        "16384 to 384000 tokens",
+    )
+}
+
+/// A token count in `range`. The error says what was expected, which is all
+/// a config error shows (see `config::error_text`).
+fn deserialize_token_count<'de, D>(
+    deserializer: D,
+    range: std::ops::RangeInclusive<usize>,
+    expected: &'static str,
+) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct TokenCount {
+        range: std::ops::RangeInclusive<usize>,
+        expected: &'static str,
+    }
+
+    impl serde::de::Visitor<'_> for TokenCount {
+        type Value = usize;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.expected)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<usize, E> {
+            match u64::try_from(value) {
+                Ok(value) => self.visit_u64(value),
+                Err(_) => Err(E::invalid_value(
+                    serde::de::Unexpected::Signed(value),
+                    &self,
+                )),
+            }
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<usize, E> {
+            usize::try_from(value)
+                .ok()
+                .filter(|count| self.range.contains(count))
+                .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Unsigned(value), &self))
+        }
+    }
+
+    deserializer
+        .deserialize_any(TokenCount { range, expected })
+        .map(Some)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -195,6 +288,30 @@ impl ModelSelection {
             .unwrap_or(false)
     }
 
+    /// The model the main conversation's requests go to: the selected
+    /// model, or `deepseek-flash` for `auto`.
+    pub fn routed_model(&self) -> &str {
+        match self.value.as_deref() {
+            Some(AUTO_MODEL) | None => FLASH_MODEL,
+            Some(model) => model,
+        }
+    }
+
+    /// The model-runtime settings for requests to `model`: the
+    /// `context_window` and `max_output_tokens` of its `[models."<name>"]`
+    /// table where set, and `global`'s otherwise. Unset values mean the
+    /// built-in defaults.
+    pub fn runtime_for(&self, model: &str, global: &ModelRuntimeConfig) -> ModelRuntimeConfig {
+        let Some(definition) = self.models.get(canonical_model_name(model)) else {
+            return *global;
+        };
+        ModelRuntimeConfig {
+            context_window: definition.context_window.or(global.context_window),
+            max_output_tokens: definition.max_output_tokens.or(global.max_output_tokens),
+            ..*global
+        }
+    }
+
     /// Fixed prices from `[models."<name>".pricing]`, by canonical model name.
     pub fn price_overrides(&self) -> BTreeMap<String, ModelPriceOverride> {
         self.models
@@ -243,7 +360,7 @@ pub fn builtin_model_definition(model: &str) -> ModelDefinition {
     };
     ModelDefinition {
         supports_images,
-        pricing: None,
+        ..ModelDefinition::default()
     }
 }
 
@@ -595,5 +712,79 @@ mod tests {
         let selection = ModelSelection::parse_with_models(None, models).unwrap();
         assert_eq!(selection.price_overrides().get(FLASH_MODEL), Some(&pricing));
         assert_eq!(selection.price_overrides().len(), 1);
+    }
+
+    #[test]
+    fn model_runtime_takes_the_model_table_then_the_global_setting() {
+        let selection = ModelSelection::parse_with_models(
+            Some("small-model".to_string()),
+            BTreeMap::from([
+                (
+                    "small-model".to_string(),
+                    ModelDefinition {
+                        context_window: Some(128_000),
+                        max_output_tokens: Some(32_000),
+                        ..ModelDefinition::default()
+                    },
+                ),
+                (
+                    LEGACY_FLASH_MODEL.to_string(),
+                    ModelDefinition {
+                        context_window: Some(500_000),
+                        ..ModelDefinition::default()
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+        let global = ModelRuntimeConfig {
+            context_window: Some(200_000),
+            auto_compact_token_limit: Some(90_000),
+            soft_compact_token_limit: Some(80_000),
+            max_output_tokens: Some(20_000),
+        };
+
+        let small = selection.runtime_for("small-model", &global);
+        assert_eq!(small.context_window, Some(128_000));
+        assert_eq!(small.max_output_tokens, Some(32_000));
+        assert_eq!(small.auto_compact_token_limit, Some(90_000));
+        assert_eq!(small.soft_compact_token_limit, Some(80_000));
+
+        // A model without its own values keeps the global ones.
+        assert_eq!(selection.runtime_for("vendor/other", &global), global);
+        assert_eq!(
+            selection.runtime_for("vendor/other", &ModelRuntimeConfig::default()),
+            ModelRuntimeConfig::default()
+        );
+
+        // A field the model leaves out falls back to the global one, and an
+        // alias reaches the canonical model's table.
+        for flash in [FLASH_MODEL, LEGACY_FLASH_MODEL] {
+            let flash = selection.runtime_for(flash, &global);
+            assert_eq!(flash.context_window, Some(500_000));
+            assert_eq!(flash.max_output_tokens, Some(20_000));
+        }
+    }
+
+    #[test]
+    fn routed_model_is_the_selected_model_or_flash_for_auto() {
+        for value in [None, Some(AUTO_MODEL.to_string())] {
+            assert_eq!(
+                ModelSelection::parse(value).unwrap().routed_model(),
+                FLASH_MODEL
+            );
+        }
+        assert_eq!(
+            ModelSelection::parse(Some(LEGACY_FLASH_MODEL.to_string()))
+                .unwrap()
+                .routed_model(),
+            FLASH_MODEL
+        );
+        assert_eq!(
+            ModelSelection::parse(Some("vendor/private-model".to_string()))
+                .unwrap()
+                .routed_model(),
+            "vendor/private-model"
+        );
     }
 }

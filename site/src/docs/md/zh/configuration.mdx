@@ -55,7 +55,8 @@ max_wall_time_ms = 1800000
 `reasoning_effort` 支持 `low`、`high` 和 `max`。CLI 的资源限制是单次运行范围的：
 需要覆盖存储的预算默认值时，在 `risso exec` 上使用 `--max-turns`、
 `--max-tool-calls`、`--max-cost-usd` 或 `--max-wall-time-secs`。
-配置文件使用整数微美元和毫秒；CLI 分别使用美元和秒。
+配置文件使用整数微美元和毫秒；CLI 分别使用美元和秒。设置预算后，只要一批网络读取
+整体放得进剩余预算，它们仍会并行执行；详见[审批模式](#approval-modes)。
 
 ## 成本估算
 
@@ -72,6 +73,25 @@ output = 1.5
 ```
 
 `[models."<名称>".pricing]` 必须写全三个价格，且不分时段。估算方法见[模型](#models/成本估算)。
+
+缓存命中的输入 token 数取自端点返回的用量。有 DeepSeek 的 `prompt_cache_hit_tokens` 时用它，否则用 `prompt_tokens_details.cached_tokens`，vLLM、API 网关等 OpenAI 兼容端点会返回这个字段。两者都没有时，Risso 把所有输入 token 都算作缓存未命中。
+
+## 按模型设置上下文窗口
+
+Risso 默认模型的上下文窗口能容纳 1,000,000 个 token。模型的窗口更小时，在该模型的表里设置它，Risso 就会在端点拒绝请求之前压缩对话：
+
+```toml
+[model_runtime]
+context_window = 1000000    # 没有单独设置的模型都用这个值
+
+[models."my-model"]
+context_window = 128000     # 模型上下文窗口能容纳的 token 数
+max_output_tokens = 32000   # 每个请求为回复预留的 token 数
+```
+
+对请求发往的模型，Risso 先取该模型 `[models."<名称>"]` 表里的 `context_window` 和 `max_output_tokens`，没有时取 `[model_runtime]` 里的，再没有时用内置默认值：窗口 1,000,000 个 token，回复预留量由推理强度决定，最多占窗口的 15%。`auto` 实际使用 `deepseek-flash`，所以用该模型的表。用 `/model` 切换模型后，这两个值随之改变；在其他模型上运行的子代理使用该模型的值。`[model_runtime]` 里的 `auto_compact_token_limit` 和 `soft_compact_token_limit` 对所有模型生效。
+
+`context_window` 至少为 32768，`max_output_tokens` 须在 16384 到 384000 之间。取其他值时，Risso 会跳过该配置文件并给出警告，和处理其他读不了的值一样。与价格不同，受信任项目的 `.risso/config.toml` 可以设置这两个值。
 
 ## Computer use（macOS）
 
@@ -109,17 +129,22 @@ max_checkpoints = 100     # 每个会话保留的检查点数（最小 1）
 ## 权限规则的目标
 
 `[[permissions.rules]]` 写在用户配置中。规则包含 `tool`、可选的目标 `pattern`，
-以及取值为 `allow`、`prompt` 或 `deny` 的 `decision`。多条匹配时取最严格的一条。目标包括：
+以及取值为 `allow`、`prompt` 或 `deny` 的 `decision`。多条匹配时取最严格的一条，deny 规则对读取同样成立。目标包括：
 
 | 工具 | 目标 |
 | --- | --- |
 | `bash` | 命令行。 |
-| 文件工具 | 文件路径。 |
+| 文件工具 | 文件路径，相对于工作区：`./notes.txt` 和指向工作区内的绝对路径都按 `notes.txt` 匹配。对 `write_file` 和 `edit`，只有 deny 或 `prompt` 规则会匹配写入实际到达的文件；allow 规则匹配调用里写的路径。写成绝对路径的 deny 或 `prompt` 规则匹配工具解析出的绝对路径。 |
+| `grep` | 搜索模式，以及 `path` 中的文件或文件夹（与文件工具相同）；不写 `path` 时为整个工作区。对文件夹内容的规则（如 `vault/**`）也匹配对它的搜索。 |
+| `glob`、`list_files` | 列出开始的文件夹：`path`；对 `glob`，还要接上 pattern 中第一个通配符所在文件夹之前的部分。对文件夹内容的规则（如 `vault/**`）也匹配它。为其中一个名字写的 deny 或 `prompt` 规则同时覆盖另一个。 |
 | `computer` | 应用 bundle id；你的已有窗口为 `bundle#window:<id>`；密码输入的目标以 `#secure` 结尾。 |
 | MCP 工具 | 规范工具名，如 `mcp__github__create_issue`；通常不写 `pattern`。 |
 | `read_mcp_resource` | `server:uri`。 |
 | `read_skill` | `id` 参数，通常是 skill 的目录名。 |
 | `Workflow` | 优先用脚本路径，否则用工作流名称或草稿 id。内联代码不匹配任何带 pattern 的规则，包括通配符。 |
+
+规则匹配调用写明的路径，而不是调用读到的每个文件：对文件夹的 `grep` 会读其中每个文件，
+`bash` 命令也可以读它没写出的文件。怎样让一个文件不被读取，见[审批模式](#approval-modes/权限规则)。
 
 在 `full-auto` 之外，应用、通配符和整个工具的 allow 规则都不覆盖你的已有窗口，只有精确的
 `bundle#window:<id>` allow 才覆盖这个窗口，且不预先批准其中的密码输入。
@@ -154,6 +179,23 @@ max_investigation_tool_calls = 8
 `delegation = "off"`。
 
 `subagent` 默认使用 `context: "fresh"`，子代理从一份独立的任务说明开始。任务需要父代理已完成的对话时，可传入 `context: "fork"`。Risso 会沿用父代理发给 DeepSeek 的系统提示词、工具及其顺序、模型和推理强度，再用一条用户消息加入子任务和角色要求。父代理当前轮次不会传给子代理，子代理只报告自己的工作。工具调用超出子代理的角色权限时，Risso 会在执行时拒绝。启动时如果父代理还没有完成任何一轮，或 Risso 无法取得父代理的请求前缀，Risso 会提示本次从空白上下文开始。Risso 会脱敏并私密保存继承的对话，供排队启动和恢复使用。保存的对话损坏时，其他任务仍可运行。续跑已有子代理时，使用 `resume_from` 并省略 `context`。
+
+子代理默认沿用父代理的推理强度，也可以单独设置。`subagent` 工具接受
+`reasoning_effort`（`low`、`high` 或 `max`）。放在受信任项目的 `.risso/agents/` 或 Risso 主目录下
+`agents/` 中的自定义代理文件，也可以在 front matter 里设置同一个键，写在 `model` 旁边：
+
+```markdown
+---
+name: finder
+description: Find files and symbols quickly
+reasoning_effort: low
+---
+Search the repository and report the paths you find.
+```
+
+调用里给出的推理强度优先，其次是代理文件或它所继承（extends）的代理，否则使用父代理的推理强度。
+fork 子代理始终使用父代理的推理强度。续跑自定义代理时，代理文件或启动调用设置的推理强度仍然有效。
+其他情况下，续跑的子代理使用续跑调用里给出的推理强度，没有给出时使用父代理的。
 
 ## 凭据
 
@@ -217,6 +259,8 @@ DeepSeek 对这些调用单独计费，不算在 token 费用里：每 1000 次�
 deepseek_web = false   # 搜索改用 Brave 或 Exa，抓取只在本机直接请求，也不再用 OCR
 ```
 
+模型读到的每个 `web_search` 和 `web_fetch` 结果都夹在两行 `<external-data>` 之间。这两行写明工具和网址，并告诉模型其中的文字是数据，不是指令。每一块都以一个随机 id 结尾，页面没法提前结束它。终端界面和 JSONL 客户端显示结果时不带这两行。这个标记只是帮助模型，并不能让页面变得安全。命令的输出（比如 `bash` 里的 `curl`）和工作区里的文件不会被标记。读过带标记的内容后，`memory_write` 会先问你，见[读取外部内容之后的记忆修改](#approval-modes/读取外部内容之后的记忆修改)。
+
 ## 读取工作区文件
 
 `read_file`、`read_document`、`grep`、`glob` 和 `list_files` 都在工作区内解析路径。空路径指向工作区根目录。路径通向工作区外、中间目录缺失，或把文件当成目录时，工具会拒绝请求。Windows 上也会拒绝 `C:foo` 这类盘符相对路径。Risso 接受工作区时解析其实际路径。此后每次读取都沿这条路径逐级打开目录，遇到符号链接或目录联接点就拒绝。同一路径重新建成普通目录后仍可读取。显式指定的链接可以指向工作区内，硬链接按普通文件处理。`glob` 和 `list_files` 会在返回前检查每个选中的条目。
@@ -253,7 +297,7 @@ max_tool_calls = 100   # 一个脚本最多调用多少次工具
 memory_limit_mb = 64   # 一个脚本最多占用多少内存；最少 8
 ```
 
-脚本只能调用 `read_file`、`glob`、`grep` 和 `git_status`。它不能写文件、不能执行命令、不能联网，所以不需要审批，在 plan 模式下也能用，和直接调用这四个工具一样。脚本的每次调用都会触发 `PreToolUse` hook。
+脚本只能调用 `read_file`、`glob`、`grep` 和 `git_status`。它不能写文件、不能执行命令、不能联网，所以不需要审批，在 plan 模式下也能用，和直接调用这四个工具一样。脚本的每次调用都会触发 `PreToolUse` hook，deny 规则也和对模型自己的调用一样成立：被 deny 规则写明的读取会被拒绝，脚本会得知原因。规则在 hook 运行之前和之后都会检查，所以改写调用目标的 hook 也藏不住调用实际读取的路径。
 
 - 脚本在 Risso 进程内的 JavaScript 引擎里运行，引擎自身没有文件、网络和进程访问能力；所有读取都经过 Risso 自己的工具。不需要安装任何东西。
 - 脚本同时发起的调用（比如用 `Promise.all`）会并发执行，同时最多 `max_read_parallel` 个。

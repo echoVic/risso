@@ -159,9 +159,12 @@ fn run_script<W: io::Write>(context: RunScriptContext<'_, W>) -> ToolResult {
         // script's time is up.
         deadline: Instant::now() + wall_clock,
     };
+    let policy = crate::tool_execution::policy_for_tool_execution(config);
     let mut calls = ScriptToolCalls::new(
         &request.id,
         cwd,
+        &policy,
+        config,
         mcp_registry,
         hooks,
         cancel,

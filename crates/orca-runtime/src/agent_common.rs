@@ -313,6 +313,11 @@ pub fn mode_context(approval_mode: ApprovalMode) -> Option<String> {
 const PLAN_MODE_ON: &str = "[Plan mode on]";
 const PLAN_MODE_OFF: &str = "[Plan mode off]";
 
+/// Whether `content` is a note of [`plan_mode_switch_note`].
+pub(crate) fn is_plan_mode_note(content: &str) -> bool {
+    content.starts_with(PLAN_MODE_ON) || content.starts_with(PLAN_MODE_OFF)
+}
+
 /// The note that records a switch into or out of plan mode where it happens
 /// in the conversation. The mode context only carries the Plan Mode
 /// instructions that hold now; the note marks where the turns that ran in the
@@ -467,7 +472,44 @@ Do not call update_goal unless the goal is complete or the strict blocked audit 
     )
 }
 
+pub(crate) fn tool_external_span(
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> Option<std::ops::Range<usize>> {
+    span.map(|span| span.start..span.end.min(text.len()))
+        .filter(|span| text.get(span.clone()).is_some())
+}
+
+pub(crate) fn mark_external_tool_text(
+    source: &orca_core::external_content::ExternalSource,
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> String {
+    use orca_core::external_content::mark;
+
+    match tool_external_span(text, span) {
+        Some(span) => format!(
+            "{}{}{}",
+            &text[..span.start],
+            mark(source, &text[span.clone()]),
+            &text[span.end..]
+        ),
+        None => mark(source, text),
+    }
+}
+
+pub(crate) fn format_tool_error_for_model(error: String) -> String {
+    format!("ERROR: {error}")
+}
+
 pub fn format_tool_result_for_model(result: &ToolResult) -> String {
+    // Text from outside the workspace is marked as data. Risso's own framing
+    // (the error prefix, the truncation and spill notes) stays outside the
+    // marker, so the model can tell the two apart.
+    let mark = |text: &str| match &result.external {
+        Some(source) => mark_external_tool_text(source, text, result.external_span.clone()),
+        None => text.to_owned(),
+    };
     match (&result.output, &result.error) {
         (Some(output), _) => {
             if let Some(spill) = result
@@ -475,14 +517,14 @@ pub fn format_tool_result_for_model(result: &ToolResult) -> String {
                 .as_ref()
                 .filter(|spill| spill.matches_call(&result.id))
             {
-                spill.render(spill.preview(output))
+                spill.render(&mark(spill.preview(output)))
             } else if result.truncated {
-                format!("{output}\n[output truncated]")
+                format!("{}\n[output truncated]", mark(output))
             } else {
-                output.clone()
+                mark(output)
             }
         }
-        (_, Some(error)) => format!("ERROR: {error}"),
+        (_, Some(error)) => format_tool_error_for_model(mark(error)),
         _ => "(no output)".to_string(),
     }
 }
@@ -503,6 +545,41 @@ mod tests {
     use super::*;
     use orca_core::goal_types::{ThreadGoal, ThreadGoalStatus};
     use orca_core::tool_types::{ToolName, ToolRequest};
+
+    #[test]
+    fn only_the_span_from_outside_is_marked() {
+        use orca_core::external_content::{ExternalSource, unmark};
+        let request = ToolRequest {
+            id: "screen".into(),
+            name: ToolName::Computer,
+            action: ActionKind::Computer,
+            target: None,
+            raw_arguments: None,
+        };
+        let source = ExternalSource::new("computer", Some("Code"));
+        let mut failed = ToolResult::failed(&request, "warning: risky\nApp list", None)
+            .with_external_span(source.clone(), 15..23);
+        failed.append_error_note("Stop using this app.");
+        let read = format_tool_result_for_model(&failed);
+        assert!(
+            read.starts_with("ERROR: warning: risky\n<external-data id=\"")
+                && read.contains("\">\nApp list\n</external-data id=\"")
+                && read.ends_with("\">\nStop using this app."),
+            "{read}"
+        );
+        assert_eq!(
+            unmark(&read),
+            "ERROR: warning: risky\nApp list\nStop using this app."
+        );
+        // A span the text does not hold marks all of it.
+        let odd = ToolResult::completed(&request, "short".into(), false)
+            .with_external_span(source, 9..30);
+        assert!(
+            format_tool_result_for_model(&odd).starts_with("<external-data id=\""),
+            "{}",
+            format_tool_result_for_model(&odd)
+        );
+    }
 
     #[test]
     fn spill_like_tool_text_keeps_the_truncation_notice() {
@@ -547,6 +624,67 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(format_tool_result_for_model(&result), output);
+    }
+
+    #[test]
+    fn external_text_is_marked_and_risso_framing_stays_outside_the_marker() {
+        use orca_core::external_content::{ExternalSource, unmark};
+        let request = ToolRequest {
+            id: "page".into(),
+            name: ToolName::WebFetch,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let source = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+        let marked = |result: &ToolResult| {
+            let text = format_tool_result_for_model(result);
+            assert!(
+                text.starts_with("<external-data id=\"",)
+                    && text.contains("\" source=\"web_fetch https://example.com/a\">\n"),
+                "{text}"
+            );
+            text
+        };
+
+        let whole = ToolResult::completed(&request, "Page text".into(), false)
+            .with_external(source.clone());
+        assert_eq!(unmark(&marked(&whole)), "Page text");
+
+        let cut =
+            ToolResult::completed(&request, "Page".into(), true).with_external(source.clone());
+        let text = marked(&cut);
+        let (block, framing) = text.rsplit_once('\n').unwrap();
+        assert_eq!(
+            (unmark(block).as_ref(), framing),
+            ("Page", "[output truncated]")
+        );
+
+        let path = std::env::temp_dir().join("spill").join("page.txt");
+        let notice =
+            orca_core::tool_types::tool_output_spill_notice(10, &path.display().to_string());
+        let mut spilled = ToolResult::completed(&request, "head\n\ntail".into(), true)
+            .with_external(source.clone());
+        spilled.set_spill(
+            orca_core::tool_types::ToolOutputSpill::new(
+                path.parent().unwrap().to_owned(),
+                request.id.clone(),
+                10,
+            )
+            .unwrap(),
+        );
+        let text = marked(&spilled);
+        let block = text.strip_suffix(&format!("\n\n{notice}")).unwrap();
+        assert_eq!(unmark(block), "head\n\ntail");
+
+        let error = ToolResult::failed(&request, "server said no", None).with_external(source);
+        let text = format_tool_result_for_model(&error);
+        let block = text.strip_prefix("ERROR: ").unwrap();
+        assert!(block.starts_with("<external-data id=\""), "{text}");
+        assert_eq!(unmark(block), "server said no");
+
+        let plain = ToolResult::completed(&request, "Page text".into(), false);
+        assert_eq!(format_tool_result_for_model(&plain), "Page text");
     }
 
     #[test]

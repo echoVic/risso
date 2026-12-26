@@ -61,9 +61,56 @@ the agent to put spaces between keywords. One call returns at most 32 KiB.
 
 Only the main conversation of the terminal UI writes, with `memory_write`:
 create, update or delete one entry. Child agents, recurring-task runs,
-workflows, `exec` and ACP only read. The tool needs no approval in any mode,
-plan mode included, because it changes nothing in the workspace. Each
-successful write shows one row in the conversation, live and when the
+workflows, `exec` and ACP only read. The tool changes nothing in the
+workspace, so it needs no approval in any mode, plan mode included, unless
+the turn read text from outside the workspace: a `web_search` or `web_fetch`
+result, an MCP result, what computer use read from the screen, or what a
+child agent, a workflow or a recurring-task run reports when it, or an agent
+below it, read any of these. A recurring task's notes carry this from one
+run to the next: notes written by a run that had read such text are shown to
+the next run marked (`task-notes via web_search`, say), and that run's report
+counts as having read it, until a run that read nothing outside replaces the
+notes. An alarm set in a turn that had read such text carries it the same
+way: its note arrives marked (`alarm via web_search`, say) and counts for
+the turn it reaches, and `alarm` `list` shows it marked. What the setting
+turn read is saved with the alarm, redacted. A report that arrives while no
+turn runs, or as a turn starts, counts for the turn it is delivered into: the
+next one to start. A resumed workflow that reuses an agent's earlier answer counts what
+that agent read when it ran; when Risso has no record of that, the answer
+counts whenever the agent could search the web or start a child agent, as a
+workflow agent can unless its team's `allowed_tools` leave both out. Then
+every create, update or delete asks you first, in every mode, `full-auto`
+included. The card names the latest source and shows the memory:
+
+```text
+This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.
+```
+
+**Confirm** makes the change. **Refuse**, or Esc, tells the agent the change
+was not confirmed, and the turn goes on. There is no "always allow". A deny
+rule for `memory_write` still refuses without asking, and when nobody can be
+asked the change is not made. A turn you start begins unmarked, except for
+the reports delivered into it. A turn Risso starts on its own keeps what the
+turn before it read and adds its own: an alarm or a wake for finished agents,
+a goal's next step, a turn a delegated agent is given, the turn the terminal
+UI starts for a finished background workflow, and the turn an answer resumes
+after a restart. A summary `/rewind` makes of part of the conversation keeps
+what the turn before it read. After a restart, Risso reads this again from the
+marked text in the conversation since the last turn a person started, so a
+turn that goes on after a restart still asks; text that a summary replaced
+before the restart is not counted again. Each user message is saved with
+who gave it: a person starting a turn, a person while a turn ran, or Risso
+(context it pins or adds, such as a skill's instructions, the prompt of a turn
+it starts). So context pinned after
+an answer, or a message given while a turn ran, does not count as a new
+turn. A message saved before Risso recorded this is told by its text and
+place. A report still waiting to be
+delivered keeps what its run read. A description of a tool image from
+outside, made for a model that cannot see images, counts as the image's
+source.
+Command
+output, such as `curl` in `bash`, and files in the workspace do not count.
+Each successful write shows one row in the conversation, live and when the
 conversation is reopened:
 
 ```text
@@ -218,6 +265,46 @@ well-known format, such as a GitHub, GitLab, Slack, Hugging Face or npm token,
 an AWS access key id, a Google API key or a JWT, wherever it appears in the
 text, including next to Chinese text.
 
+### Past Conversations
+
+The agent can also search your earlier conversations with the
+`history_search` tool, when you refer to earlier work or to a decision that
+memory does not hold. It only reads, so it needs no approval in any mode, plan
+mode included. It comes with `memory_read`: the main conversation, child agents,
+recurring-task runs, workflows, `risso exec` and ACP can use it, and
+`agent_memory = false` removes it with the memory tools. A custom agent or a
+workflow step with a list of allowed tools needs `history_search` in that list.
+
+It searches your prompts, the agent's replies and the names of the tools the
+agent called, in the conversations `/resume` lists. It does not search tool
+results, the current conversation, child agent conversations, recurring-task
+runs or archived conversations. Messages removed with `/rewind` are not
+searched. In a conversation that is not saved, such as one started with
+`--no-history` or a side conversation, the tool searches nothing and says that
+history is off.
+
+Keywords work as in `memory_read`: a conversation matches when it contains any
+of them, ignoring case. Conversations that contain more of them come first,
+then the most recent. Separate Chinese keywords with spaces too. By default
+only conversations started in the current working directory are searched; with
+`scope` set to `all`, every project is searched and each result shows its
+project path.
+
+The result lists up to ten conversations. Each shows its id, date and title as
+`/resume` shows them, how many keywords and messages matched, and a few lines
+from the best matching message. To read more of one conversation, the agent
+passes its `session_id`: the result then quotes up to ten matching messages of
+that conversation, with more lines around each, in the order they were said.
+Text that looks like a secret is shown as `<redacted>`, by the same rules that
+keep secrets out of memory, and keywords never match the hidden text. A reply
+that quoted a page is searched and shown without the lines that mark text from
+outside the workspace.
+
+One result is at most 32 KiB. One search reads at most 128 MiB of saved
+conversations, newest first, and stops early once the ten newest matches hold
+every keyword. If it stops at 128 MiB, the result says that older conversations
+were not searched.
+
 ## Automatic Memory
 
 ### What Is Captured
@@ -242,10 +329,15 @@ A turn is eligible only after all of these are true:
 1. automatic memory is enabled;
 2. session history is persistent;
 3. the root turn finishes successfully, including its verifier;
-4. the transcript completion record commits durably.
+4. the transcript completion record commits durably;
+5. the turn read no external content, as `memory_write` counts it (see
+   [How the Agent Writes](#how-the-agent-writes)).
 
 Failed, cancelled, verifier-failed, history-disabled, subagent, and intermediate
-tool turns do not create automatic candidates.
+tool turns do not create automatic candidates. Nor does a turn that read
+external content: a page could tell the agent what to remember, and automatic
+capture asks nobody. Such a turn is skipped in the terminal UI, `exec` and ACP
+alike; a later turn that reads nothing outside is captured as usual.
 
 ### Capture and Recovery
 

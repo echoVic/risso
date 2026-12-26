@@ -236,6 +236,43 @@ pub(crate) struct RuntimeProviderTurnIo<'a, W: io::Write> {
     pub(crate) history_writer: Option<&'a mut SessionWriter>,
 }
 
+#[cfg(test)]
+pub(crate) use request_observation::observe_provider_requests;
+
+#[cfg(test)]
+mod request_observation {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    use orca_core::conversation::Message;
+
+    type RequestSender = mpsc::Sender<(String, Vec<Message>)>;
+    static OBSERVERS: OnceLock<Mutex<HashMap<PathBuf, RequestSender>>> = OnceLock::new();
+
+    pub(crate) fn observe_provider_requests(path: &Path) -> mpsc::Receiver<(String, Vec<Message>)> {
+        let (sender, receiver) = mpsc::channel();
+        OBSERVERS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), sender);
+        receiver
+    }
+
+    pub(super) fn publish(path: &Path, prompt: &str, messages: &[Message]) {
+        let Some(observers) = OBSERVERS.get() else {
+            return;
+        };
+        let mut observers = observers.lock().unwrap();
+        if let Some(sender) = observers.get(path)
+            && sender.send((prompt.to_owned(), messages.to_vec())).is_err()
+        {
+            observers.remove(path);
+        }
+    }
+}
+
 pub(crate) struct RuntimeProviderResponseInput<'a, W: io::Write> {
     pub(crate) step_context: RuntimeStepContext<'a>,
     pub(crate) sampling_state: &'a mut RuntimeSamplingRequestState,
@@ -598,6 +635,11 @@ impl RuntimeProviderTurnStep {
             }
             conversation.messages.push(analysis);
         }
+        // A description of a tool image from outside is read in this turn,
+        // even when the image came back in an earlier one.
+        for source in &prepared_images.external_reads {
+            conversation.note_external_read(source);
+        }
         if input.provider == ProviderKind::DeepSeek
             && let Some(context) = context::pending_context_message(conversation)
         {
@@ -685,6 +727,14 @@ impl RuntimeProviderTurnStep {
             completed_attempts = completed_attempts.saturating_add(1);
             let sends_before = retry_budget.attempts();
             let response_identity = ModelResponseIdentity::new(input.turn_context.turn_id.clone());
+            #[cfg(test)]
+            if let Some(writer) = history_writer.as_ref() {
+                request_observation::publish(
+                    writer.path(),
+                    input.turn_context.prompt,
+                    &model_conversation.messages,
+                );
+            }
             let mut stream = if final_report {
                 orca_provider::start_streaming_bounded_with_retry_budget(
                     input.provider,
@@ -1246,6 +1296,9 @@ impl RuntimeTurnProviderCycleStep {
             .as_ref()
             .and_then(|continuation| continuation.response.background_patch)
             .and_then(|patch| patch.fingerprint);
+        let preapproved_kind = continuation
+            .as_ref()
+            .and_then(|continuation| continuation.preapproved_kind);
         let response = if let Some(continuation) = continuation {
             continuation.response
         } else {
@@ -1356,7 +1409,11 @@ impl RuntimeTurnProviderCycleStep {
         let (conversation, history_writer, checkpoint_observer) =
             input.conversation.parts_mut_with_checkpoint_observer();
         let mut kernel = RuntimeTurnKernel::from_extension_stores(input.extensions.stores());
-        kernel.set_preapproved_tool_call_id(preapproved_tool_call_id, preapproved_patch);
+        kernel.set_preapproved_tool_call_id(
+            preapproved_tool_call_id,
+            preapproved_patch,
+            preapproved_kind,
+        );
         let step_context =
             RuntimeStepContext::from_snapshot(RuntimeStepSnapshot::new_with_capabilities(
                 input.config,
@@ -3073,6 +3130,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prepared.persisted_analyses.len(), 1);
+        // Risso wrote it: a reload must not take it for a person's prompt.
+        assert!(matches!(
+            &prepared.persisted_analyses[0],
+            orca_core::conversation::Message::User {
+                origin: orca_core::conversation::UserOrigin::Risso,
+                ..
+            }
+        ));
         let analysis = prepared.persisted_analyses[0].content_str().unwrap();
         let record: serde_json::Value =
             serde_json::from_str(analysis.split_once('\n').unwrap().1).unwrap();
@@ -3214,6 +3279,100 @@ mod tests {
             conversation.messages.is_empty(),
             "backtrack removes the actual human image turn"
         );
+    }
+
+    #[test]
+    fn a_described_screenshot_from_outside_counts_as_read_in_the_turn() {
+        use orca_core::external_content::{ExternalSource, mark};
+        let mut lifecycle =
+            crate::lifecycle::RuntimeSessionLifecycle::new("provider-image-read".to_string());
+        let mut actor = RuntimeTaskActor::new(&mut lifecycle);
+        let screen = ExternalSource::new("computer", Some("com.apple.TextEdit"));
+        let mut conversation = Conversation::new();
+        conversation.add_user("mock_system_echo".to_string());
+        conversation.add_assistant(
+            None,
+            None,
+            vec![orca_core::conversation::RawToolCall {
+                id: "screen".into(),
+                function_name: "computer".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        // The screenshot came back in an earlier turn: this one has read
+        // nothing yet.
+        conversation.messages.push(Message::Tool {
+            tool_call_id: "screen".into(),
+            content: mark(&screen, "screenshot taken"),
+            images: vec![orca_core::conversation::ImageInput {
+                source: orca_core::conversation::ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
+                },
+                detail: orca_core::conversation::ImageDetail::Auto,
+            }],
+            terminal: None,
+            pinned: false,
+        });
+        assert!(conversation.external_reads().is_empty());
+        let context_config = context::ContextConfig::for_model_with_runtime(
+            Some(orca_core::model::FLASH_MODEL),
+            &ModelRuntimeConfig::default(),
+            orca_core::config::ReasoningEffort::default(),
+        );
+        let provider_config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: Some(orca_core::model::PRO_MODEL.to_string()),
+            reasoning_effort: orca_core::config::ReasoningEffort::Max,
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let hooks = HookRunner::default();
+        let cancel = CancelToken::new();
+        let mut cost_tracker = CostTracker::new(Some(orca_core::model::PRO_MODEL));
+        let mut events = EventFactory::new("provider-image-read".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+
+        RuntimeProviderTurnStep::new()
+            .run(RuntimeProviderTurnInput {
+                actor: &mut actor,
+                operation: &mut crate::operation_context::OperationContext::for_tests(
+                    orca_core::budget::BudgetSpec::default(),
+                    "provider-image-read",
+                ),
+                provider: ProviderKind::Mock,
+                runtime_system_messages: &[],
+                provider_config: &provider_config,
+                image_route: ImageRouteDecision::DescribeThenContinue,
+                turn_context: RuntimeTurnContext::new(
+                    Path::new("."),
+                    "mock_system_echo",
+                    0,
+                    true,
+                    &SubagentType::General,
+                ),
+                hooks: &hooks,
+                cancel: &cancel,
+                context_config: &context_config,
+                io: RuntimeProviderTurnIo {
+                    conversation: &mut conversation,
+                    cost_tracker: &mut cost_tracker,
+                    events: &mut events,
+                    sink: &mut sink,
+                    history_writer: None,
+                },
+            })
+            .expect("provider turn");
+
+        assert_eq!(conversation.external_reads(), [screen]);
+        assert!(conversation.messages.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content.starts_with("[Image analysis:")
+                && content.contains("source=\\\"computer com.apple.TextEdit\\\">")
+        )));
     }
 
     #[test]

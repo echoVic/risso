@@ -99,6 +99,7 @@ fn run_turn_control<W: Write + Send + 'static>(
                     },
                 ])
                 .map_err(|error| io::Error::other(error.to_string()))?,
+                typed: None,
             },
         },
         _ => unreachable!("closed JSONL turn action"),

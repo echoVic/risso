@@ -104,6 +104,7 @@ impl RuntimeThread {
         mcp_registry: McpRegistry,
         prepared_record_meta: Option<crate::thread_store::SessionMeta>,
         runtime_thread_id: Option<String>,
+        defer_resume_writes: bool,
     ) -> io::Result<Self> {
         let session = InteractiveSession::new_with_prepared_history_and_runtime_id(
             config,
@@ -112,6 +113,7 @@ impl RuntimeThread {
             mcp_registry,
             prepared_record_meta,
             runtime_thread_id.clone(),
+            defer_resume_writes,
         )?;
         Ok(Self::from_session(session, runtime_thread_id))
     }
@@ -966,6 +968,8 @@ mod tests {
                 content: "before".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
+                typed: None,
             });
         let baseline = TurnProgressBaseline::capture(&conversation);
         let read = ToolRequest {

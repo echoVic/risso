@@ -26,7 +26,7 @@ pub(crate) fn handle_approval_dialog_key(
         && state
             .approval_dialog
             .as_ref()
-            .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+            .is_some_and(crate::types::ApprovalDialog::is_confirmation_card)
     {
         return;
     }
@@ -122,6 +122,7 @@ mod tests {
             target: Some("curl https://api.example.invalid".to_string()),
             permission_kind: Some(RuntimePermissionRequestKind::NetworkBlock),
             background_task_id: None,
+            shown_mcp_definition_digest: None,
             selected: 0,
             options: ApprovalDialog::options_for("bash", Some("curl https://api.example.invalid")),
             diff: None,

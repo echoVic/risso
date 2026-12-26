@@ -258,14 +258,22 @@ fn test_utils_default_home(account_home: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Makes the process's temporary home this process's `ORCA_HOME`, so child
-/// processes land in the same directory rather than creating their own.
+/// processes land in the same directory rather than creating their own. A
+/// home named while the temporary one was made stays.
 #[cfg(any(test, feature = "test-utils"))]
 fn adopt_process_temp_home() -> PathBuf {
+    static ADOPTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     let home = process_temp_home();
-    // edition 2024: set_var is unsafe. Only reached while `ORCA_HOME` names
-    // no home, and always with the same value.
-    unsafe {
-        std::env::set_var(ORCA_HOME_ENV, home);
+    let _adopting = ADOPTING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if home_from_environment().is_none() {
+        // edition 2024: set_var is unsafe. Only reached while `ORCA_HOME`
+        // names no home, and always with the same value.
+        unsafe {
+            std::env::set_var(ORCA_HOME_ENV, home);
+        }
     }
     home.to_path_buf()
 }
@@ -715,6 +723,21 @@ mod tests {
 
         assert_eq!(home, process_temp_home());
         assert_eq!(std::env::var_os(ORCA_HOME_ENV), Some(home.into_os_string()));
+    }
+
+    /// Creating the temporary home takes a while the first time. A test that
+    /// holds its environment lock may name a home of its own meanwhile.
+    #[test]
+    fn adopting_the_temp_home_leaves_a_home_named_meanwhile() {
+        let scope = HomeScope::new();
+        scope.set_env("/a-home-another-test-named");
+
+        assert_eq!(adopt_process_temp_home(), process_temp_home());
+
+        assert_eq!(
+            std::env::var_os(ORCA_HOME_ENV),
+            Some("/a-home-another-test-named".into())
+        );
     }
 
     #[test]

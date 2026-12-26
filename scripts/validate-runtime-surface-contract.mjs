@@ -804,11 +804,11 @@ const TUI_ACTION_SOURCE_ANCHORS = new Map([
     new Map([
       [
         "crates/orca-tui/src/hosted_controller.rs",
-        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,?\s*\}/,
+        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,\s*kept_rule\s*,\s*by_the_mode\s*,?\s*\}/,
       ],
       [
         "crates/orca-tui/src/background_tasks.rs",
-        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,?\s*\}\s*=>/,
+        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,\s*kept_rule\s*,\s*by_the_mode\s*,?\s*\}\s*=>/,
       ],
     ]),
   ],
@@ -1290,6 +1290,26 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
 const RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS = new Map([]);
 
 const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
+  // Background replies update the local transcript and its render tracking.
+  ["crates/orca-tui/src/state_reducer.rs:update:self.transcript.handed_off_reply_revisions.insert", 1],
+  ["crates/orca-tui/src/state_reducer.rs:apply_background_reply:self.transcript.shown_background_replies.insert", 1],
+  ["crates/orca-tui/src/state_reducer.rs:present_background_rows:rows.insert", 1],
+  ["crates/orca-tui/src/surface_client.rs:publish_background_replies:shown.insert", 1],
+  ["crates/orca-tui/src/surface_projection.rs:positioned_history_after_rewinds:rows.insert", 1],
+  ["crates/orca-tui/src/types.rs:splice_background_reply_rows:self.transcript.background_reply_revisions.insert", 1],
+  ["crates/orca-tui/src/types.rs:replace_rows:self.transcript.handed_off_reply_revisions.clear", 1],
+  ["crates/orca-tui/src/types.rs:reset_message_tracking:self.transcript.background_reply_revisions.clear", 1],
+  ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.shown_background_replies.clear", 1],
+  ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.handed_off_reply_revisions.clear", 1],
+  ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.background_reply_revisions.clear", 1],
+  ["crates/orca-tui/src/types.rs:touch_message:self.transcript.background_reply_revisions.insert", 1],
+  ["crates/orca-tui/src/types.rs:touch_message:handed_off.insert", 1],
+  ["crates/orca-tui/src/rewound_view.rs:show_rewound_conversation:self.returned_queue_notices.clear", 1],
+  ["crates/orca-tui/src/rewound_view.rs:carry_over_live_details:tools.insert", 1],
+  [
+    "crates/orca-tui/src/rewound_view.rs:show_reprojected_conversation:self.transcript.pending_deliveries.clear",
+    1,
+  ],
   ["crates/orca-tui/src/console/actions.rs:set_threads_query:threads.search_collapsed.clear", 1],
   ["crates/orca-tui/src/console/actions.rs:open_threads_result:console.threads.query.clear", 1],
   ["crates/orca-tui/src/console/actions.rs:open_threads_result:console.threads.expanded.insert", 1],
@@ -1341,9 +1361,23 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   // The TUI's local map of followed operations, not a runtime mutation.
   ["crates/orca-tui/src/operation_controller.rs:bind_followed_surface:self.lock_hosted().followed_surfaces.insert", 1],
   ["crates/orca-tui/src/hosted_view.rs:deliver_agent_input:slot.insert", 1],
-  ["crates/orca-tui/src/runtime_event_actions.rs:handle_runtime_event:state.returned_queue_entries.insert", 1],
+  ["crates/orca-tui/src/runtime_event_actions.rs:handle_runtime_event:state.returned_queue_entries.insert", 2],
   ["crates/orca-tui/src/state_reducer.rs:reset_child_view:self.returned_queue_notices.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:reset_main_projection:self.returned_queue_notices.clear", 1],
+  // What the TUI remembered of the calls parked in the conversation it
+  // leaves; not a runtime mutation.
+  [
+    "crates/orca-tui/src/state_reducer.rs:reset_main_projection:self.continued_background_approvals.clear",
+    1,
+  ],
+  ["crates/orca-tui/src/state_reducer.rs:reset_main_projection:self.asked_parked_calls.clear", 1],
+  [
+    "crates/orca-tui/src/state_reducer.rs:reset_main_projection:self.calls_the_mode_could_not_let_go.clear",
+    1,
+  ],
+  // A parked call the mode could not let go on waits for the person; the
+  // TUI's own set, not a runtime mutation.
+  ["crates/orca-tui/src/state_reducer.rs:update:self.calls_the_mode_could_not_let_go.insert", 1],
   [
     "crates/orca-tui/src/background_approval_actions.rs:continue_allowed_background_approvals:state.continued_background_approvals.insert",
     1,
@@ -1361,6 +1395,12 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
     1,
   ],
   ["crates/orca-tui/src/state_reducer.rs:update:self.workflow_provider_retries.insert", 1],
+  ["crates/orca-tui/src/state_reducer.rs:update:self.accepted_mcp_definitions.insert", 1],
+  ["crates/orca-tui/src/approval_actions.rs:resolve_approval:state.asked_parked_calls.insert", 1],
+  [
+    "crates/orca-tui/src/background_approval_actions.rs:ask_for_a_call_parked_in_the_foreground:state.asked_parked_calls.insert",
+    1,
+  ],
   ["crates/orca-tui/src/types.rs:reset_view_projection:self.workflow_provider_retries.clear", 1],
   [
     "crates/orca-tui/src/types.rs:reset_view_projection:self.announced_startup_warnings.clear",
@@ -1516,6 +1556,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/transcript_search.rs:open_new:self.query.clear", 1],
   ["crates/orca-tui/src/transcript_view.rs:extract_text:current_line.clear", 1],
   ["crates/orca-tui/src/transcript_view.rs:invalidate:self.dirty_indices.insert", 1],
+  ["crates/orca-tui/src/transcript_view.rs:insert_rows:self.dirty_indices.insert", 1],
   ["crates/orca-tui/src/transcript_view.rs:prepare_entry:self.spinner_indices.insert", 1],
   ["crates/orca-tui/src/transcript_view.rs:rebuild_cumulative_heights:self.cumulative_heights.clear", 1],
   ["crates/orca-tui/src/transcript_view.rs:reconcile_len:self.dirty_indices.insert", 1],
@@ -1556,6 +1597,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/ui.rs:render_table_as_records:lines.insert", 1],
   ["crates/orca-tui/src/ui.rs:render_textarea_visual_line:attached_zero_width.clear", 1],
   ["crates/orca-tui/src/hosted_session.rs:place_deliveries:seen.insert", 1],
+  ["crates/orca-tui/src/hosted_session.rs:from_messages:saved.workflow_notes.insert", 1],
   ["crates/orca-tui/src/hosted_session.rs:convert_transcript:seen.insert", 1],
   ["crates/orca-tui/src/types.rs:replace_messages:self.transcript.pending_deliveries.clear", 1],
   ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.pending_deliveries.clear", 1],
@@ -1594,7 +1636,7 @@ const BASELINE_HARMLESS_ASSOCIATED_FUNCTION_SHA256 = new Map([
   ],
   [
     "crates/orca-tui/src/surface_client.rs:stop_task",
-    "c82e1f378534ac1642b3b4b1b5d3a30ed12286fb50da6a045916929a59111ad2",
+    "48622b931a8b00b98f0cad55fdfb19c665d1a70e0596feba00c75044d05f009e",
   ],
 ]);
 const BASELINE_UNRESOLVED_USER_ACTION_SEND_FUNCTION_SHA256 = new Map([]);
@@ -2028,11 +2070,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 65 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 66 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 65,
-          "current_tui_user_actions must contain 65 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 66,
+          "current_tui_user_actions must contain 66 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,

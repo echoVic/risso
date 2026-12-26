@@ -1,5 +1,5 @@
 use crossbeam_channel as mpsc;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -796,6 +796,29 @@ fn task_stop_fence(task: &orca_runtime::surface::SurfaceTask) -> SurfaceTaskFenc
     }
 }
 
+/// The call a turn in the background waits on, when its card is open.
+fn parked_call(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    task: &orca_runtime::surface::SurfaceTask,
+) -> Option<String> {
+    if task.status != orca_runtime::surface::SurfaceTaskStatus::ApprovalRequired {
+        return None;
+    }
+    snapshot.interactions.iter().find_map(|interaction| {
+        match (&interaction.lifecycle, &interaction.request) {
+            (
+                orca_runtime::surface::SurfaceInteractionLifecycle::Requested,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+                    task: fence,
+                    tool,
+                    ..
+                },
+            ) if fence.task_id == task.task_id => Some(tool.tool_call_id.as_str().to_string()),
+            _ => None,
+        }
+    })
+}
+
 fn attach_for_task_stop(
     surface: &RuntimeSurfaceHandle,
 ) -> Result<orca_runtime::surface::FreshSurfaceAttachment, String> {
@@ -854,32 +877,37 @@ pub(crate) fn stop_task(
             "the conversation is unavailable".to_owned(),
         ));
     }
+    if task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession
+        && let Some(call_id) = parked_call(&attachment.baseline.snapshot, task)
+    {
+        // A turn that waits on a card runs nothing the stop could end: it
+        // ends as when the person denies the call.
+        detach(&surface, &attachment.client);
+        let (answer, projection) =
+            resolve_background_approval(thread, &call_id, false, None, controller, event_tx)?;
+        return match answer {
+            BackgroundApprovalAnswer::Answered(_) => {
+                Ok((projection, TaskStopDisposition::Stopping))
+            }
+            BackgroundApprovalAnswer::NotUsed(_) => Err(
+                "its waiting call was answered meanwhile; stop it again if it still runs"
+                    .to_string()
+                    .into(),
+            ),
+        };
+    }
     if task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession {
-        let mut activation =
-            SurfaceActivationGuard::begin(controller).map_err(|error| error.to_string())?;
-        let operation_id = task
-            .parent_operation
-            .clone()
-            .ok_or_else(|| format!("surface task '{task_id}' has no owning operation"))?;
-        let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
-        guard.bind_operation(operation_id.clone());
-        guard.preserve_operation();
-        let mut subscription = surface
-            .claim_subscription(&attachment.subscription)
-            .ok_or_else(|| "typed TUI task-stop subscription unavailable".to_string())?;
-        let mut projection =
-            TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
-        projection.focus_operation(operation_id.clone());
+        let Some(operation_id) = task.parent_operation.clone() else {
+            detach(&surface, &attachment.client);
+            return Err(format!("surface task '{task_id}' has no owning operation").into());
+        };
         let result = attachment.client.task_control(
             SurfaceRequestId::new(),
             TaskControlAction::Stop {
-                fence: SurfaceTaskFence {
-                    task_id: task.task_id.clone(),
-                    task_revision: task.revision,
-                    background_owner: task.background_fence.clone(),
-                },
+                fence: task_stop_fence(task),
             },
         );
+        detach(&surface, &attachment.client);
         match result.map_err(|error| format!("typed TUI task stop failed: {error:?}"))? {
             MutationReply::Committed { .. } => {}
             MutationReply::Deferred { mutation, .. } => {
@@ -893,27 +921,10 @@ pub(crate) fn stop_task(
                 return Err(format!("typed TUI task stop did not commit: {mutation:?}").into());
             }
         }
-        controller
-            .install_surface(attachment.client.clone(), operation_id.clone())
+        // A stop can keep part of the reply. Observe it through the same
+        // presentation path as a completed background reply.
+        spawn_background_presentation(&surface, operation_id, controller, event_tx.clone())
             .map_err(|error| error.to_string())?;
-        activation.disarm();
-        guard.controller_installed();
-        let outcome = drain_operation(
-            &surface,
-            &attachment.client,
-            &operation_id,
-            &mut subscription,
-            &mut projection,
-            controller,
-            event_tx,
-        )
-        .map_err(|error| error.to_string())?;
-        if !matches!(
-            outcome,
-            TuiHostedOperationOutcome::Turn { ref status } if status == "backgrounded"
-        ) {
-            guard.terminal_observed();
-        }
         let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
         return Ok((
             SurfaceProjectionState::from_surface_snapshot(&snapshot),
@@ -1153,181 +1164,465 @@ pub(crate) fn foreground_task(
         SurfaceActivationGuard::begin(controller).map_err(|error| error.to_string())?;
     let surface = thread.surface();
     let deadline = Instant::now() + Duration::from_millis(500);
-    let (attachment, task) = loop {
-        let attachment = match surface.attach_fresh(FreshAttachRequest {
-            request_id: SurfaceRequestId::new(),
-            role: SurfaceAttachmentRole::Tui,
-            requested_capabilities: BTreeSet::from([
-                SurfaceCapability::ReadSnapshot,
-                SurfaceCapability::ManageTask,
-                SurfaceCapability::ControlBoundOperation,
-                SurfaceCapability::RespondGrantedInteraction,
-            ]),
-            interaction_capabilities: BTreeSet::from([
-                SurfaceInteractionKind::ToolApproval,
-                SurfaceInteractionKind::PermissionRequest,
-                SurfaceInteractionKind::UserInput,
-                SurfaceInteractionKind::McpElicitation,
-            ]),
-        }) {
-            AttachResult::FreshAttached { attachment } => attachment,
-            AttachResult::Denied { reason } => {
-                return Err(format!(
-                    "typed TUI task-foreground attachment denied: {reason:?}"
-                ));
-            }
-            AttachResult::Unavailable { reason } => {
-                return Err(format!(
-                    "typed TUI task-foreground attachment unavailable: {reason:?}"
-                ));
-            }
-            AttachResult::ThreadClosed { .. } => {
-                return Err("typed TUI task-foreground thread is closed".to_string());
-            }
-            AttachResult::CursorAttached { .. }
-            | AttachResult::SnapshotRequired { .. }
-            | AttachResult::InvalidCursor { .. } => {
-                return Err(
+    // A turn that moved on between the look and the commit, as one that
+    // parked, is looked at again: until the deadline, and once in any case.
+    let mut looked_again = false;
+    'look: loop {
+        let (attachment, task) = loop {
+            let attachment = match surface.attach_fresh(FreshAttachRequest {
+                request_id: SurfaceRequestId::new(),
+                role: SurfaceAttachmentRole::Tui,
+                requested_capabilities: BTreeSet::from([
+                    SurfaceCapability::ReadSnapshot,
+                    SurfaceCapability::ManageTask,
+                    SurfaceCapability::ControlBoundOperation,
+                    SurfaceCapability::RespondGrantedInteraction,
+                ]),
+                interaction_capabilities: BTreeSet::from([
+                    SurfaceInteractionKind::ToolApproval,
+                    SurfaceInteractionKind::PermissionRequest,
+                    SurfaceInteractionKind::UserInput,
+                    SurfaceInteractionKind::McpElicitation,
+                ]),
+            }) {
+                AttachResult::FreshAttached { attachment } => attachment,
+                AttachResult::Denied { reason } => {
+                    return Err(format!(
+                        "typed TUI task-foreground attachment denied: {reason:?}"
+                    ));
+                }
+                AttachResult::Unavailable { reason } => {
+                    return Err(format!(
+                        "typed TUI task-foreground attachment unavailable: {reason:?}"
+                    ));
+                }
+                AttachResult::ThreadClosed { .. } => {
+                    return Err("typed TUI task-foreground thread is closed".to_string());
+                }
+                AttachResult::CursorAttached { .. }
+                | AttachResult::SnapshotRequired { .. }
+                | AttachResult::InvalidCursor { .. } => {
+                    return Err(
                     "typed TUI task-foreground attachment returned an invalid fresh-attach result"
                         .to_string(),
                 );
+                }
+            };
+            if let Some(task) = attachment
+                .baseline
+                .snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id.as_str() == task_id)
+                .cloned()
+            {
+                break (attachment, task);
             }
+            detach(&surface, &attachment.client);
+            if Instant::now() >= deadline {
+                return Err(format!("surface task '{task_id}' not found"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         };
-        if let Some(task) = attachment
-            .baseline
-            .snapshot
-            .tasks
-            .iter()
-            .find(|task| task.task_id.as_str() == task_id)
-            .cloned()
-        {
-            break (attachment, task);
+        let operation_id = task
+            .parent_operation
+            .clone()
+            .ok_or_else(|| format!("surface task '{task_id}' has no owning operation"))?;
+        controller.retire_surface_presentation(&operation_id);
+        let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
+        guard.bind_operation(operation_id.clone());
+        guard.preserve_operation();
+        let mut subscription = surface
+            .claim_subscription(&attachment.subscription)
+            .ok_or_else(|| "typed TUI task-foreground subscription unavailable".to_string())?;
+        let mut projection =
+            TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+        projection.focus_operation(operation_id.clone());
+        let delivery_watermark = controller.surface_delivery_watermark(&operation_id);
+        let terminal_status = projection.terminal_status_for_operation(&operation_id);
+        let terminal_diagnostic = projection.terminal_diagnostic_for_operation(&operation_id);
+        if terminal_status.is_some() && controller.surface_terminal_was_delivered(&operation_id) {
+            return Err(format!(
+                "surface task '{task_id}' terminal output was already delivered"
+            ));
         }
-        detach(&surface, &attachment.client);
-        if Instant::now() >= deadline {
-            return Err(format!("surface task '{task_id}' not found"));
+        if terminal_status.is_some() {
+            let replies = projection.background_replies_for(&operation_id);
+            if let Some(last) = replies.last() {
+                let ending = projection.background_turn_diagnostic(
+                    &operation_id,
+                    projection.cursor().next_seq.get().saturating_sub(1),
+                    Some(last.position),
+                );
+                for reply in replies {
+                    let _ = event_tx.send(
+                        TuiEvent::BackgroundReplyLanded(Box::new(reply))
+                            .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+                    );
+                }
+                if let Some(ending) = ending {
+                    let _ = event_tx.send(
+                        TuiEvent::BackgroundTurnDiagnostic(Box::new(ending))
+                            .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+                    );
+                }
+                controller.remember_surface_terminal_delivery(operation_id);
+                return Ok(SurfaceProjectionState::from_surface_snapshot(
+                    &attachment.baseline.snapshot,
+                ));
+            }
         }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let operation_id = task
-        .parent_operation
-        .clone()
-        .ok_or_else(|| format!("surface task '{task_id}' has no owning operation"))?;
-    controller.retire_surface_presentation(&operation_id);
-    let mut guard = SurfaceRunGuard::new(&surface, attachment.client.clone(), controller);
-    guard.bind_operation(operation_id.clone());
-    guard.preserve_operation();
-    let mut subscription = surface
-        .claim_subscription(&attachment.subscription)
-        .ok_or_else(|| "typed TUI task-foreground subscription unavailable".to_string())?;
-    let mut projection = TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
-    projection.focus_operation(operation_id.clone());
-    let delivery_watermark = controller.surface_delivery_watermark(&operation_id);
-    let terminal_status = projection.terminal_status_for_operation(&operation_id);
-    let terminal_diagnostic = projection.terminal_diagnostic_for_operation(&operation_id);
-    if terminal_status.is_some() && controller.surface_terminal_was_delivered(&operation_id) {
-        return Err(format!(
-            "surface task '{task_id}' terminal output was already delivered"
-        ));
-    }
-    if terminal_status.is_none() && task.backgrounded {
-        let result = attachment.client.task_control(
-            SurfaceRequestId::new(),
-            TaskControlAction::Foreground {
-                fence: SurfaceTaskFence {
-                    task_id: task.task_id,
-                    task_revision: task.revision,
-                    background_owner: task.background_fence,
+        if terminal_status.is_none() && task.backgrounded {
+            before_the_task_comes_back(task_id);
+            let result = attachment.client.task_control(
+                SurfaceRequestId::new(),
+                TaskControlAction::Foreground {
+                    fence: SurfaceTaskFence {
+                        task_id: task.task_id,
+                        task_revision: task.revision,
+                        background_owner: task.background_fence,
+                    },
                 },
-            },
-        );
-        let result =
-            result.map_err(|error| format!("typed TUI task foreground failed: {error:?}"))?;
-        match result {
-            MutationReply::Committed { .. } => {}
-            MutationReply::Deferred { mutation, .. } => {
-                return Err(format!(
-                    "typed TUI task foreground deferred: request={:?} commit={:?}",
-                    mutation.request_id, mutation.commit_id
-                ));
+            );
+            let result =
+                result.map_err(|error| format!("typed TUI task foreground failed: {error:?}"))?;
+            match result {
+                MutationReply::Committed { .. } => {}
+                MutationReply::Deferred { mutation, .. } => {
+                    return Err(format!(
+                        "typed TUI task foreground deferred: request={:?} commit={:?}",
+                        mutation.request_id, mutation.commit_id
+                    ));
+                }
+                MutationReply::Uncommitted {
+                    mutation: UncommittedMutation::Stale { .. },
+                } if Instant::now() < deadline || !looked_again => {
+                    looked_again = true;
+                    continue 'look;
+                }
+                MutationReply::Uncommitted { mutation } => {
+                    return Err(format!(
+                        "typed TUI task foreground did not commit: {mutation:?}"
+                    ));
+                }
             }
-            MutationReply::Uncommitted { mutation } => {
-                return Err(format!(
-                    "typed TUI task foreground did not commit: {mutation:?}"
-                ));
-            }
+        } else if terminal_status.is_none()
+            && !task.backgrounded
+            && !projection.operation_is_runtime_backgrounded(&operation_id)
+            && attachment
+                .baseline
+                .snapshot
+                .foreground_operation
+                .as_ref()
+                .is_none_or(|operation| operation.operation_id != operation_id)
+        {
+            return Err(format!(
+                "surface task '{task_id}' is neither backgrounded nor attached to a runtime background owner"
+            ));
         }
-    } else if terminal_status.is_none()
-        && !task.backgrounded
-        && !projection.operation_is_runtime_backgrounded(&operation_id)
-        && attachment
-            .baseline
-            .snapshot
-            .foreground_operation
-            .as_ref()
-            .is_none_or(|operation| operation.operation_id != operation_id)
-    {
-        return Err(format!(
-            "surface task '{task_id}' is neither backgrounded nor attached to a runtime background owner"
-        ));
-    }
-    let _ = event_tx.send(TuiEvent::BackgroundTaskOutputAttached {
-        task_id: task_id.to_string(),
-    });
-    for event in projection
-        .hydrate_after_delivery_watermark(&operation_id, &delivery_watermark)
-        .map_err(|error| format!("typed TUI foreground hydration failed: {error:?}"))?
-    {
-        let _ = event_tx.send(event);
-    }
-    if let Some(status) = terminal_status {
-        controller.remember_surface_delivery_watermark(
-            operation_id.clone(),
-            projection.delivery_watermark(&operation_id),
-        );
-        controller.remember_surface_terminal_delivery(operation_id);
-        if let Some(diagnostic) = terminal_diagnostic {
-            let _ = event_tx.send(TuiEvent::Diagnostic(diagnostic));
-        }
-        let _ = event_tx.send(TuiEvent::SessionCompleted {
-            status: status.to_string(),
+        let _ = event_tx.send(TuiEvent::BackgroundTaskOutputAttached {
+            task_id: task_id.to_string(),
         });
-        return Ok(SurfaceProjectionState::from_surface_snapshot(
-            &attachment.baseline.snapshot,
-        ));
-    }
-    controller
-        .install_surface(attachment.client.clone(), operation_id.clone())
+        // The calls requested while the turn was in the background, which
+        // a turn that ended no longer has.
+        let unfinished = if terminal_status.is_none() {
+            projection.requests_of_unfinished_calls(&operation_id)
+        } else {
+            Vec::new()
+        };
+        for event in projection
+            .hydrate_after_delivery_watermark(&operation_id, &delivery_watermark)
+            .map_err(|error| format!("typed TUI foreground hydration failed: {error:?}"))?
+            .into_iter()
+            .chain(unfinished)
+        {
+            let _ = event_tx.send(event);
+        }
+        if let Some(status) = terminal_status {
+            controller.remember_surface_delivery_watermark(
+                operation_id.clone(),
+                projection.delivery_watermark(&operation_id),
+            );
+            controller.remember_surface_terminal_delivery(operation_id);
+            if let Some(diagnostic) = terminal_diagnostic {
+                let _ = event_tx.send(TuiEvent::Diagnostic(diagnostic));
+            }
+            let _ = event_tx.send(TuiEvent::SessionCompleted {
+                status: status.to_string(),
+            });
+            return Ok(SurfaceProjectionState::from_surface_snapshot(
+                &attachment.baseline.snapshot,
+            ));
+        }
+        // A turn that parked before this looked at it waits for the answer to
+        // its call: no event comes until then, so nothing is drained. Its card
+        // opens in the conversation, as for a turn that parks in the
+        // foreground, and the answer, a release by the mode or a stop reaches
+        // it as they do there.
+        if parked_before_the_look(&attachment.baseline.snapshot, &operation_id) {
+            controller.remember_surface_delivery_watermark(
+                operation_id.clone(),
+                projection.delivery_watermark(&operation_id),
+            );
+            if let Err(error) =
+                spawn_background_presentation(&surface, operation_id, controller, event_tx.clone())
+            {
+                let _ = event_tx.send(TuiEvent::Error(format!(
+                    "typed TUI could not supervise background presentation: {error}"
+                )));
+            }
+            let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+            return Ok(SurfaceProjectionState::from_surface_snapshot(&snapshot));
+        }
+        controller
+            .install_surface(attachment.client.clone(), operation_id.clone())
+            .map_err(|error| error.to_string())?;
+        activation.disarm();
+        guard.controller_installed();
+        let outcome = drain_operation(
+            &surface,
+            &attachment.client,
+            &operation_id,
+            &mut subscription,
+            &mut projection,
+            controller,
+            event_tx,
+        )
         .map_err(|error| error.to_string())?;
-    activation.disarm();
-    guard.controller_installed();
-    let outcome = drain_operation(
-        &surface,
-        &attachment.client,
-        &operation_id,
-        &mut subscription,
-        &mut projection,
-        controller,
-        event_tx,
-    )
-    .map_err(|error| error.to_string())?;
-    if !matches!(
-        outcome,
-        TuiHostedOperationOutcome::Turn { ref status } if status == "backgrounded"
-    ) {
-        guard.terminal_observed();
+        if !matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { ref status } if status == "backgrounded"
+        ) {
+            guard.terminal_observed();
+        }
+        let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
+        return Ok(SurfaceProjectionState::from_surface_snapshot(&snapshot));
     }
-    let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
-    Ok(SurfaceProjectionState::from_surface_snapshot(&snapshot))
+}
+
+/// Whether the operation `operation_id` waits, in `snapshot`, for the
+/// answer to a call it parked on.
+fn parked_before_the_look(snapshot: &SurfaceSnapshot, operation_id: &SurfaceOperationId) -> bool {
+    snapshot.interactions.iter().any(|interaction| {
+        &interaction.fence.operation_id == operation_id
+            && matches!(
+                interaction.request,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+            )
+            && matches!(
+                interaction.lifecycle,
+                orca_runtime::surface::SurfaceInteractionLifecycle::Requested
+            )
+    })
+}
+
+/// What became of a person's answer to a parked call.
+#[derive(Debug)]
+pub(crate) enum BackgroundApprovalAnswer {
+    /// The answer reached the call of the task with this id.
+    Answered(String),
+    /// The answer was not used: the call no longer waited for one.
+    NotUsed(CallNoLongerWaits),
+}
+
+/// Why a parked call no longer waited for the answer a person gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallNoLongerWaits {
+    /// It was answered before, here or in another terminal, and the runtime
+    /// kept that answer. `allowed` is that answer, when known.
+    AnsweredBefore { allowed: Option<bool> },
+    /// Its request was cancelled, as its turn ended without an answer.
+    Cancelled,
+    /// Its request expired.
+    Expired,
+}
+
+/// The interaction `interaction_id` of a parked call, if a fresh snapshot of
+/// `thread` has it answered, cancelled or expired: why it no longer waits,
+/// with the snapshot.
+fn answered_since_the_look(
+    thread: &RuntimeSurfaceThreadHandle,
+    interaction_id: &orca_runtime::surface::SurfaceInteractionId,
+) -> Option<(BackgroundApprovalAnswer, SurfaceProjectionState)> {
+    let snapshot = read_snapshot(thread).ok()?;
+    let interaction = snapshot
+        .interactions
+        .iter()
+        .find(|interaction| &interaction.interaction_id == interaction_id)?;
+    if matches!(
+        interaction.lifecycle,
+        orca_runtime::surface::SurfaceInteractionLifecycle::Requested
+    ) {
+        return None;
+    }
+    let why = why_the_call_no_longer_waits(&interaction.lifecycle);
+    Some((
+        BackgroundApprovalAnswer::NotUsed(why),
+        SurfaceProjectionState::from_surface_snapshot(&snapshot),
+    ))
+}
+
+/// Why the parked call whose request is now `lifecycle` no longer waits for
+/// an answer.
+fn why_the_call_no_longer_waits(
+    lifecycle: &orca_runtime::surface::SurfaceInteractionLifecycle,
+) -> CallNoLongerWaits {
+    use orca_runtime::surface::SurfaceInteractionLifecycle;
+    match lifecycle {
+        SurfaceInteractionLifecycle::Resolved { receipt } => CallNoLongerWaits::AnsweredBefore {
+            allowed: allowed_by(receipt),
+        },
+        SurfaceInteractionLifecycle::Cancelled { .. } => CallNoLongerWaits::Cancelled,
+        SurfaceInteractionLifecycle::Expired { .. } => CallNoLongerWaits::Expired,
+        SurfaceInteractionLifecycle::Requested
+        | SurfaceInteractionLifecycle::Transferred { .. } => {
+            CallNoLongerWaits::AnsweredBefore { allowed: None }
+        }
+    }
+}
+
+/// The answer `receipt` records to a parked call, if it is one: whether it
+/// allowed the call.
+fn allowed_by(
+    receipt: &orca_runtime::surface::SurfaceInteractionResolutionReceipt,
+) -> Option<bool> {
+    match receipt.safe_projection {
+        orca_runtime::surface::SurfaceInteractionSafeProjection::BackgroundApproval { allowed } => {
+            Some(allowed)
+        }
+        _ => None,
+    }
+}
+
+/// What tests run once the answer to a parked call is ready to go and
+/// before it is sent, by the call's id: what another terminal may do in
+/// that window.
+#[cfg(test)]
+type BeforeTheAnswerIsSent = Vec<(String, Box<dyn FnOnce() + Send>)>;
+#[cfg(test)]
+static BEFORE_THE_ANSWER_IS_SENT: std::sync::Mutex<BeforeTheAnswerIsSent> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs `then` once the answer to the parked call `call_id` is ready to go,
+/// before it is sent.
+#[cfg(test)]
+pub(crate) fn before_the_answer_is_sent_for_test(
+    call_id: &str,
+    then: impl FnOnce() + Send + 'static,
+) {
+    BEFORE_THE_ANSWER_IS_SENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((call_id.to_string(), Box::new(then)));
+}
+
+/// The parked calls whose next answer fails, for tests of what the TUI does
+/// then.
+#[cfg(test)]
+static ANSWERS_THAT_FAIL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The next answer to the parked call `call_id` fails before it is sent.
+#[cfg(test)]
+pub(crate) fn the_next_answer_fails_for_test(call_id: &str) {
+    ANSWERS_THAT_FAIL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(call_id.to_string());
+}
+
+/// Whether a test made this answer to the parked call `call_id` fail.
+fn the_answer_fails(call_id: &str) -> bool {
+    #[cfg(test)]
+    {
+        let mut failing = ANSWERS_THAT_FAIL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        failing
+            .iter()
+            .position(|id| id == call_id)
+            .map(|index| failing.remove(index))
+            .is_some()
+    }
+    #[cfg(not(test))]
+    {
+        let _ = call_id;
+        false
+    }
+}
+
+/// What tests run once the TUI found the task it brings back to the
+/// foreground and before it does, by the task's id: what its turn may do
+/// in that window.
+#[cfg(test)]
+static BEFORE_THE_TASK_COMES_BACK: std::sync::Mutex<BeforeTheAnswerIsSent> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs `then` once the TUI found the task `task_id` to bring back to the
+/// foreground, before it does.
+#[cfg(test)]
+pub(crate) fn before_the_task_comes_back_for_test(
+    task_id: &str,
+    then: impl FnOnce() + Send + 'static,
+) {
+    BEFORE_THE_TASK_COMES_BACK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((task_id.to_string(), Box::new(then)));
+}
+
+fn before_the_task_comes_back(task_id: &str) {
+    #[cfg(test)]
+    {
+        let then = {
+            let mut hooks = BEFORE_THE_TASK_COMES_BACK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(id, _)| id == task_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(then) = then {
+            then();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = task_id;
+}
+
+fn before_the_answer_is_sent(call_id: &str) {
+    #[cfg(test)]
+    {
+        let then = {
+            let mut hooks = BEFORE_THE_ANSWER_IS_SENT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(id, _)| id == call_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(then) = then {
+            then();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = call_id;
 }
 
 pub(crate) fn resolve_background_approval(
     thread: &RuntimeSurfaceThreadHandle,
     approval_id: &str,
     approved: bool,
+    confirmed_mcp_definition_digest: Option<&str>,
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
-) -> Result<(String, SurfaceProjectionState), String> {
+) -> Result<(BackgroundApprovalAnswer, SurfaceProjectionState), String> {
+    if the_answer_fails(approval_id) {
+        return Err(format!(
+            "the answer to '{approval_id}' failed, as a test asked"
+        ));
+    }
     let surface = thread.surface();
     let deadline = Instant::now() + Duration::from_secs(5);
     let (attachment, interaction) = loop {
@@ -1355,23 +1650,37 @@ pub(crate) fn resolve_background_approval(
             }
             _ => return Err("background approval responder attachment unavailable".to_string()),
         };
-        let interaction = attachment
-            .baseline
-            .snapshot
+        let snapshot = &attachment.baseline.snapshot;
+        let for_the_call = |interaction: &&orca_runtime::surface::SurfaceInteractionView| {
+            matches!(
+                &interaction.request,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+                    tool,
+                    ..
+                } if tool.tool_call_id.as_str() == approval_id
+            )
+        };
+        let open = snapshot
             .interactions
             .iter()
+            .filter(for_the_call)
             .find(|interaction| {
                 matches!(
-                    &interaction.request,
-                    orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
-                        tool,
-                        ..
-                    } if tool.tool_call_id.as_str() == approval_id
+                    interaction.lifecycle,
+                    orca_runtime::surface::SurfaceInteractionLifecycle::Requested
                 )
             })
             .cloned();
-        if let Some(interaction) = interaction {
+        if let Some(interaction) = open {
             break (attachment, interaction);
+        }
+        // A card shown before the call was answered, here or in another
+        // terminal: the answer is not sent, and the task stays where it is.
+        if let Some(answered) = snapshot.interactions.iter().find(for_the_call) {
+            let why = why_the_call_no_longer_waits(&answered.lifecycle);
+            let projection = SurfaceProjectionState::from_surface_snapshot(snapshot);
+            detach(&surface, &attachment.client);
+            return Ok((BackgroundApprovalAnswer::NotUsed(why), projection));
         }
         let last_observed = format!(
             "tasks={} interactions={} background={} history={}",
@@ -1419,6 +1728,7 @@ pub(crate) fn resolve_background_approval(
         guard.bind_operation(operation_id.clone());
         guard.preserve_operation();
         if task.backgrounded {
+            before_the_task_comes_back(&task_id);
             match attachment.client.task_control(
                 SurfaceRequestId::new(),
                 TaskControlAction::Foreground {
@@ -1437,6 +1747,14 @@ pub(crate) fn resolve_background_approval(
                     ));
                 }
                 Ok(MutationReply::Uncommitted { mutation }) => {
+                    // Another answer landed after the look and moved the
+                    // turn on: this answer is not used, and the turn stays
+                    // where the other answer left it.
+                    if let Some(answered) =
+                        answered_since_the_look(thread, &interaction.interaction_id)
+                    {
+                        return Ok(answered);
+                    }
                     return Err(format!(
                         "background approval task foreground did not commit: {mutation:?}"
                     ));
@@ -1455,9 +1773,13 @@ pub(crate) fn resolve_background_approval(
         let _ = event_tx.send(TuiEvent::BackgroundTaskOutputAttached {
             task_id: task_id.clone(),
         });
+        // The calls of the reply were requested before this attached: their
+        // rows show what they do before they run.
         for event in projection
             .hydrate_after_delivery_watermark(&operation_id, &delivery_watermark)
             .map_err(|error| format!("typed TUI approval hydration failed: {error:?}"))?
+            .into_iter()
+            .chain(projection.requests_of_unfinished_calls(&operation_id))
         {
             let _ = event_tx.send(event);
         }
@@ -1475,23 +1797,44 @@ pub(crate) fn resolve_background_approval(
     } else {
         SurfaceAllowDeny::Deny
     };
+    before_the_answer_is_sent(approval_id);
+    // Whether an earlier try may have reached the runtime unanswered.
+    let mut tried_before = false;
     let result = loop {
         match attachment.client.respond_interaction_by_id(
             SurfaceRequestId::new(),
             interaction.interaction_id.clone(),
-            SurfaceClientInteractionAnswer::BackgroundApproval { decision },
+            SurfaceClientInteractionAnswer::BackgroundApproval {
+                decision,
+                confirmed_mcp_definition_digest: confirmed_mcp_definition_digest
+                    .filter(|_| approved)
+                    .and_then(|digest| NonEmptyText::try_new(digest.to_string()).ok()),
+            },
         ) {
             Err(orca_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable)
                 if Instant::now() < deadline =>
             {
+                tried_before = true;
                 std::thread::sleep(Duration::from_millis(10));
             }
             result => break result,
         }
     }
     .map_err(|error| format!("background approval response failed: {error:?}"));
-    match result? {
-        MutationReply::Committed { .. } => {}
+    // Another terminal may answer between the look above and this answer:
+    // the runtime then keeps the first, and says so. The same answer, kept
+    // from a try that reached the runtime but heard nothing back, is this
+    // one.
+    let answered_before = match result? {
+        MutationReply::Committed { value, .. } => match value.disposition {
+            orca_runtime::surface::RespondInteractionDisposition::Resolved { .. } => None,
+            orca_runtime::surface::RespondInteractionDisposition::AlreadyResolved {
+                winning_receipt,
+            } => {
+                let allowed = allowed_by(&winning_receipt);
+                (!tried_before || allowed != Some(approved)).then_some(allowed)
+            }
+        },
         MutationReply::Deferred { .. } => {
             return Err("background approval response was deferred".to_string());
         }
@@ -1500,7 +1843,7 @@ pub(crate) fn resolve_background_approval(
                 "background approval response was not committed: {mutation:?}"
             ));
         }
-    }
+    };
     if let Some((mut guard, mut projection)) = foreground_run.take() {
         projection.focus_operation(operation_id.clone());
         let outcome = drain_operation(
@@ -1524,7 +1867,12 @@ pub(crate) fn resolve_background_approval(
     }
     let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
     Ok((
-        task_id,
+        match answered_before {
+            Some(allowed) => {
+                BackgroundApprovalAnswer::NotUsed(CallNoLongerWaits::AnsweredBefore { allowed })
+            }
+            None => BackgroundApprovalAnswer::Answered(task_id),
+        },
         SurfaceProjectionState::from_surface_snapshot(&snapshot),
     ))
 }
@@ -1685,7 +2033,7 @@ pub(crate) fn set_goal_and_run_with_committed(
                     .map(|goal| ExpectedGoal::Exact(goal_fence(goal)))
                     .unwrap_or(ExpectedGoal::None),
                 token_budget: snapshot.goal.as_ref().and_then(|goal| goal.token_budget),
-                input: supplied_goal_input(objective.as_str(), &[])?,
+                input: supplied_goal_input(objective.as_str(), None, &[])?,
                 objective,
             })
         },
@@ -1711,7 +2059,7 @@ pub(crate) fn resume_goal_and_run(
                 .ok_or_else(|| io::Error::other("no goal is currently set"))?;
             Ok(GoalMutationAction::ResumeAndRun {
                 fence: goal_fence(goal),
-                input: supplied_goal_input(&prompt, &[])?,
+                input: supplied_goal_input(&prompt, None, &[])?,
             })
         },
     )
@@ -1720,6 +2068,7 @@ pub(crate) fn resume_goal_and_run(
 pub(crate) fn resume_goal_and_run_multimodal(
     thread: &RuntimeSurfaceThreadHandle,
     prompt: String,
+    typed: Option<orca_core::conversation::TypedParts>,
     images: Vec<ImageInput>,
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
@@ -1737,7 +2086,7 @@ pub(crate) fn resume_goal_and_run_multimodal(
                 .ok_or_else(|| io::Error::other("no goal is currently set"))?;
             Ok(GoalMutationAction::ResumeAndRun {
                 fence: goal_fence(goal),
-                input: supplied_goal_input(&prompt, &images)?,
+                input: supplied_goal_input(&prompt, typed.as_ref(), &images)?,
             })
         },
     )
@@ -1763,7 +2112,7 @@ pub(crate) fn resume_goal_and_run_with_started(
                 .ok_or_else(|| io::Error::other("no goal is currently set"))?;
             Ok(GoalMutationAction::ResumeAndRun {
                 fence: goal_fence(goal),
-                input: supplied_goal_input(&prompt, &[])?,
+                input: supplied_goal_input(&prompt, None, &[])?,
             })
         },
     )
@@ -1875,16 +2224,13 @@ fn committed_goal_output(
     }
 }
 
-fn supplied_goal_input(prompt: &str, images: &[ImageInput]) -> io::Result<GoalRunInput> {
-    let mut blocks = vec![SurfaceInputRequestBlock::Text {
-        text: DisplayText::new(prompt),
-    }];
-    blocks.extend(images.iter().map(surface_image_block));
+fn supplied_goal_input(
+    prompt: &str,
+    typed: Option<&orca_core::conversation::TypedParts>,
+    images: &[ImageInput],
+) -> io::Result<GoalRunInput> {
     Ok(GoalRunInput::Supplied {
-        request: SurfaceInputRequest {
-            blocks: NonEmptyVec::try_new(blocks)
-                .map_err(|error| io::Error::other(error.to_string()))?,
-        },
+        request: SurfaceInputRequest::prompt(prompt, typed, images.iter().map(surface_image_block)),
     })
 }
 
@@ -2057,7 +2403,14 @@ pub(crate) fn launch_workflow(
                             batch_contains_workflow_terminal(&batch, &monitor_workflow_run_id);
                         match projection.project_typed_batch(&batch) {
                             Ok(events) => {
-                                for event in events {
+                                // The projection follows the whole
+                                // conversation. The text, tool rows and notes
+                                // of its turns come from their own
+                                // subscriptions; from here they would show
+                                // twice.
+                                for event in events.into_iter().filter(|event| {
+                                    matches!(event, TuiEvent::SurfaceProjectionSynced(_))
+                                }) {
                                     let _ = monitor_events.send(event);
                                 }
                                 if workflow_terminal && !notification_sent {
@@ -2311,17 +2664,14 @@ fn run_typed_surface(
         let _ = event_tx
             .send(event.at_surface_cursor(controller.view().is_some(), projection.cursor()));
     }
-    let mut input_blocks = vec![SurfaceInputRequestBlock::Text {
-        text: orca_runtime::surface::DisplayText::new(request.prompt()),
-    }];
-    input_blocks.extend(request.images().iter().map(surface_image_block));
     let intent = OperationRequestIntent {
         correlation: OperationIngressCorrelation::TuiUser,
         kind: OperationKind::UserTurn,
-        input: Some(SurfaceInputRequest {
-            blocks: orca_runtime::surface::NonEmptyVec::try_new(input_blocks)
-                .map_err(|error| io::Error::other(error.to_string()))?,
-        }),
+        input: Some(SurfaceInputRequest::prompt(
+            request.prompt(),
+            request.typed_parts(),
+            request.images().iter().map(surface_image_block),
+        )),
         replayability: ReplayabilityRequest::CaptureReplayableCapsule,
         settings_preparation: OperationSettingsPreparation::UseCurrent {
             expected_settings_revision: attachment.baseline.snapshot.settings.thread_revision,
@@ -2781,7 +3131,8 @@ fn drain_operation_with_boundary(
     let mut projected_terminal_usage = None;
     let mut projected_compacted_event = None;
     let mut delivery = OperationDeliveryGuard::for_reader(event_tx, operation_id, controller);
-    while (!terminal_seen || terminal_receipt.is_none()) && !sealed {
+    let mut parked = false;
+    while (!terminal_seen || terminal_receipt.is_none()) && !sealed && !parked {
         if projection.active_generation_fence(operation_id).is_some()
             && controller.begin_surface_background_handoff(operation_id)
         {
@@ -2816,6 +3167,7 @@ fn drain_operation_with_boundary(
                         operation_id.clone(),
                         projection.delivery_watermark(operation_id),
                     );
+                    let _ = event_tx.send(TuiEvent::BackgroundReplyHandoff(operation_id.clone()));
                     if let Err(error) = spawn_background_presentation(
                         surface,
                         operation_id.clone(),
@@ -2887,6 +3239,13 @@ fn drain_operation_with_boundary(
                                 if &record.operation_id == operation_id
                         )
                     });
+                    // A turn brought back from the background before its
+                    // model answered parks on the reply's first call.
+                    parked |= batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .any(|envelope| parks(&envelope.event, operation_id));
                     send_operation_requests(&batch, operation_id, controller, &mut delivery);
                     match projection.project_typed_batch(&batch) {
                         Ok(events) => {
@@ -2931,7 +3290,7 @@ fn drain_operation_with_boundary(
                 }
                 SurfaceSubscriptionItem::Sealed { .. } => sealed = true,
             }
-            if sealed || terminal_seen {
+            if sealed || terminal_seen || parked {
                 break;
             }
             next_item = subscription.try_recv();
@@ -2982,6 +3341,30 @@ fn drain_operation_with_boundary(
             }
         }
     }
+    if parked && terminal_receipt.is_none() && failure.is_none() {
+        // The runtime holds the turn, as after a hand-off, until the call
+        // is answered: its card opens here, and waits in the dock if the
+        // person closes it.
+        controller.release_parked_surface(operation_id);
+        controller.remember_surface_delivery_watermark(
+            operation_id.clone(),
+            projection.delivery_watermark(operation_id),
+        );
+        waiter_guard.cancel_and_join();
+        if let Err(error) = spawn_background_presentation(
+            surface,
+            operation_id.clone(),
+            controller,
+            event_tx.clone(),
+        ) {
+            let _ = event_tx.send(TuiEvent::Error(format!(
+                "typed TUI could not supervise background presentation: {error}"
+            )));
+        }
+        return Ok(TuiHostedOperationOutcome::Turn {
+            status: "backgrounded".to_string(),
+        });
+    }
     if let Some(terminal) = terminal_receipt {
         let status = terminal_status(terminal.terminal.clone()).to_string();
         controller.complete_surface(operation_id);
@@ -3027,6 +3410,21 @@ fn drain_operation_with_boundary(
     Ok(TuiHostedOperationOutcome::Turn {
         status: status.to_string(),
     })
+}
+
+/// Whether `event` parks the operation on a call its provider ran in the
+/// background.
+fn parks(event: &SurfaceEvent, operation_id: &SurfaceOperationId) -> bool {
+    matches!(
+        event,
+        SurfaceEvent::Interaction(orca_runtime::surface::InteractionPatch::Requested {
+            interaction,
+        }) if &interaction.fence.operation_id == operation_id
+            && matches!(
+                interaction.request,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+            )
+    )
 }
 
 fn send_operation_requests(
@@ -3316,6 +3714,7 @@ pub(crate) fn follow_queue_operation_with_read(
             break;
         }
         if projection.operation_is_runtime_backgrounded(&follow.operation) {
+            let _ = sender.send(TuiEvent::BackgroundReplyHandoff(follow.operation.clone()));
             spawn_background_presentation(
                 &owner.surface(),
                 follow.operation,
@@ -3371,6 +3770,7 @@ fn monitor_background_presentation(
 ) -> io::Result<()> {
     let mut approval_notice_sent = false;
     let mut last_task = None;
+    let mut shown_replies = BTreeMap::new();
     loop {
         if background_presentation_stopped(controller, cancellation) {
             return Ok(());
@@ -3425,6 +3825,17 @@ fn monitor_background_presentation(
         };
         let mut projection =
             TuiSurfaceProjection::from_surface_snapshot(&attachment.baseline.snapshot);
+        if !publish_background_replies(
+            &projection,
+            operation_id,
+            &mut shown_replies,
+            controller,
+            event_tx,
+            cancellation,
+        ) {
+            detach(surface, &attachment.client);
+            return Ok(());
+        }
         let baseline_projection =
             SurfaceProjectionState::from_surface_snapshot(&attachment.baseline.snapshot);
         if !send_background_presentation_event(
@@ -3451,6 +3862,20 @@ fn monitor_background_presentation(
             last_task = Some(snapshot_task);
         }
         if snapshot_operation_is_terminal(&attachment.baseline.snapshot, operation_id) {
+            // It ended while nothing looked, as on a reattach after a gap.
+            publish_background_ending(
+                &projection,
+                operation_id,
+                projection.cursor().next_seq.get().saturating_sub(1),
+                &shown_replies,
+                controller,
+                event_tx,
+                cancellation,
+            );
+            if let Some(ended) = projection.calls_ended_with(operation_id) {
+                let _ =
+                    send_background_presentation_event(event_tx, controller, cancellation, ended);
+            }
             detach(surface, &attachment.client);
             return Ok(());
         }
@@ -3464,7 +3889,7 @@ fn monitor_background_presentation(
             };
             match item {
                 SurfaceSubscriptionItem::Batch { batch } => {
-                    let terminal = batch.events.as_slice().iter().any(|envelope| {
+                    let terminal = batch.events.as_slice().iter().find(|envelope| {
                         matches!(
                             &envelope.event,
                             SurfaceEvent::Operation(OperationPatch::Terminal { record })
@@ -3482,6 +3907,16 @@ fn monitor_background_presentation(
                         .find(|event| matches!(event, TuiEvent::SurfaceProjectionSynced(_)));
                     let current_task =
                         projection.background_task_summary_for_operation(operation_id);
+                    if !publish_background_replies(
+                        &projection,
+                        operation_id,
+                        &mut shown_replies,
+                        controller,
+                        event_tx,
+                        cancellation,
+                    ) {
+                        break false;
+                    }
                     if let Some(event) = projection_sync
                         && !send_background_presentation_event(
                             event_tx,
@@ -3504,7 +3939,26 @@ fn monitor_background_presentation(
                         }
                         last_task = Some(current_task);
                     }
-                    if terminal {
+                    if let Some(terminal) = terminal {
+                        publish_background_ending(
+                            &projection,
+                            operation_id,
+                            batch.cursor_before.next_seq.get() + u64::from(terminal.ordinal),
+                            &shown_replies,
+                            controller,
+                            event_tx,
+                            cancellation,
+                        );
+                        // The calls of a reply that waited end with it: the
+                        // runtime commits no end for them.
+                        if let Some(ended) = projection.calls_ended_with(operation_id) {
+                            let _ = send_background_presentation_event(
+                                event_tx,
+                                controller,
+                                cancellation,
+                                ended,
+                            );
+                        }
                         break false;
                     }
                 }
@@ -3518,6 +3972,64 @@ fn monitor_background_presentation(
             return Ok(());
         }
     }
+}
+
+fn publish_background_ending(
+    projection: &TuiSurfaceProjection,
+    operation: &SurfaceOperationId,
+    position: u64,
+    shown_replies: &BTreeMap<orca_runtime::surface::SurfaceItemId, u64>,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    cancellation: &SurfacePresentationCancellation,
+) {
+    let kept_reply_position = shown_replies.values().copied().max();
+    let event = if let Some(ending) =
+        projection.background_turn_diagnostic(operation, position, kept_reply_position)
+    {
+        if controller.surface_terminal_was_delivered(operation) {
+            return;
+        }
+        TuiEvent::BackgroundTurnDiagnostic(Box::new(ending))
+    } else if shown_replies.is_empty() {
+        TuiEvent::BackgroundReplyDiscarded(operation.clone())
+    } else {
+        return;
+    };
+    let diagnostic = matches!(event, TuiEvent::BackgroundTurnDiagnostic(_));
+    if send_background_presentation_event(
+        event_tx,
+        controller,
+        cancellation,
+        event.at_surface_cursor(controller.view().is_some(), projection.cursor()),
+    ) && diagnostic
+    {
+        controller.remember_surface_terminal_delivery(operation.clone());
+    }
+}
+
+fn publish_background_replies(
+    projection: &TuiSurfaceProjection,
+    operation_id: &SurfaceOperationId,
+    shown: &mut BTreeMap<orca_runtime::surface::SurfaceItemId, u64>,
+    controller: &TuiSurfaceTaskControl,
+    event_tx: &mpsc::Sender<TuiEvent>,
+    cancellation: &SurfacePresentationCancellation,
+) -> bool {
+    for reply in projection.background_replies_for(operation_id) {
+        if shown.insert(reply.id.clone(), reply.position).is_none()
+            && !send_background_presentation_event(
+                event_tx,
+                controller,
+                cancellation,
+                TuiEvent::BackgroundReplyLanded(Box::new(reply))
+                    .at_surface_cursor(controller.view().is_some(), projection.cursor()),
+            )
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn publish_background_approval_notice(
@@ -3645,6 +4157,23 @@ mod tests {
 
     const TEST_SURFACE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
     const TEST_SURFACE_TERMINAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A parked call whose request was cancelled, as its turn ended without
+    /// an answer, no longer waits for that reason, not for an earlier answer.
+    #[test]
+    fn a_call_whose_request_was_cancelled_no_longer_waits_for_that() {
+        use orca_runtime::surface::{InteractionCancelReason, SurfaceInteractionLifecycle};
+        for reason in [
+            InteractionCancelReason::HostShutdown,
+            InteractionCancelReason::ThreadClose,
+            InteractionCancelReason::CapabilityUnavailable,
+        ] {
+            assert_eq!(
+                why_the_call_no_longer_waits(&SurfaceInteractionLifecycle::Cancelled { reason }),
+                CallNoLongerWaits::Cancelled
+            );
+        }
+    }
 
     #[test]
     fn fix5_reader_releases_only_an_unclosed_owned_delivery_at_its_last_cursor() {
@@ -4363,12 +4892,30 @@ mod tests {
             TuiHostedOperationOutcome::Turn { status } if status == "success"
         ));
         let background_monitor_events = event_rx.try_iter().collect::<Vec<_>>();
+        let replies: Vec<_> = background_monitor_events
+            .iter()
+            .filter_map(|event| match event {
+                TuiEvent::BackgroundReplyLanded(reply) => Some(reply),
+                _ => None,
+            })
+            .collect();
+        let [reply] = replies.as_slice() else {
+            panic!("expected one completed reply, got {}", replies.len());
+        };
+        assert_eq!(reply.operation, background_operation_id);
+        assert!(matches!(
+            reply.rows.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text)]
+                if text == "Mock slow stream started.Mock slow stream completed."
+        ));
         assert!(
             background_monitor_events.iter().all(|event| matches!(
                 event,
                 TuiEvent::Notice(_)
                     | TuiEvent::BackgroundApprovalNeeded { .. }
                     | TuiEvent::SurfaceProjectionSynced(_)
+                    | TuiEvent::BackgroundReplyHandoff(_)
+                    | TuiEvent::BackgroundReplyLanded(_)
             )),
             "background observer must not project a later foreground operation: \
              {background_monitor_events:?}"
@@ -4437,7 +4984,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_after_background_before_first_delta_hydrates_typed_output_and_terminal() {
+    fn foreground_after_background_uses_the_completed_reply_item_once() {
         let _guard = crate::test_support::lock_process_env();
         let home = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("ORCA_HOME");
@@ -4527,21 +5074,15 @@ mod tests {
         )
         .expect("terminal foreground attach");
         let foreground_events = foreground_rx.try_iter().collect::<Vec<_>>();
-        assert!(foreground_events.iter().any(|event| {
-            matches!(
-                event,
-                TuiEvent::MessageDelta(text)
-                    if text.contains("Mock slow stream completed.")
-            )
-        }));
-        assert!(foreground_events.iter().any(|event| {
-            matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
-        }));
-        assert!(
-            !controller
-                .surface_delivery_watermark(&operation_id)
-                .is_empty()
-        );
+        let [TuiEvent::BackgroundReplyLanded(reply)] = foreground_events.as_slice() else {
+            panic!("expected one completed background reply, got {foreground_events:?}");
+        };
+        assert_eq!(reply.operation, operation_id);
+        assert!(matches!(
+            reply.rows.as_slice(),
+            [crate::transcript_state::ChatMessage::Assistant(text)]
+                if text == "Mock slow stream started.Mock slow stream completed."
+        ));
         let restarted_controller = TuiSurfaceTaskControl::isolated_for_test();
         let (restart_tx, restart_rx) = mpsc::unbounded();
         foreground_task(
@@ -4552,16 +5093,10 @@ mod tests {
         )
         .expect("restart-local terminal attach hydrates typed output");
         let restart_events = restart_rx.try_iter().collect::<Vec<_>>();
-        assert!(restart_events.iter().any(|event| {
-            matches!(
-                event,
-                TuiEvent::MessageDelta(text)
-                    if text.contains("Mock slow stream completed.")
-            )
-        }));
-        assert!(restart_events.iter().any(|event| {
-            matches!(event, TuiEvent::SessionCompleted { status } if status == "success")
-        }));
+        let [TuiEvent::BackgroundReplyLanded(restarted_reply)] = restart_events.as_slice() else {
+            panic!("expected one completed background reply, got {restart_events:?}");
+        };
+        assert_eq!(restarted_reply.id, reply.id);
 
         let (duplicate_tx, duplicate_rx) = mpsc::unbounded();
         let duplicate = foreground_task(
@@ -5472,11 +6007,30 @@ mod tests {
             )),
             "{messages:?}"
         );
+        // A rule refused a call after they said no to one: the rule is what
+        // stopped the turn.
+        let mut refused_after = messages.clone();
+        refused_after.push(crate::transcript_state::ChatMessage::ToolCall {
+            id: "refused-after".to_string(),
+            name: "bash".to_string(),
+            target: Some("pwd".to_string()),
+            status: "denied".to_string(),
+            output: Some("permission deny rule matches bash pwd".to_string()),
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        });
+        assert!(matches!(
+            crate::surface_projection::latest_terminal_message(&snapshot, &refused_after),
+            Some(crate::transcript_state::ChatMessage::System { text, .. })
+                if text.starts_with("Stopped: a deny rule refused a call.")
+        ));
         // Nobody asked, or a headless run answered no for nobody: the turn
         // still ends with its diagnostic.
         let shows_approval_unavailable = |snapshot: &orca_runtime::surface::SurfaceSnapshot| {
             matches!(
-                crate::surface_projection::latest_terminal_message(snapshot),
+                crate::surface_projection::latest_terminal_message(snapshot, &messages),
                 Some(crate::transcript_state::ChatMessage::Diagnostic(diagnostic))
                     if diagnostic.code() == "permission.approval_unavailable"
             )
@@ -5499,6 +6053,105 @@ mod tests {
         match previous {
             Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
             None => unsafe { std::env::remove_var("ORCA_HOME") },
+        }
+    }
+
+    /// The last lines of a turn of `prompt` that a refusal of `config`'s own
+    /// ended, nobody asked: as the live conversation shows them, and as it
+    /// is rebuilt from the snapshot.
+    fn closing_lines_of_a_refused_turn(
+        prompt: &str,
+        set: impl FnOnce(&mut RunConfig),
+    ) -> [Vec<crate::transcript_state::ChatMessage>; 2] {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ORCA_HOME");
+        unsafe { std::env::set_var("ORCA_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        set(&mut config);
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "refused call")
+            .expect("runtime thread");
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let outcome = run_through_dispatch(
+            &thread,
+            HostedTurnRequest::new(prompt),
+            config,
+            &TuiSurfaceTaskControl::isolated_for_test(),
+            &event_tx,
+        )
+        .expect("the turn ends");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "failed"
+        ));
+        let mut live = crate::test_support::test_state();
+        live.enter_running();
+        for event in event_rx.try_iter() {
+            assert!(!matches!(event, TuiEvent::ApprovalNeeded { .. }));
+            live.update(event);
+        }
+        let snapshot = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface())
+            .read_snapshot()
+            .expect("snapshot after the refusal");
+        let (_, rebuilt) = crate::hosted_session::hosted_projection_batch_from_snapshot(
+            &thread,
+            &snapshot,
+            crate::hosted_session::HistoryTarget::Conversation,
+        );
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
+            None => unsafe { std::env::remove_var("ORCA_HOME") },
+        }
+        [live.transcript.messages, rebuilt.messages]
+    }
+
+    /// A call a deny rule or the mode refused ends the turn with what a
+    /// person can do about it. Nobody was to be asked, so it does not read
+    /// "Approval could not be requested".
+    #[test]
+    fn a_turn_a_rule_or_the_mode_stopped_says_so() {
+        use crate::transcript_state::ChatMessage;
+        let by_rule = closing_lines_of_a_refused_turn("bash pwd", |config| {
+            config.permission_rules.rules =
+                vec![orca_core::approval_rules::PermissionRule::whole_tool(
+                    "bash",
+                    orca_core::approval_types::Decision::Deny,
+                )];
+        });
+        let by_mode = closing_lines_of_a_refused_turn("bash pwd", |config| {
+            config.approval_mode = orca_core::approval_types::ApprovalMode::Plan;
+        });
+        for (shown, notice) in [
+            (
+                by_rule,
+                "Stopped: a deny rule refused a call. Change the rule in the config, or tell Risso what to do instead.",
+            ),
+            (
+                by_mode,
+                "Stopped: plan mode refused a call. Change the mode with Shift+Tab, or tell Risso what to do instead.",
+            ),
+        ] {
+            for messages in shown {
+                assert!(
+                    matches!(
+                        messages.last(),
+                        Some(ChatMessage::System { text, .. }) if text == notice
+                    ),
+                    "{messages:?}"
+                );
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|message| matches!(message, ChatMessage::Diagnostic(_))),
+                    "{messages:?}"
+                );
+            }
         }
     }
 
@@ -6172,7 +6825,7 @@ mod tests {
             .start_thread(config.clone(), "typed background restart source")
             .expect("runtime thread");
         let controller = TuiSurfaceTaskControl::isolated_for_test();
-        let (event_tx, _event_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
         let (result_tx, result_rx) = mpsc::bounded(1);
         let run_thread = thread.clone();
         let run_controller = controller.clone();
@@ -6205,8 +6858,29 @@ mod tests {
         let operation_id = before.background_operations[0].operation_id.clone();
         let thread_id = thread.thread_id().to_string();
 
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let event = event_rx
+                .recv_deadline(deadline)
+                .expect("background observer attached");
+            if matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.cursor.next_seq >= before.cursor.next_seq)
+            {
+                break;
+            }
+        }
         host.shutdown()
             .expect("host shutdown settles typed background owner");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let ending = loop {
+            let event = event_rx
+                .recv_deadline(deadline)
+                .expect("a runtime shutdown explains why the background turn stopped");
+            if let TuiEvent::BackgroundTurnDiagnostic(ending) = event {
+                break ending;
+            }
+        };
+        assert_eq!(ending.operation, operation_id);
+        assert_eq!(ending.diagnostic.code(), "runtime.host_shutdown");
 
         let mut resumed_config = config;
         resumed_config.history_mode = HistoryMode::Resume(thread_id);

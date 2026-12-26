@@ -32,6 +32,7 @@ pub(crate) fn hosted_turn_request(
     goal_mode_active: bool,
 ) -> HostedTurnRequest {
     HostedTurnRequest::new(submitted_turn.prompt().to_string())
+        .with_typed_parts(submitted_turn.typed_parts().cloned())
         .with_images(submitted_turn.images().to_vec())
         .with_goal_tools(goal_mode_active)
         .with_goal_usage_tracking(goal_mode_active)
@@ -128,7 +129,7 @@ mod tests {
         let submitted =
             SubmittedTurn::workflow_notification(crate::protocol::PendingWorkflowNotification {
                 id: "notification-42".to_string(),
-                prompt: "<task-notification>done</task-notification>".to_string(),
+                notice: crate::test_support::workflow_result("done"),
             });
         let request = hosted_turn_request(&submitted, true);
 

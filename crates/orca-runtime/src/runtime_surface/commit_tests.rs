@@ -1203,7 +1203,7 @@ fn prepared_terminal_task_reconciliation_recovers_only_safe_shape() {
 
     assert!(matches!(
         coordinator.issue_exact_recovered_authority(&safe),
-        Ok(RecoveredBatchAuthority::TaskReconciliation { .. })
+        Ok(RecoveredBatchAuthority::RecoveredTaskReconciliation { .. })
     ));
     assert!(matches!(
         coordinator.issue_exact_recovered_authority(&active),
@@ -1284,7 +1284,7 @@ fn prepared_active_task_adoption_recovers_only_canonical_shape() {
             .unwrap();
     assert!(matches!(
         coordinator.issue_exact_recovered_authority(&canonical),
-        Ok(RecoveredBatchAuthority::ActiveTaskAdoption { .. })
+        Ok(RecoveredBatchAuthority::RecoveredActiveTaskAdoption { .. })
     ));
     for batch in [replayability, missing_task, wrong_fence, non_main] {
         assert!(matches!(
@@ -1661,6 +1661,29 @@ fn prepared_shell_task_settlement_recovers_as_an_actor_batch() {
         coordinator.issue_exact_recovered_authority(&workflow),
         Err(SurfaceCommitError::StalePublisherPermit)
     ));
+}
+
+#[test]
+fn a_failed_prepare_rollback_fences_the_writer_until_the_next_open() {
+    let state = SurfaceReducerState::new(reducer_snapshot());
+    let path = tempfile::tempdir().unwrap();
+    let transcript = path.path().join("thread.jsonl");
+    let meta = crate::history::create_meta(path.path(), "mock", None, "prepare rollback");
+    crate::thread_store::write_durable_record(&transcript, &crate::thread_store::SessionRecord::Meta(meta)).unwrap();
+    let mut ledger = super::super::JsonlSurfaceCommitLedger::new(&transcript, state.snapshot().cursor.clone());
+    let batch = test_batch(&state);
+    crate::thread_store::fail_prepare_sync_and_rollback(transcript.clone());
+    assert!(matches!(ledger.append_complete_batch(&batch), Err(SurfaceLedgerError::AppendFailed)));
+    let failed_prepare = std::fs::read(&transcript).unwrap();
+    assert!(matches!(ledger.append_complete_batch(&batch), Err(SurfaceLedgerError::AppendFailed)));
+    assert_eq!(std::fs::read(&transcript).unwrap(), failed_prepare);
+    drop(ledger);
+
+    let mut ledger = super::super::JsonlSurfaceCommitLedger::new(&transcript, state.snapshot().cursor.clone());
+    assert!(ledger.recover_batches().unwrap().prepared == Some(batch.clone()));
+    let receipt = ledger.append_complete_batch(&batch).unwrap();
+    ledger.checkpoint(&receipt).unwrap();
+    assert!(ledger.recover_batches().unwrap().committed == [batch]);
 }
 
 /// The stored form of a settled shell task, as Orca writes it to a

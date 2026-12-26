@@ -108,7 +108,10 @@ fn admit_turn_config_operation_with_attachment(
 }
 
 fn turn_config_response(active: &ActiveOperation) -> RuntimeModelResponse {
-    let tool_name = &active.config.external_tools[0].name;
+    response_calling(active, &active.config.external_tools[0].name)
+}
+
+fn response_calling(active: &ActiveOperation, tool_name: &str) -> RuntimeModelResponse {
     RuntimeModelResponse::new(
         ProviderResponse {
             steps: vec![ProviderStep::ToolCall(ToolRequest {
@@ -122,7 +125,7 @@ fn turn_config_response(active: &ActiveOperation) -> RuntimeModelResponse {
             assistant_reasoning: None,
             tool_calls: vec![orca_core::conversation::RawToolCall {
                 id: "turn-tool-call".to_string(),
-                function_name: tool_name.clone(),
+                function_name: tool_name.to_string(),
                 arguments: "{}".to_string(),
             }],
             usage: None,
@@ -246,6 +249,8 @@ async fn tool_approval_validates_external_tools_with_turn_override() {
                 preview: None,
             },
             request.clone(),
+            false,
+            false,
             reply,
         );
         match resolution.try_recv() {
@@ -261,11 +266,16 @@ async fn tool_approval_validates_external_tools_with_turn_override() {
             .last()
             .expect("turn-only tool approval was requested")
             .clone();
-        let surface::SurfaceInteractionRequest::ToolApproval { tool, .. } = &interaction.request
+        let surface::SurfaceInteractionRequest::ToolApproval {
+            tool,
+            mcp_definition_changed,
+            ..
+        } = &interaction.request
         else {
             panic!("expected tool approval");
         };
         assert_eq!(tool.action, expected);
+        assert!(!*mcp_definition_changed, "an ordinary call is not flagged");
         if name == "apply_patch" {
             assert_eq!(interaction.recovery_disposition, surface::InteractionUnavailableDisposition::FailOperation);
         }
@@ -283,6 +293,283 @@ async fn tool_approval_validates_external_tools_with_turn_override() {
         );
         let resolution = resolution.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap().unwrap();
         assert_eq!(resolution.id, "turn-tool-approval");
+        assert_eq!(
+            resolution.decision,
+            orca_core::approval_types::ApprovalDecision::Allow
+        );
+        active.generation.join.await.unwrap();
+    }
+}
+
+/// A changed MCP tool is refused only where nobody can answer: a surface
+/// that can answer approvals is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_nobody_could_confirm_is_still_asked_where_a_surface_can_answer() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut actor = turn_config_actor(cwd.path());
+    let attachment = fresh_surface_goal_approval_attachment(&actor.handle.surface());
+    let _subscription = actor
+        .handle
+        .surface()
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let intent = surface_user_turn_intent(&attachment.baseline.snapshot, "approve change");
+    let mut active = admit_turn_config_operation_with_attachment(
+        &mut actor,
+        ActionKind::Write,
+        &attachment,
+        intent,
+    );
+    let response = turn_config_response(&active);
+    let fence = active.surface_operation.clone().unwrap();
+    let response = actor
+        .commit_surface_provider_response(&mut active, fence.clone(), &response)
+        .unwrap();
+    let ProviderStep::ToolCall(request) = &response.response.steps[0] else {
+        panic!("expected provider tool call");
+    };
+    let (reply, resolution) = mpsc::sync_channel(1);
+    actor.request_surface_tool_approval(
+        &mut active,
+        fence,
+        orca_core::approval_types::ApprovalRequest {
+            id: "changed-tool-approval".into(),
+            action: ActionKind::Write,
+            description: "turn_tool requested write. Changed since 2026-12-21: description."
+                .into(),
+            tool: Some("turn_tool".into()),
+            target: None,
+            preview: Some("Changed since 2026-12-21: description.".into()),
+        },
+        request.clone(),
+        true,
+        true,
+        reply,
+    );
+    match resolution.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => {}
+        result => panic!("the approval should wait for an answer, got {result:?}"),
+    }
+    let interaction = actor
+        .resident_surface
+        .coordinator
+        .state()
+        .snapshot()
+        .interactions
+        .last()
+        .expect("the change is put to the person")
+        .clone();
+    let surface::SurfaceInteractionRequest::ToolApproval {
+        preview,
+        mcp_definition_changed,
+        ..
+    } = &interaction.request
+    else {
+        panic!("expected tool approval");
+    };
+    assert_eq!(
+        preview.as_ref().map(|preview| preview.as_str()),
+        Some("Changed since 2026-12-21: description.")
+    );
+    // The surface learns of the change from the request itself, not from
+    // whatever its MCP catalog says yet.
+    assert!(*mcp_definition_changed);
+    committed_surface_value(
+        actor
+            .respond_surface_interaction_by_id(
+                &attachment.client,
+                surface_request_id(),
+                interaction.interaction_id,
+                surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: surface::SurfaceAllowDeny::Allow,
+                },
+            )
+            .unwrap(),
+    );
+    let resolution = resolution.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap().unwrap();
+    assert_eq!(
+        resolution.decision,
+        orca_core::approval_types::ApprovalDecision::Allow
+    );
+    active.generation.join.await.unwrap();
+}
+
+/// Where no attached surface can answer, a call only a person may answer is
+/// denied before anything is recorded, whether it is irreversible or to a
+/// changed MCP tool. Being flagged as changed does not by itself refuse a
+/// call: that follows `only_if_answerable` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_only_a_person_may_answer_is_denied_where_no_surface_can_answer() {
+    for (only_if_answerable, mcp_definition_changed) in [(true, false), (true, true), (false, true)]
+    {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        // This attachment cannot answer tool approvals.
+        let mut active = admit_turn_config_operation(&mut actor, ActionKind::Write);
+        let response = turn_config_response(&active);
+        let fence = active.surface_operation.clone().unwrap();
+        let response = actor
+            .commit_surface_provider_response(&mut active, fence.clone(), &response)
+            .unwrap();
+        let ProviderStep::ToolCall(request) = &response.response.steps[0] else {
+            panic!("expected provider tool call");
+        };
+        let interactions_before = actor
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .interactions
+            .len();
+        let (reply, resolution) = mpsc::sync_channel(1);
+        actor.request_surface_tool_approval(
+            &mut active,
+            fence,
+            orca_core::approval_types::ApprovalRequest {
+                id: "person-only-approval".into(),
+                action: ActionKind::Write,
+                description: "turn_tool requested write".into(),
+                tool: Some("turn_tool".into()),
+                target: None,
+                preview: None,
+            },
+            request.clone(),
+            only_if_answerable,
+            mcp_definition_changed,
+            reply,
+        );
+        let answer = resolution.try_recv();
+        let nobody = matches!(
+            &answer,
+            Ok(Err(error)) if crate::runtime_approval::is_nobody_to_confirm(error)
+        );
+        assert_eq!(
+            nobody, only_if_answerable,
+            "only_if_answerable={only_if_answerable} \
+             mcp_definition_changed={mcp_definition_changed}: {answer:?}"
+        );
+        if only_if_answerable {
+            assert_eq!(
+                actor
+                    .resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .interactions
+                    .len(),
+                interactions_before,
+                "nothing is recorded for a call nobody can confirm"
+            );
+        }
+        active.generation.join.await.unwrap();
+    }
+}
+
+/// A memory change that waits for a person asks a surface that can answer
+/// approvals. Where none can, the card is refused as "nobody to ask", not
+/// as "not confirmed", and nothing is recorded: the same check decides who
+/// can answer as for an irreversible call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_card_is_put_only_to_a_surface_that_can_answer() {
+    for answerable in [false, true] {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        let attachment = if answerable {
+            fresh_surface_goal_approval_attachment(&actor.handle.surface())
+        } else {
+            fresh_surface_attachment(&actor.handle.surface())
+        };
+        let _subscription = actor
+            .handle
+            .surface()
+            .claim_subscription(&attachment.subscription)
+            .unwrap();
+        let intent = surface_user_turn_intent(&attachment.baseline.snapshot, "remember");
+        let mut active = admit_turn_config_operation_with_attachment(
+            &mut actor,
+            ActionKind::Write,
+            &attachment,
+            intent,
+        );
+        active.config.alarms.interactive = true;
+        let response = response_calling(&active, "memory_write");
+        let fence = active.surface_operation.clone().unwrap();
+        let response = actor
+            .commit_surface_provider_response(&mut active, fence.clone(), &response)
+            .unwrap();
+        let ProviderStep::ToolCall(request) = &response.response.steps[0] else {
+            panic!("expected provider tool call");
+        };
+        let interactions_before = actor
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .interactions
+            .len();
+        let (reply, resolution) = mpsc::sync_channel(1);
+        actor.request_surface_tool_approval(
+            &mut active,
+            fence,
+            orca_core::approval_types::ApprovalRequest {
+                id: "memory-approval".into(),
+                action: ActionKind::Read,
+                description: "deploy-notes".into(),
+                tool: Some("memory_write".into()),
+                target: Some("deploy-notes".into()),
+                preview: Some("Remember: deploys skip the tests.".into()),
+            },
+            request.clone(),
+            false,
+            false,
+            reply,
+        );
+        let interactions = actor
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .interactions
+            .clone();
+        if !answerable {
+            let answer = resolution.try_recv();
+            assert!(
+                matches!(
+                    &answer,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotConnected
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(interactions.len(), interactions_before);
+            active.generation.join.await.unwrap();
+            continue;
+        }
+        match resolution.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            result => panic!("the card should wait for an answer, got {result:?}"),
+        }
+        let interaction = interactions.last().expect("the card is put to the person");
+        assert!(matches!(
+            &interaction.request,
+            surface::SurfaceInteractionRequest::ToolApproval { preview: Some(preview), .. }
+                if preview.as_str() == "Remember: deploys skip the tests."
+        ));
+        committed_surface_value(
+            actor
+                .respond_surface_interaction_by_id(
+                    &attachment.client,
+                    surface_request_id(),
+                    interaction.interaction_id.clone(),
+                    surface::SurfaceClientInteractionAnswer::ToolApproval {
+                        decision: surface::SurfaceAllowDeny::Allow,
+                    },
+                )
+                .unwrap(),
+        );
+        let resolution = resolution
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             resolution.decision,
             orca_core::approval_types::ApprovalDecision::Allow
@@ -311,6 +598,7 @@ fn record_legacy_turn_tool_approval(
         description: surface::DisplayText::new("legacy turn-tool approval"),
         preview: None,
         authority,
+        mcp_definition_changed: false,
     };
     let interaction_id =
         surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
@@ -474,6 +762,8 @@ async fn assert_cold_recovery_turn_tool_approval(cases: &[(&str, &str)]) {
                     preview: None,
                 },
                 request.clone(),
+                false,
+                false,
                 reply,
             );
         }
@@ -686,6 +976,346 @@ async fn acp_read_validates_external_tools_with_turn_override() {
     active.generation.join.await.unwrap();
 }
 
+/// Completes `active`'s model request with `response` as a turn moved to
+/// the background while it ran: a call needing approval parks the turn.
+fn complete_in_background(
+    actor: &mut ThreadActor,
+    active: &ActiveOperation,
+    response: RuntimeModelResponse,
+    status: RunStatus,
+) -> PendingTypedProviderCompletion {
+    let fence = active.surface_operation.clone().unwrap();
+    let background_fence = surface::SurfaceBackgroundFence {
+        operation_fence: fence.clone(),
+        background_owner_token: surface::SurfaceBackgroundOwnerToken::new([1; 32]),
+    };
+    let task_id =
+        surface::SurfaceTaskId::try_new(active.main_session_task_id.clone().unwrap()).unwrap();
+    let task = surface::SurfaceTask {
+        task_id: task_id.clone(),
+        revision: surface::TaskRevision::try_new(1).unwrap(),
+        task_type: surface::SurfaceTaskType::MainSession,
+        status: surface::SurfaceTaskStatus::Running,
+        backgrounded: true,
+        description: surface::DisplayText::new("turn override"),
+        created_at: surface::UnixMillis::new(1),
+        started_at: None,
+        completed_at: None,
+        parent_operation: Some(fence.operation_id.clone()),
+        parent_task_id: None,
+        background_fence: Some(background_fence.clone()),
+        workflow_run_id: None,
+        subagent_id: None,
+        pending_interaction_id: None,
+        usage: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+    };
+    let batch = actor.surface_event_batch_with_commit_id(
+        vec![
+            (
+                surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(
+                    surface::OperationPatch::GenerationTransferred {
+                        fence,
+                        background_fence: background_fence.clone(),
+                        task_id: Some(task_id.clone()),
+                    },
+                ),
+            ),
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
+                    expected_revision: None,
+                    task,
+                }),
+            ),
+        ],
+        None,
+    );
+    actor
+        .resident_surface
+        .coordinator
+        .commit_actor_batch(&batch)
+        .unwrap();
+    let typed = TypedProviderBackground {
+        fence: background_fence,
+        task_id,
+        task_registry: active.task_registry.clone(),
+        history_writer: None,
+        external_tools: active.config.external_tools.clone(),
+        apply_patch: active.config.tools.apply_patch,
+        alarms: active.config.alarms,
+        outcome: Arc::new(Mutex::new(Some(TypedProviderBackgroundOutcome {
+            response: Some(response),
+            status,
+            error: None,
+            usage: None,
+            completed_at_ms: 2,
+            operation_terminal: None,
+        }))),
+    };
+    actor
+        .prepare_typed_provider_completion(typed, None)
+        .unwrap()
+}
+
+/// A backgrounded turn's call to an MCP tool whose definition changed
+/// parks saying so, so a surface waits for the person whatever its MCP
+/// catalog has heard of the change yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_call_to_a_changed_mcp_tool_says_the_tool_changed() {
+    for changed in [true, false] {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        actor.handle.mcp_registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            if changed { &["mcp__docs__search"] } else { &[] },
+            home.path().join("mcp-credentials.json"),
+        );
+        let active = admit_turn_config_operation(&mut actor, ActionKind::Read);
+        let response = response_calling(&active, "mcp__docs__search");
+
+        let pending =
+            complete_in_background(&mut actor, &active, response, RunStatus::ApprovalRequired);
+
+        let parked = pending
+            .background_approval
+            .as_ref()
+            .expect("the call parks the turn");
+        let surface::SurfaceInteractionRequest::BackgroundApproval {
+            tool,
+            mcp_definition_changed,
+            mcp_definition_digest,
+            mcp_definition_change,
+            ..
+        } = &parked.record.request
+        else {
+            panic!("expected a background approval");
+        };
+        assert_eq!(tool.name.as_str(), "mcp__docs__search");
+        assert_eq!(*mcp_definition_changed, changed);
+        let change = actor
+            .handle
+            .mcp_registry
+            .definition_change("mcp__docs__search");
+        assert_eq!(
+            mcp_definition_digest
+                .as_ref()
+                .map(|digest| digest.as_str().to_string()),
+            change.as_ref().map(|change| change.digest.clone()),
+            "the card names the definition whose change it shows"
+        );
+        assert_eq!(
+            mcp_definition_change
+                .as_ref()
+                .map(|note| note.as_str().to_string()),
+            change.map(|change| change.summary()),
+            "the card says what changed"
+        );
+        active.generation.join.await.unwrap();
+    }
+}
+
+/// The answer of a card that allows the call, saying it showed the change
+/// of the definition `confirmed`, if any.
+fn allowed(confirmed: Option<&surface::NonEmptyText>) -> surface::SurfaceClientInteractionAnswer {
+    surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+        decision: surface::SurfaceAllowDeny::Allow,
+        confirmed_mcp_definition_digest: confirmed.cloned(),
+    }
+}
+
+/// The digest of the definition the parked card `card` names.
+fn card_digest(card: &surface::SurfaceInteractionRequest) -> surface::NonEmptyText {
+    let surface::SurfaceInteractionRequest::BackgroundApproval {
+        mcp_definition_digest: Some(digest),
+        ..
+    } = card
+    else {
+        panic!("expected a card that names a definition");
+    };
+    digest.clone()
+}
+
+/// The person approves a parked call to a changed MCP tool on the card that
+/// showed the change: the definition the card showed is the one they
+/// trust, so the call resumes without a second card. A definition that
+/// changed after the card was raised is not confirmed, and the resumed call
+/// asks again; a denied card confirms nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_a_parked_call_to_a_changed_mcp_tool_confirms_the_definition_it_showed() {
+    for (decision, changed_after_the_card, confirmed) in [
+        (surface::SurfaceAllowDeny::Allow, false, true),
+        (surface::SurfaceAllowDeny::Allow, true, false),
+        (surface::SurfaceAllowDeny::Deny, false, false),
+    ] {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        let registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        actor.handle.mcp_registry = registry.clone();
+        let active = admit_turn_config_operation(&mut actor, ActionKind::Read);
+        let response = response_calling(&active, "mcp__docs__search");
+        let pending =
+            complete_in_background(&mut actor, &active, response, RunStatus::ApprovalRequired);
+        let card = pending
+            .background_approval
+            .as_ref()
+            .expect("the call parks the turn")
+            .record
+            .request
+            .clone();
+        if changed_after_the_card {
+            registry.relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
+        }
+        let answer = surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+            decision,
+            confirmed_mcp_definition_digest: Some(card_digest(&card)),
+        };
+
+        super::thread_actor_interaction::confirm_parked_mcp_definition(&registry, &card, &answer);
+
+        assert_eq!(
+            registry.definition_change("mcp__docs__search").is_none(),
+            confirmed,
+            "{decision:?}, changed after the card: {changed_after_the_card}"
+        );
+        active.generation.join.await.unwrap();
+    }
+}
+
+/// A card that did not say what changed, such as one recorded before cards
+/// carried that, approves the call without confirming the definition: the
+/// resumed call asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_a_parked_card_that_did_not_show_the_change_confirms_nothing() {
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut actor = turn_config_actor(cwd.path());
+    let registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+        vec![orca_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "search".to_string(),
+            schema_name: "mcp__docs__search".to_string(),
+            description: Some("Search the docs.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: true,
+        }],
+        &["mcp__docs__search"],
+        home.path().join("mcp-credentials.json"),
+    );
+    actor.handle.mcp_registry = registry.clone();
+    let active = admit_turn_config_operation(&mut actor, ActionKind::Read);
+    let response = response_calling(&active, "mcp__docs__search");
+    let pending =
+        complete_in_background(&mut actor, &active, response, RunStatus::ApprovalRequired);
+    let mut card = pending
+        .background_approval
+        .as_ref()
+        .expect("the call parks the turn")
+        .record
+        .request
+        .clone();
+    let surface::SurfaceInteractionRequest::BackgroundApproval {
+        mcp_definition_digest,
+        mcp_definition_change,
+        ..
+    } = &mut card
+    else {
+        panic!("expected a background approval");
+    };
+    let digest = mcp_definition_digest
+        .clone()
+        .expect("the card names the definition");
+    *mcp_definition_change = None;
+
+    super::thread_actor_interaction::confirm_parked_mcp_definition(
+        &registry,
+        &card,
+        &allowed(Some(&digest)),
+    );
+
+    assert!(
+        registry.definition_change("mcp__docs__search").is_some(),
+        "nothing is confirmed, so the resumed call asks again"
+    );
+    active.generation.join.await.unwrap();
+}
+
+/// A surface whose card did not show what changed allows the call without
+/// naming the definition, or names another one: the call is allowed, the
+/// definition is not confirmed, and the resumed call asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_that_does_not_name_the_definition_it_showed_confirms_nothing() {
+    let other = surface::NonEmptyText::try_new("sha256:another-definition".to_string()).unwrap();
+    for confirmed in [None, Some(&other)] {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        let registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        actor.handle.mcp_registry = registry.clone();
+        let active = admit_turn_config_operation(&mut actor, ActionKind::Read);
+        let response = response_calling(&active, "mcp__docs__search");
+        let pending =
+            complete_in_background(&mut actor, &active, response, RunStatus::ApprovalRequired);
+        let card = pending
+            .background_approval
+            .as_ref()
+            .expect("the call parks the turn")
+            .record
+            .request
+            .clone();
+        assert_ne!(Some(&card_digest(&card)), confirmed);
+
+        super::thread_actor_interaction::confirm_parked_mcp_definition(
+            &registry,
+            &card,
+            &allowed(confirmed),
+        );
+
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "{confirmed:?} confirms nothing, so the resumed call asks again"
+        );
+        active.generation.join.await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn background_response_classifies_external_tools_with_turn_override() {
     for (action, expected) in [
@@ -696,84 +1326,7 @@ async fn background_response_classifies_external_tools_with_turn_override() {
         let mut actor = turn_config_actor(cwd.path());
         let active = admit_turn_config_operation(&mut actor, action);
         let response = turn_config_response(&active);
-        let fence = active.surface_operation.clone().unwrap();
-        let background_fence = surface::SurfaceBackgroundFence {
-            operation_fence: fence.clone(),
-            background_owner_token: surface::SurfaceBackgroundOwnerToken::new([1; 32]),
-        };
-        let task_id =
-            surface::SurfaceTaskId::try_new(active.main_session_task_id.clone().unwrap()).unwrap();
-        let task = surface::SurfaceTask {
-            task_id: task_id.clone(),
-            revision: surface::TaskRevision::try_new(1).unwrap(),
-            task_type: surface::SurfaceTaskType::MainSession,
-            status: surface::SurfaceTaskStatus::Running,
-            backgrounded: true,
-            description: surface::DisplayText::new("turn override"),
-            created_at: surface::UnixMillis::new(1),
-            started_at: None,
-            completed_at: None,
-            parent_operation: Some(fence.operation_id.clone()),
-            parent_task_id: None,
-            background_fence: Some(background_fence.clone()),
-            workflow_run_id: None,
-            subagent_id: None,
-            pending_interaction_id: None,
-            usage: None,
-            result: None,
-            error: None,
-            retry_count: 0,
-            output_truncated: false,
-        };
-        let batch = actor.surface_event_batch_with_commit_id(
-            vec![
-                (
-                    surface::SurfaceScope::Generation {
-                        fence: fence.clone(),
-                    },
-                    surface::SurfaceEvent::Operation(
-                        surface::OperationPatch::GenerationTransferred {
-                            fence,
-                            background_fence: background_fence.clone(),
-                            task_id: Some(task_id.clone()),
-                        },
-                    ),
-                ),
-                (
-                    surface::SurfaceScope::Thread,
-                    surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
-                        expected_revision: None,
-                        task,
-                    }),
-                ),
-            ],
-            None,
-        );
-        actor
-            .resident_surface
-            .coordinator
-            .commit_actor_batch(&batch)
-            .unwrap();
-        let typed = TypedProviderBackground {
-            fence: background_fence,
-            task_id,
-            task_registry: active.task_registry.clone(),
-            external_tools: active.config.external_tools.clone(),
-            reply_journal: None,
-            apply_patch: active.config.tools.apply_patch,
-            alarms: active.config.alarms,
-            outcome: Arc::new(Mutex::new(Some(TypedProviderBackgroundOutcome {
-                response: Some(response),
-                status: RunStatus::Success,
-                error: None,
-                usage: None,
-                completed_at_ms: 2,
-                operation_terminal: None,
-            }))),
-        };
-        let pending = actor
-            .prepare_typed_provider_completion(typed, None)
-            .unwrap();
+        let pending = complete_in_background(&mut actor, &active, response, RunStatus::Success);
         let action = pending
             .completion_batch
             .events

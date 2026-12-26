@@ -42,6 +42,8 @@ mod tests {
     use orca_core::model::ModelSelection;
     use orca_core::tool_types;
 
+    use crate::runtime_approval::RuntimeApprovalHandler;
+
     fn config(output_format: OutputFormat) -> RunConfig {
         RunConfig {
             app_version: "0.0.0-test".to_string(),
@@ -115,5 +117,78 @@ mod tests {
             resolution.reason,
             "interactive confirmation unavailable in jsonl mode"
         );
+    }
+
+    /// A call to `mcp__docs__search`, whose definition changed, as the tool
+    /// gate asks about it.
+    fn changed_search() -> (ApprovalRequest, tool_types::ToolRequest) {
+        let note = "Changed since 2026-12-21: description.";
+        (
+            ApprovalRequest {
+                id: "approval-1".to_string(),
+                action: ActionKind::Read,
+                description: format!("mcp__docs__search requested read. {note}"),
+                tool: Some("mcp__docs__search".to_string()),
+                target: None,
+                preview: Some(note.to_string()),
+            },
+            tool_types::ToolRequest {
+                id: "search-1".to_string(),
+                name: tool_types::ToolName::Mcp("mcp__docs__search".to_string()),
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some("{}".to_string()),
+            },
+        )
+    }
+
+    /// The config fallback serves turns no surface attends: child loops,
+    /// detached workers, runs started without an approval handler. It does
+    /// not prompt on stdin about a changed MCP tool, even in text output on
+    /// a terminal, as it does not for an irreversible call: nobody there is
+    /// asked, and the tool gate denies the call with the changed-definition
+    /// text.
+    #[test]
+    fn a_changed_mcp_tool_is_not_asked_on_a_terminal_by_the_fallback() {
+        let (approval, request) = changed_search();
+        let config = config(OutputFormat::Text);
+
+        let error = crate::runtime_approval::RuntimeConfigApprovalHandler::new(&config)
+            .resolve_interactive_if_answerable(
+                &approval,
+                &request,
+                crate::runtime_approval::NeedsPerson::ChangedMcpDefinition,
+            )
+            .expect_err("nobody is asked");
+
+        assert!(
+            crate::runtime_approval::is_nobody_to_confirm(&error),
+            "{error}"
+        );
+    }
+
+    /// Nobody answers the fallback, in text or jsonl output: the call is
+    /// one nobody can confirm, which the tool gate denies with the
+    /// changed-definition text while the run goes on, rather than ending
+    /// the turn as an unanswered approval.
+    #[test]
+    fn a_changed_mcp_tool_nobody_can_answer_on_stdin_is_refused() {
+        let (approval, request) = changed_search();
+        for output_format in [OutputFormat::Text, OutputFormat::Jsonl] {
+            let config = config(output_format);
+
+            let error = crate::runtime_approval::RuntimeConfigApprovalHandler::new(&config)
+                .resolve_interactive_if_answerable(
+                    &approval,
+                    &request,
+                    crate::runtime_approval::NeedsPerson::ChangedMcpDefinition,
+                )
+                .expect_err("nobody answered");
+
+            assert!(
+                crate::runtime_approval::is_nobody_to_confirm(&error),
+                "{output_format:?}: {error}"
+            );
+        }
     }
 }

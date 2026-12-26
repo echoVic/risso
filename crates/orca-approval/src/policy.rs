@@ -73,11 +73,7 @@ impl ApprovalPolicy {
             return ApprovalResolution {
                 id: request.id.clone(),
                 decision: approval_decision,
-                reason: format!(
-                    "permission {} rule matches {tool} {}",
-                    decision.as_str(),
-                    target.unwrap_or("")
-                ),
+                reason: rule_reason(decision, tool, target),
             };
         }
 
@@ -133,6 +129,150 @@ impl ApprovalPolicy {
             reason,
         }
     }
+
+    /// As [`Self::resolve_for_tool`], for a call whose target also goes by
+    /// `names`, such as the path relative to the workspace of the file a
+    /// write reaches. A deny or a prompt rule that matches one of the names
+    /// ([`CompiledPermissionRules::strictest_for_name`]) counts as if it
+    /// matched `target`, and the strictest decision wins. An
+    /// allow rule still has to match `target` itself, so the names never let
+    /// a call run that would have asked or been denied without them.
+    pub fn resolve_for_tool_named(
+        &self,
+        request: &ApprovalRequest,
+        tool: &str,
+        target: Option<&str>,
+        names: &[String],
+    ) -> ApprovalResolution {
+        let resolution = self.resolve_for_tool(request, tool, target);
+        let strictest = names
+            .iter()
+            .filter_map(|name| {
+                self.rules
+                    .strictest_for_name(tool, name)
+                    .map(|decision| (decision, name))
+            })
+            .max_by_key(|(decision, _)| *decision);
+        let Some((decision, name)) = strictest else {
+            return resolution;
+        };
+        let approval_decision = match decision {
+            Decision::Deny => ApprovalDecision::Deny,
+            _ => ApprovalDecision::Ask,
+        };
+        let rank = |decision: ApprovalDecision| match decision {
+            ApprovalDecision::Allow => 0,
+            ApprovalDecision::Ask => 1,
+            ApprovalDecision::Deny => 2,
+        };
+        if rank(approval_decision) <= rank(resolution.decision) {
+            return resolution;
+        }
+        ApprovalResolution {
+            id: request.id.clone(),
+            decision: approval_decision,
+            reason: rule_reason(decision, tool, Some(name)),
+        }
+    }
+
+    /// Whether any rule of the policy denies, so that a call the mode is
+    /// not asked about may meet a deny rule at all.
+    pub fn has_deny_rules(&self) -> bool {
+        self.rules.has_deny_rule()
+    }
+
+    /// The refusal of a deny rule that names `tool` and `target`, if one
+    /// does, whatever the mode and the kind of call: a deny rule holds for
+    /// every call, a read included. Its reason is the one
+    /// [`Self::resolve_for_tool`] gives.
+    pub fn deny_rule_for_tool(
+        &self,
+        request: &ApprovalRequest,
+        tool: &str,
+        target: Option<&str>,
+    ) -> Option<ApprovalResolution> {
+        (self.rules.matching_decision(tool, target) == Some(Decision::Deny))
+            .then(|| refused_by_rule(request, tool, target))
+    }
+
+    /// As [`Self::deny_rule_for_tool`], for a call that goes by `name`, as
+    /// [`CompiledPermissionRules::strictest_for_name`] matches it.
+    pub fn deny_rule_for_name(
+        &self,
+        request: &ApprovalRequest,
+        tool: &str,
+        name: &str,
+    ) -> Option<ApprovalResolution> {
+        (self.rules.strictest_for_name(tool, name) == Some(Decision::Deny))
+            .then(|| refused_by_rule(request, tool, Some(name)))
+    }
+
+    /// Whether a call the runtime recognized as irreversible must still be
+    /// confirmed by a person although its approval resolved to allow.
+    /// `parts` holds, for each irreversible part of the call, the texts a
+    /// rule may name it by (for a shell command: the sub-command as written
+    /// and as the confirmation shows it). Only an allow rule that matches
+    /// each part lets the call run: a rule that matches the whole call is
+    /// not enough, since its `*` also covers what is chained after it. No
+    /// mode lets it run by itself.
+    pub fn requires_irreversible_confirmation(&self, tool: &str, parts: &[&[&str]]) -> bool {
+        parts.iter().any(|texts| {
+            // The strictest rule that names the part, by any of its texts.
+            texts
+                .iter()
+                .filter_map(|text| self.rules.matching_decision(tool, Some(text)))
+                .max()
+                != Some(Decision::Allow)
+        })
+    }
+}
+
+/// What of the policy refused a call without anybody being asked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyRefusal {
+    /// A deny rule.
+    Rule,
+    /// The approval mode, whatever the rules say.
+    Mode(ApprovalMode),
+}
+
+impl PolicyRefusal {
+    /// Reads it from `reason`, the one [`ApprovalPolicy`] gave with its
+    /// decision. `None` for any other text, such as that of a call a person
+    /// said no to.
+    pub fn of_reason(reason: &str) -> Option<Self> {
+        if reason.starts_with(&format!(
+            "permission {} rule matches ",
+            Decision::Deny.as_str()
+        )) {
+            return Some(Self::Rule);
+        }
+        let (mode, _) = reason.split_once(" denies ")?;
+        // Only plan refuses by itself; the other modes ask.
+        (mode == ApprovalMode::Plan.as_str()).then_some(Self::Mode(ApprovalMode::Plan))
+    }
+}
+
+fn refused_by_rule(
+    request: &ApprovalRequest,
+    tool: &str,
+    target: Option<&str>,
+) -> ApprovalResolution {
+    ApprovalResolution {
+        id: request.id.clone(),
+        decision: ApprovalDecision::Deny,
+        reason: rule_reason(Decision::Deny, tool, target),
+    }
+}
+
+/// Why a rule decided a call: `permission deny rule matches read_file
+/// secret.txt`.
+fn rule_reason(decision: Decision, tool: &str, target: Option<&str>) -> String {
+    format!(
+        "permission {} rule matches {tool} {}",
+        decision.as_str(),
+        target.unwrap_or("")
+    )
 }
 
 #[cfg(test)]
@@ -147,6 +287,36 @@ mod tests {
             tool: None,
             target: None,
             preview: None,
+        }
+    }
+
+    /// What refused a call is read back from the reason given with it.
+    #[test]
+    fn a_refusal_says_whether_a_rule_or_the_mode_made_it() {
+        let denied = |policy: ApprovalPolicy| {
+            let resolution =
+                policy.resolve_for_tool(&make_request(ActionKind::Shell), "bash", Some("ls"));
+            assert_eq!(resolution.decision, ApprovalDecision::Deny);
+            PolicyRefusal::of_reason(&resolution.reason)
+        };
+        assert_eq!(
+            denied(
+                ApprovalPolicy::new(ApprovalMode::FullAuto)
+                    .with_rules(vec![PermissionRule::whole_tool("bash", Decision::Deny)])
+            ),
+            Some(PolicyRefusal::Rule)
+        );
+        assert_eq!(
+            denied(ApprovalPolicy::new(ApprovalMode::Plan)),
+            Some(PolicyRefusal::Mode(ApprovalMode::Plan))
+        );
+        for reason in [
+            "user denied",
+            "permission request denied",
+            "suggest requires confirmation for shell",
+            "the server denies access",
+        ] {
+            assert_eq!(PolicyRefusal::of_reason(reason), None, "{reason}");
         }
     }
 
@@ -692,5 +862,74 @@ mod tests {
                 .decision,
             ApprovalDecision::Ask
         );
+    }
+
+    #[test]
+    fn an_irreversible_call_needs_a_person_unless_an_allow_rule_names_each_part() {
+        // Each irreversible part as written and as shown.
+        let push: &[&str] = &["git push --force origin main", "git push --force"];
+        let delete: &[&str] = &["sudo rm -rf /srv/x", "rm -rf /srv/x"];
+        let policy = |rules: &[(&str, Decision)]| {
+            ApprovalPolicy::new(ApprovalMode::FullAuto).with_rules(
+                rules
+                    .iter()
+                    .map(|(pattern, decision)| PermissionRule::new("bash", *pattern, *decision))
+                    .collect(),
+            )
+        };
+        // No mode lets it run by itself.
+        for mode in [
+            ApprovalMode::Plan,
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            assert!(
+                ApprovalPolicy::new(mode).requires_irreversible_confirmation("bash", &[push]),
+                "{mode:?}"
+            );
+        }
+        // An allow rule naming the part, as written or as shown, lets it run.
+        for pattern in [
+            "git push *",
+            "git push --force origin main",
+            "git push --force",
+        ] {
+            assert!(
+                !policy(&[(pattern, Decision::Allow)])
+                    .requires_irreversible_confirmation("bash", &[push]),
+                "{pattern}"
+            );
+        }
+        // Each part needs one.
+        assert!(
+            policy(&[("git push *", Decision::Allow)])
+                .requires_irreversible_confirmation("bash", &[push, delete])
+        );
+        assert!(
+            !policy(&[
+                ("git push *", Decision::Allow),
+                ("rm -rf /srv/*", Decision::Allow)
+            ])
+            .requires_irreversible_confirmation("bash", &[push, delete])
+        );
+        // A rule for another command, a prompt or a deny rule does not.
+        for rules in [
+            &[("cargo *", Decision::Allow)][..],
+            &[("git push *", Decision::Prompt)],
+            &[("git push *", Decision::Deny)],
+            &[("git push *", Decision::Allow), ("git *", Decision::Deny)],
+            &[
+                ("git push *", Decision::Allow),
+                ("git push --force", Decision::Prompt),
+            ],
+        ] {
+            assert!(
+                policy(rules).requires_irreversible_confirmation("bash", &[push]),
+                "{rules:?}"
+            );
+        }
+        // Nothing irreversible, nothing to confirm.
+        assert!(!policy(&[]).requires_irreversible_confirmation("bash", &[]));
     }
 }

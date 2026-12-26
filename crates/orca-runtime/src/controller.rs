@@ -11,7 +11,7 @@ use std::time::Duration;
 use orca_core::brand::launched_command_name;
 use orca_core::cancel::CancelToken;
 use orca_core::config::{HistoryMode, OutputFormat, RunConfig};
-use orca_core::conversation::Message;
+use orca_core::conversation::{Message, UserOrigin};
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventFactory, RunStatus};
 use orca_core::event_sink::{EventObserver, EventSink};
@@ -336,6 +336,7 @@ impl RuntimeBackgroundWorkflows {
 pub struct ThreadTurnRequest {
     turn_id: TurnId,
     prompt: String,
+    typed_parts: Option<orca_core::conversation::TypedParts>,
     images: Vec<orca_core::conversation::ImageInput>,
     prompt_placement: ThreadTurnPromptPlacement,
     tool_mode: ThreadTurnToolMode,
@@ -358,6 +359,7 @@ pub struct ThreadTurnRequest {
     workflow_lifecycle_ingress: Option<Arc<dyn RuntimeWorkflowLifecycleIngress>>,
     defer_cancel_terminal: bool,
     coalesce_jsonl_deltas: bool,
+    started_by_person: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -520,8 +522,26 @@ impl<'a> ThreadTurnContext<'a> {
             request.prompt_placement() == ThreadTurnPromptPlacement::ExistingTurn,
         );
         crate::skill_context::refresh_catalog(parts.conversation, &cwd);
-        if request.prompt_placement() != ThreadTurnPromptPlacement::ExistingTurn {
+        if request.prompt_placement() == ThreadTurnPromptPlacement::ExistingTurn {
+            parts.conversation.continue_turn_external_reads();
+        } else {
             parts.conversation.replace_skill_context(None);
+            // A turn a person starts reads only the notices delivered since
+            // the last one. A turn Risso starts (an alarm, a wake for finished
+            // agents, a goal's next step, a finished workflow's result) keeps
+            // what the last one read.
+            let origin =
+                if request.started_by_person() && !crate::runtime_host::written_by_risso(&prompt) {
+                    parts.conversation.start_turn_external_reads();
+                    UserOrigin::Prompt
+                } else {
+                    parts.conversation.continue_turn_external_reads();
+                    UserOrigin::Risso
+                };
+            // An MCP resource a person mentioned is read by this turn.
+            parts
+                .conversation
+                .note_external_reads(&crate::mentions::mentioned_resource_reads(&prompt));
             if let Some(note) =
                 agent_common::plan_mode_switch_note(parts.conversation, config.approval_mode)
             {
@@ -531,12 +551,19 @@ impl<'a> ThreadTurnContext<'a> {
                 }
                 parts.conversation.messages.push(note);
             }
+            // Saved with the prompt, so a reload can tell where a person
+            // started a turn.
+            let typed = request.typed_parts().cloned();
             let message = match request.prompt_placement() {
                 ThreadTurnPromptPlacement::BacktrackableUser => {
                     Message::user_with_images(prompt.clone(), images)
+                        .with_user_origin(origin)
+                        .with_typed_parts(typed)
                 }
                 ThreadTurnPromptPlacement::PinnedUser => {
                     Message::pinned_user_with_images(prompt.clone(), images)
+                        .with_user_origin(origin)
+                        .with_typed_parts(typed)
                 }
                 ThreadTurnPromptPlacement::PinnedSystem => Message::pinned_system(prompt.clone()),
                 ThreadTurnPromptPlacement::ExistingTurn => unreachable!(),
@@ -550,6 +577,7 @@ impl<'a> ThreadTurnContext<'a> {
                 parts.writer.as_deref_mut(),
                 &cwd,
                 &prompt,
+                request.typed_parts(),
             )?;
         }
 
@@ -1172,6 +1200,7 @@ impl ThreadTurnCompletion {
             self.status.clone(),
             transcript_committed,
             request.emit_session_completed(),
+            !session.conversation().external_reads().is_empty(),
         ) {
             if let Err(error) = session.enqueue_automatic_memory_turn(
                 config,
@@ -1262,6 +1291,7 @@ impl ThreadTurnRequest {
         Self {
             turn_id: TurnId::new(),
             prompt: prompt.into(),
+            typed_parts: None,
             images: Vec::new(),
             prompt_placement: ThreadTurnPromptPlacement::BacktrackableUser,
             tool_mode: ThreadTurnToolMode::Standard,
@@ -1284,7 +1314,24 @@ impl ThreadTurnRequest {
             workflow_lifecycle_ingress: None,
             defer_cancel_terminal: false,
             coalesce_jsonl_deltas: false,
+            started_by_person: true,
         }
+    }
+
+    /// Whether a person started the turn, rather than Risso (an alarm, a
+    /// wake for finished agents, a goal's next step).
+    pub fn with_started_by_person(mut self, started: bool) -> Self {
+        self.started_by_person = started;
+        self
+    }
+
+    pub fn started_by_person(&self) -> bool {
+        use orca_core::goal_runtime::GoalTurnOrigin;
+        self.started_by_person
+            && !matches!(
+                self.goal_turn_origin,
+                Some(GoalTurnOrigin::Continuation | GoalTurnOrigin::WorkflowNotification)
+            )
     }
 
     pub(crate) fn with_jsonl_delta_coalescing(mut self, enabled: bool) -> Self {
@@ -1304,6 +1351,17 @@ impl ThreadTurnRequest {
 
     pub fn prompt(&self) -> &str {
         &self.prompt
+    }
+
+    /// What of the prompt a person typed, when not all of it. It is saved
+    /// with the prompt, and only it may invoke a skill.
+    pub fn with_typed_parts(mut self, typed: Option<orca_core::conversation::TypedParts>) -> Self {
+        self.typed_parts = typed;
+        self
+    }
+
+    pub fn typed_parts(&self) -> Option<&orca_core::conversation::TypedParts> {
+        self.typed_parts.as_ref()
     }
 
     pub fn with_images(mut self, images: Vec<orca_core::conversation::ImageInput>) -> Self {
@@ -2406,18 +2464,23 @@ fn drain_turn_start_notices(
     let feed = thread_extensions
         .and_then(ExtensionData::get::<Arc<crate::schedules::delivery::DeliveryFeed>>);
     let surface = thread_extensions.and_then(ExtensionData::get::<crate::surface::SurfaceHub>);
+    let workflow_results = thread_extensions
+        .and_then(ExtensionData::get::<crate::workflow_notice::WorkflowResultNotices>);
     let parts = session.runtime_parts();
+    // The turn has not started: it reads these once it clears the last one's.
     crate::runtime_turn_loop::deliver_boundary_notices(
         parts.conversation,
         parts.writer,
         parts.task_registry,
         None,
+        crate::schedules::delivery::NoticeReader::NextTurn,
         crate::runtime_turn_loop::BoundaryNoticeSources {
             alarms: alarms.as_deref().map(Arc::as_ref),
             schedules: schedules.as_deref().map(Arc::as_ref),
             feed: feed.as_deref().map(Arc::as_ref),
             terminal: service.as_deref(),
             surface: surface.as_deref(),
+            workflow_results: workflow_results.as_deref(),
         },
         |_| Ok(()),
     )?;

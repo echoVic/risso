@@ -432,16 +432,15 @@ fn load_preview_rows(selector: &str) -> Result<PreviewHistory, String> {
     )
     .map_err(|error| format!("Could not load saved conversation {selector}: {error}"))?
     .ok_or("This conversation is too large to preview.")?;
-    Ok(crate::hosted_session::HistoryReplay::default()
-        .convert_transcript(
-            saved.messages,
-            saved
-                .deliveries
-                .into_iter()
-                .map(|entry| (entry.message, entry.delivery)),
-        )
-        .into_iter()
-        .collect())
+    let mut rows = crate::hosted_session::HistoryReplay::default().convert_transcript(
+        saved.messages,
+        saved
+            .deliveries
+            .into_iter()
+            .map(|entry| (entry.message, entry.delivery)),
+    );
+    crate::hosted_session::remove_delivered_alarm_wake_notes(&mut rows);
+    Ok(rows.into_iter().collect())
 }
 
 pub(crate) fn apply_loaded(

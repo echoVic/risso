@@ -292,6 +292,7 @@
       "McpReconnect",
       "McpLogin",
       "McpLogout",
+      "McpAcceptToolDefinition",
       "RunMcpPrompt",
       "SetupFinished"
     ],
@@ -4859,7 +4860,7 @@
         "crates/orca-tui/src/hosted_controller.rs:468"
       ],
       "interaction_mutation",
-      "UserAction::ResolveBackgroundApproval{id,approved}",
+      "UserAction::ResolveBackgroundApproval{id,approved,confirmed_mcp_definition_digest,kept_rule,by_the_mode}",
       "RespondInteraction(exact BackgroundApproval route)",
       "RespondInteraction(exact BackgroundApproval route)",
       [
@@ -5393,6 +5394,27 @@
       [],
       "io::Result<bool> + SurfaceMcpServerStatus",
       "TuiEvent::Notice for each step (a login also sends TuiEvent::McpLoginUrl, which /mcp shows); TuiEvent::McpActionFinished, from a drop guard on the worker, or from the dispatcher when no worker starts, frees the server; the /mcp list comes from the next projection's MCP catalog",
+      "none"
+    ],
+    [
+      "McpAcceptToolDefinition",
+      "current",
+      [
+        "crates/orca-tui/src/protocol.rs:1345",
+        "crates/orca-tui/src/surfaces/mcp.rs:731",
+        "crates/orca-tui/src/action_dispatcher.rs:852",
+        "crates/orca-tui/src/mcp_server_actions.rs:230"
+      ],
+      "host_store_and_thread_mutation",
+      "UserAction::McpAcceptToolDefinition{tool,digest}",
+      "McpRegistry::confirm_shown_definition(tool, digest) on the conversation's MCP registry, or on the MCP servers that started with the TUI before it, on a worker thread: when the tool's definition is still the one /mcp showed (digest, the catalog's definition_digest), it records it in mcp-tool-definitions.json and wakes the MCP catalog; a definition that changed again since is not recorded",
+      "orca_mcp::McpRegistry::confirm_shown_definition(tool, digest)",
+      [
+        "ManageThreadSettings"
+      ],
+      [],
+      "Result<McpDefinitionConfirmation, String>",
+      "TuiEvent::Notice says how it went, or that the definition changed again; the /mcp list loses the tool's mark with the next projection's MCP catalog, or keeps it with the newer change",
       "none"
     ],
     [
@@ -8130,7 +8152,7 @@
   ],
   "phase_0a_manifest_invariants": [
     "source_facts has exactly 59 unique variants matching EventType source facts",
-    "closed_inventory.current_tui_user_actions has exactly 65 unique variants matching UserAction at baseline",
+    "closed_inventory.current_tui_user_actions has exactly 66 unique variants matching UserAction at baseline",
     "thread_commands has exactly 22 unique names matching closed_inventory.surface_commands",
     "host_commands has exactly 24 unique names matching closed_inventory.surface_host_commands including ControlJsonlTurn",
     "every row length equals its declared column count and every inventory id is unique",
@@ -10756,7 +10778,7 @@
   },
   "artifact_bundle": {
     "private_contract_path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.md",
-    "private_contract_sha256": "b77ba1286d30205637f2f54d93d5278a8dd56e6d104b634176490a03c11ac1c6",
+    "private_contract_sha256": "afadd8ed1930555a8e79d38014693fd9acc10c94185f03d423166c7ad76399dd",
     "parent_design_path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md",
     "parent_design_commit": "89979d6062246ec4a9b98032ee62cc6d45c1e3ba",
     "parent_design_blob": "bf80af4ce1fde3607af3fd75874abddfaf79b450",
@@ -12028,8 +12050,8 @@
     [
       "Admitted(latest=Reserved)",
       "Replayable",
-      "Any",
-      "AppendStopped(NotStarted(RuntimeRestart))+AppendSuspended(RecoveryRequired)"
+      "ColdOwnerTakeover",
+      "AppendStopped(NotStarted(RuntimeRestart))+AppendFinalizing(Reservation(RuntimeRestart))"
     ],
     [
       "Admitted(latest=Reserved)",

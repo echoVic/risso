@@ -226,7 +226,7 @@ fn scheduled_task_detail(view: &SurfaceView, surface: &CommandSurface) -> bool {
 }
 
 fn scheduled_detail_lines(view: &SurfaceView, width: u16) -> Vec<String> {
-    crate::ui::schedule_preview_lines(
+    crate::ui::confirmation_preview_lines(
         &view
             .detail
             .iter()

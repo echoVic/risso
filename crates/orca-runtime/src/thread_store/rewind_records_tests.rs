@@ -4,7 +4,9 @@
 //! - `session.rewind` markers fold into the loaded transcript (kept counts cut
 //!   messages/compactions/summaries) and later appends still replay correctly.
 //! - Code-only rewind records (`conversation: None`) never cut the transcript.
-//! - Unknown conversation rewind kinds fail closed.
+//! - A rewind record that cannot be applied is skipped.
+//! - A rewind to a message from before a compaction cuts the conversation as
+//!   it stood then.
 //! - `session.snapshot` records are audit-only: they never change messages.
 //! - `read_transcript_until_effective` / `read_transcript_before_message`
 //!   operate on the rewind-folded effective history, not the raw log.
@@ -178,6 +180,7 @@ fn retention_record(
         schema_version: 1,
         session_id: session_id.to_string(),
         evicted_through_ordinal,
+        evicted_snapshots: None,
         recorded_at: Utc::now(),
     }
 }
@@ -226,11 +229,11 @@ fn texts(transcript: &SessionTranscript) -> Vec<String> {
 fn rewind_marker_truncates_folded_transcript_and_later_appends_survive() {
     crate::history::with_redirected_orca_home("rewind-fold", |_home| {
         let mut fixture = Fixture::new();
-        let (user_one, assistant_one) = fixture.append_turn("first", "first reply");
-        fixture.append_turn("second", "second reply");
+        let (user_one, _) = fixture.append_turn("first", "first reply");
+        let (user_two, _) = fixture.append_turn("second", "second reply");
         assert_eq!(fixture.message_ids().len(), 4);
 
-        fixture.append_rewind(&assistant_one, 2);
+        fixture.append_rewind(&user_two, 2);
 
         let transcript = fixture.transcript();
         assert_eq!(
@@ -311,7 +314,7 @@ fn read_transcript_until_effective_uses_the_rewound_history() {
         let ids = fixture.message_ids();
         assert_eq!(ids.len(), 4);
 
-        fixture.append_rewind(&assistant_one, 2);
+        fixture.append_rewind(&user_two, 2);
         let post_rewind = fixture.append_user("after rewind");
 
         // The effective history is [first, first reply, after rewind]; the
@@ -349,12 +352,16 @@ fn read_transcript_until_effective_uses_the_rewound_history() {
     });
 }
 
+/// A rewind record that cannot be applied, of a kind this version does not
+/// know or with counts past the end of the conversation, does not make the
+/// conversation impossible to open: it is skipped, and the conversation
+/// loads as it was before it, with what came after it.
 #[test]
-fn unknown_conversation_rewind_kind_fails_closed() {
+fn a_rewind_that_cannot_be_applied_is_skipped() {
     crate::history::with_redirected_orca_home("rewind-unknown-kind", |_home| {
         let mut fixture = Fixture::new();
         let (user_one, _) = fixture.append_turn("hello", "hi");
-        let mut record = rewind_record(&fixture.session_id, &user_one, 1);
+        let mut record = rewind_record(&fixture.session_id, &user_one, 0);
         record.conversation = Some(ConversationRewindRecord {
             kind: "future_mode".to_string(),
             summary: Some("summarized".to_string()),
@@ -364,15 +371,331 @@ fn unknown_conversation_rewind_kind_fails_closed() {
             .writer
             .append_session_rewind(record)
             .expect("append reserved-kind rewind record");
+        fixture.append_rewind("", 9);
+        fixture.append_turn("again", "hi again");
 
-        let error =
-            read_transcript(&fixture.path).expect_err("unknown rewind kind must fail closed");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            texts(&fixture.transcript()),
+            ["hello", "hi", "again", "hi again"]
+        );
+        let warnings = super::skipped_rewind_warnings(&fixture.path).expect("warnings");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("its kind 'future_mode' is not known"));
+        assert!(warnings[1].contains("kept_messages=9 > 2"));
+        assert!(warnings.iter().all(|warning| warning.ends_with(
+            "so it was skipped: the conversation is loaded as it was before that rewind, with \
+             what came after it"
+        )));
+    });
+}
+
+/// The summary a conversation inherits from the one it was started from,
+/// as a fork does, stands before its first messages, so a cut among them
+/// keeps it; earlier versions saved it after them, counting them. A
+/// rolling summary follows its compaction, as every other summary record
+/// does, so even with the same counts it stays where it was saved, and a
+/// cut before it removes it.
+#[test]
+fn only_an_inherited_summary_stands_before_the_messages() {
+    crate::history::with_redirected_orca_home("inherited-summary", |_home| {
+        for rolling in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.append_turn("first", "first reply");
+            let (second, _) = fixture.append_turn("second", "second reply");
+            if rolling {
+                fixture.writer.append_compaction(4, 4).expect("compaction");
+            }
+            let summary = orca_core::conversation::SummaryState {
+                baseline: Some("what came before".to_string()),
+                ..Default::default()
+            };
+            fixture
+                .writer
+                .append_summary_state(4, 4, "what came before", &summary)
+                .expect("summary");
+            fixture.append_rewind(&second, 2);
+            let transcript = fixture.transcript();
+            assert_eq!(texts(&transcript), ["first", "first reply"], "{rolling}");
+            assert_eq!(
+                transcript.summaries.len(),
+                usize::from(!rolling),
+                "a rolling summary: {rolling}"
+            );
+        }
+    });
+}
+
+/// Compacts the conversation `fixture` saved to `kept`, as `/compact` saves
+/// it.
+fn append_compaction(fixture: &mut Fixture, before_messages: usize, kept: &[Message]) {
+    let mut compacted = orca_core::conversation::Conversation::new();
+    compacted.messages.extend(kept.iter().cloned());
+    let identity = crate::session::ManualCompactionPersistenceIdentity {
+        operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .expect("a v7 id"),
+        snapshot_id: uuid::Uuid::now_v7().to_string(),
+    };
+    fixture
+        .writer
+        .append_manual_compaction_snapshot(
+            &identity,
+            before_messages,
+            "local_truncation",
+            &compacted,
+        )
+        .expect("append compaction snapshot");
+}
+
+/// Earlier versions saved a `/rewind` to a message from before `/compact`
+/// with the counts of the conversation before the compaction. Such a file
+/// opens, cut at that message of the conversation as it stood then, both
+/// when the counts are past the end of the compacted conversation and when
+/// they happen to fit it.
+#[test]
+fn a_rewind_saved_by_earlier_versions_after_compact_is_cut_at_its_message() {
+    for (target, kept) in [(1, 2_u32), (2, 4)] {
+        crate::history::with_redirected_orca_home("rewind-after-compact", |_home| {
+            let mut fixture = Fixture::new();
+            let mut users = Vec::new();
+            for turn in 1..=4 {
+                users.push(
+                    fixture
+                        .append_turn(&format!("prompt {turn}"), &format!("reply {turn}"))
+                        .0,
+                );
+            }
+            let assistant = |text: &str| Message::Assistant {
+                cut_short: None,
+                content: Some(text.to_string()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            };
+            append_compaction(
+                &mut fixture,
+                8,
+                &[Message::user("prompt 4".to_string()), assistant("reply 4")],
+            );
+            assert_eq!(texts(&fixture.transcript()), ["prompt 4", "reply 4"]);
+
+            fixture.append_rewind(&users[target], kept);
+
+            let expected = (1..=target)
+                .flat_map(|turn| [format!("prompt {turn}"), format!("reply {turn}")])
+                .collect::<Vec<_>>();
+            assert_eq!(texts(&fixture.transcript()), expected, "kept {kept}");
+            assert_eq!(
+                super::read_effective_user_messages(&fixture.path)
+                    .expect("effective user messages")
+                    .iter()
+                    .map(|message| message.prompt.clone())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .filter(|text| text.starts_with("prompt"))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+        });
+    }
+}
+
+/// The prompts history search finds in the conversation `fixture` saved.
+fn searched(fixture: &Fixture) -> Vec<String> {
+    use super::message_scan::{ReadBudget, SavedConversationReader, SavedRole};
+    let mut budget = ReadBudget::new(u64::MAX);
+    SavedConversationReader::open(&fixture.path, &mut budget)
+        .expect("the file")
+        .messages(|message| (message.role == SavedRole::User).then(|| message.text.to_string()))
+        .expect("the messages")
+}
+
+/// The prompts and replies of `turns`.
+fn turns(turns: std::ops::RangeInclusive<usize>) -> Vec<String> {
+    turns
+        .flat_map(|turn| [format!("prompt {turn}"), format!("reply {turn}")])
+        .collect()
+}
+
+/// Four turns, then `/compact` keeping the last one; returns the ids of the
+/// four prompts.
+fn four_turns_compacted(fixture: &mut Fixture) -> Vec<String> {
+    let users = (1..=4)
+        .map(|turn| {
+            fixture
+                .append_turn(&format!("prompt {turn}"), &format!("reply {turn}"))
+                .0
+        })
+        .collect();
+    let reply = Message::Assistant {
+        cut_short: None,
+        content: Some("reply 4".to_string()),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        pinned: false,
+    };
+    append_compaction(fixture, 8, &[Message::user("prompt 4".to_string()), reply]);
+    users
+}
+
+/// v0.6.5 listed the messages from before a compaction for good, and a
+/// rewind to one of them gave the conversation as it was when that message
+/// was sent. It saved such a rewind with the counts of that conversation,
+/// also after "summarize up to here" and after a rewind that brought the
+/// conversation from before the compaction back. Such a file opens as it
+/// was live: cut at that message, in the conversation it was sent in.
+#[test]
+fn a_rewind_earlier_versions_saved_to_a_message_no_list_holds_is_cut_at_it() {
+    crate::history::with_redirected_orca_home("rewind-earlier-lists", |_home| {
+        // Turns 1-4, /compact, turn 5, "summarize up to" prompt 5, then
+        // /rewind to prompt 2: the conversation was `p1 r1`.
+        let mut fixture = Fixture::new();
+        let users = four_turns_compacted(&mut fixture);
+        let (fifth, _) = fixture.append_turn("prompt 5", "reply 5");
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                &fifth,
+                "summarize_up_to",
+                2,
+                2,
+                "the summary",
+            ))
+            .expect("summary");
+        assert_eq!(
+            texts(&fixture.transcript()),
+            ["the summary", "prompt 5", "reply 5"]
+        );
+        fixture.append_rewind(&users[1], 2);
+        assert_eq!(
+            texts(&fixture.transcript()),
+            turns(1..=1),
+            "after the summary"
+        );
+        assert_eq!(searched(&fixture), ["prompt 1"], "after the summary");
         assert!(
-            error.to_string().contains("future_mode"),
-            "error must name the unsupported kind: {error}"
+            super::skipped_rewind_warnings(&fixture.path)
+                .expect("warnings")
+                .is_empty()
+        );
+
+        // Turns 1-4, /compact, /rewind to prompt 2, turns 5-8, then
+        // /rewind to prompt 4: the conversation was `p1 r1 p2 r2 p3 r3`.
+        let mut fixture = Fixture::new();
+        let users = four_turns_compacted(&mut fixture);
+        fixture.append_rewind(&users[1], 2);
+        for turn in 5..=8 {
+            fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+        }
+        let mut live = turns(1..=1);
+        live.extend(turns(5..=8));
+        assert_eq!(texts(&fixture.transcript()), live);
+        fixture.append_rewind(&users[3], 6);
+        assert_eq!(
+            texts(&fixture.transcript()),
+            turns(1..=3),
+            "after a rewind that brought the conversation back"
+        );
+        assert_eq!(
+            searched(&fixture),
+            ["prompt 1", "prompt 2", "prompt 3"],
+            "after a rewind that brought the conversation back"
+        );
+        assert!(
+            super::skipped_rewind_warnings(&fixture.path)
+                .expect("warnings")
+                .is_empty()
         );
     });
+}
+
+/// A rewind record that names a message no list holds, not even one from
+/// before, is skipped with the warning, whatever its counts: they are of a
+/// conversation this file does not have.
+#[test]
+fn a_rewind_to_a_message_no_list_ever_held_is_skipped() {
+    crate::history::with_redirected_orca_home("rewind-unknown-message", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("prompt 1", "reply 1");
+        fixture.append_turn("prompt 2", "reply 2");
+        fixture.append_rewind("item_saved_nowhere", 2);
+        assert_eq!(texts(&fixture.transcript()), turns(1..=2));
+        let warnings = super::skipped_rewind_warnings(&fixture.path).expect("warnings");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("its message item_saved_nowhere is not in the conversation"),
+            "{warnings:?}"
+        );
+    });
+}
+
+/// After an earlier rewind, v0.6.5 could place a summary before the message
+/// it saved: its counts say where it cut. The messages between are not lost,
+/// whether the message is in the list as it stands, in one from before a
+/// compaction, or in one no list holds now.
+#[test]
+fn a_summary_saved_before_its_message_keeps_the_messages_between() {
+    for kind in ["summarize_up_to", "summarize_from"] {
+        for shape in [
+            "as it stands",
+            "before a compaction",
+            "in a list from before",
+        ] {
+            crate::history::with_redirected_orca_home("rewind-summary-placed-early", |_home| {
+                let mut fixture = Fixture::new();
+                let users = if shape == "as it stands" {
+                    (1..=4)
+                        .map(|turn| {
+                            fixture
+                                .append_turn(&format!("prompt {turn}"), &format!("reply {turn}"))
+                                .0
+                        })
+                        .collect()
+                } else {
+                    four_turns_compacted(&mut fixture)
+                };
+                if shape == "in a list from before" {
+                    fixture.append_rewind(&users[1], 2);
+                    assert_eq!(texts(&fixture.transcript()), turns(1..=1));
+                }
+                // Prompt 3 is the fifth message; the counts cut after the
+                // third, `p1 r1 p2`.
+                let (kept, dropped) = match kind {
+                    "summarize_up_to" => (5, 3),
+                    _ => (3, 0),
+                };
+                fixture
+                    .writer
+                    .append_session_rewind(summarize_rewind_record(
+                        &fixture.session_id,
+                        &users[2],
+                        kind,
+                        kept,
+                        dropped,
+                        "the summary",
+                    ))
+                    .expect("summary");
+                let mut expected = turns(1..=4);
+                if kind == "summarize_up_to" {
+                    expected.drain(..3);
+                    expected.insert(0, "the summary".to_string());
+                } else {
+                    expected.truncate(3);
+                    expected.push("the summary".to_string());
+                }
+                assert_eq!(texts(&fixture.transcript()), expected, "{kind}, {shape}");
+                assert!(
+                    super::skipped_rewind_warnings(&fixture.path)
+                        .expect("warnings")
+                        .is_empty(),
+                    "{kind}, {shape}"
+                );
+            });
+        }
+    }
 }
 
 #[test]
@@ -456,11 +779,11 @@ fn effective_user_messages_drop_rewound_messages() {
     crate::history::with_redirected_orca_home("rewind-effective-drop", |_home| {
         let mut fixture = Fixture::new();
         fixture.append_turn("first prompt", "reply one");
-        let (_user_two, assistant_two) = fixture.append_turn("second prompt", "reply two");
-        fixture.append_turn("third prompt", "reply three");
+        fixture.append_turn("second prompt", "reply two");
+        let (user_three, _) = fixture.append_turn("third prompt", "reply three");
 
         // Keep the first four messages: the third user message is rewound away.
-        fixture.append_rewind(&assistant_two, 4);
+        fixture.append_rewind(&user_three, 4);
 
         let transcript = fixture.transcript();
         assert_eq!(texts(&transcript).len(), 4);
@@ -629,13 +952,13 @@ fn summarize_from_fold_truncates_and_appends_a_pinned_summary() {
     crate::history::with_redirected_orca_home("rewind-summarize-from", |_home| {
         let mut fixture = Fixture::new();
         fixture.append_turn("first prompt", "reply one");
-        fixture.append_turn("second prompt", "reply two");
+        let (user_two, _) = fixture.append_turn("second prompt", "reply two");
 
         fixture
             .writer
             .append_session_rewind(summarize_rewind_record(
                 &fixture.session_id,
-                "item_unused",
+                &user_two,
                 "summarize_from",
                 2,
                 0,
@@ -680,11 +1003,13 @@ fn summarize_up_to_fold_drains_the_front_and_keeps_the_system_position() {
         fixture.append_turn("first prompt", "reply one");
         fixture.append_turn("second prompt", "reply two");
 
+        // The system message has no id, so the record names no message
+        // and cuts by its counts.
         fixture
             .writer
             .append_session_rewind(summarize_rewind_record(
                 &fixture.session_id,
-                "item_unused",
+                "",
                 "summarize_up_to",
                 0,
                 0,
@@ -727,13 +1052,13 @@ fn summarize_up_to_fold_drains_leading_messages_before_the_target() {
     crate::history::with_redirected_orca_home("rewind-summarize-up-to-drain", |_home| {
         let mut fixture = Fixture::new();
         fixture.append_turn("first prompt", "reply one");
-        fixture.append_turn("second prompt", "reply two");
+        let (user_two, _) = fixture.append_turn("second prompt", "reply two");
 
         fixture
             .writer
             .append_session_rewind(summarize_rewind_record(
                 &fixture.session_id,
-                "item_unused",
+                &user_two,
                 "summarize_up_to",
                 0,
                 2,
@@ -756,5 +1081,201 @@ fn summarize_up_to_fold_drains_leading_messages_before_the_target() {
             texts(&transcript)[1..],
             ["second prompt".to_string(), "reply two".to_string()]
         );
+    });
+}
+
+/// The turn the fixture's last saved message belongs to.
+fn last_turn(fixture: &Fixture) -> TurnId {
+    let text = std::fs::read_to_string(&fixture.path).expect("read transcript bytes");
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| line.contains("\"conversation.message\""))
+        .expect("a saved message");
+    let value: serde_json::Value = serde_json::from_str(line).expect("message record");
+    TurnId::parse(value["turn_id"].as_str().expect("message turn id")).expect("a turn id")
+}
+
+fn rewound(fixture: &Fixture) -> super::RewoundTurns {
+    super::read_rewound_turns(&fixture.path).expect("read rewound turns")
+}
+
+#[test]
+fn a_truncate_removes_the_turns_it_cut_and_keeps_the_earlier_ones() {
+    crate::history::with_redirected_orca_home("rewound-truncate", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        assert!(rewound(&fixture).is_empty(), "no rewind removes nothing");
+
+        fixture.append_rewind(&second_id, 2);
+
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [second, third].into_iter().collect());
+        assert!(!turns.removed.contains(&first));
+        assert!(turns.cut_inside.is_empty());
+    });
+}
+
+#[test]
+fn a_rewind_to_a_message_given_while_a_turn_ran_cuts_inside_that_turn() {
+    crate::history::with_redirected_orca_home("rewound-steer", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_user("prompt");
+        let turn = last_turn(&fixture);
+        fixture.append_assistant("started");
+        // A message given while the turn runs is saved in that turn.
+        fixture
+            .writer
+            .append_message(&Message::user("steer".to_string()))
+            .expect("append steer");
+        let steer = fixture.last_message_id();
+        assert_eq!(last_turn(&fixture), turn);
+        fixture.append_assistant("answer to the steer");
+
+        fixture.append_rewind(&steer, 2);
+
+        let turns = rewound(&fixture);
+        assert!(turns.removed.is_empty(), "the turn keeps its first part");
+        assert_eq!(
+            turns.cut_inside.get(&turn),
+            Some(&super::TurnCut {
+                kept_prompts: 1,
+                surface_seq: None,
+            })
+        );
+    });
+}
+
+#[test]
+fn a_summarize_removes_nothing_and_a_later_truncate_removes_what_it_stands_for() {
+    crate::history::with_redirected_orca_home("rewound-summarize-from", |_home| {
+        let mut fixture = Fixture::new();
+        let (first_id, _) = fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                &second_id,
+                "summarize_from",
+                2,
+                0,
+                "summary of the second and third turns",
+            ))
+            .expect("append summarize_from record");
+        assert!(rewound(&fixture).is_empty(), "a summarize removes nothing");
+
+        let (fourth_id, _) = fixture.append_turn("fourth", "fourth reply");
+        let fourth = last_turn(&fixture);
+        // A truncate that keeps the summary keeps the turns it stands for.
+        fixture.append_rewind(&fourth_id, 3);
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [fourth.clone()].into_iter().collect());
+
+        // A truncate that cuts the summary removes them.
+        fixture.append_rewind(&first_id, 0);
+        let turns = rewound(&fixture);
+        assert_eq!(
+            turns.removed,
+            [first, second, third, fourth].into_iter().collect()
+        );
+    });
+}
+
+#[test]
+fn a_truncate_after_a_summary_of_the_front_keeps_the_summarized_turns() {
+    crate::history::with_redirected_orca_home("rewound-summarize-up-to", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        let (third_id, _) = fixture.append_turn("third", "third reply");
+        let third = last_turn(&fixture);
+        fixture
+            .writer
+            .append_session_rewind(summarize_rewind_record(
+                &fixture.session_id,
+                &second_id,
+                "summarize_up_to",
+                0,
+                2,
+                "summary of the first turn",
+            ))
+            .expect("append summarize_up_to record");
+        assert!(rewound(&fixture).is_empty(), "a summarize removes nothing");
+
+        // The summary and the second turn stay; the third goes.
+        fixture.append_rewind(&third_id, 3);
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [third].into_iter().collect());
+        assert!(!turns.removed.contains(&first) && !turns.removed.contains(&second));
+    });
+}
+
+#[test]
+fn a_second_rewind_after_a_new_turn_removes_both_cuts() {
+    crate::history::with_redirected_orca_home("rewound-twice", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first", "first reply");
+        let first = last_turn(&fixture);
+        let (second_id, _) = fixture.append_turn("second", "second reply");
+        let second = last_turn(&fixture);
+        fixture.append_rewind(&second_id, 2);
+        let (after_id, _) = fixture.append_turn("after the rewind", "its reply");
+        let after = last_turn(&fixture);
+        fixture.append_turn("one more", "its reply");
+        let more = last_turn(&fixture);
+
+        fixture.append_rewind(&after_id, 2);
+
+        let turns = rewound(&fixture);
+        assert_eq!(turns.removed, [second, after, more].into_iter().collect());
+        assert!(!turns.removed.contains(&first));
+    });
+}
+
+#[test]
+fn messages_saved_without_turn_ids_remove_nothing() {
+    crate::history::with_redirected_orca_home("rewound-no-turn-ids", |_home| {
+        let mut fixture = Fixture::new();
+        fixture.append_user("first");
+        fixture.append_user("second");
+        // Messages saved before they carried ids.
+        let text = std::fs::read_to_string(&fixture.path).expect("read transcript bytes");
+        let old = text
+            .lines()
+            .map(|line| {
+                let mut value: serde_json::Value = serde_json::from_str(line).expect("record");
+                if value["type"] == "conversation.message" {
+                    let record = value.as_object_mut().expect("record object");
+                    record.remove("id");
+                    record.remove("turn_id");
+                }
+                value.to_string() + "\n"
+            })
+            .collect::<String>();
+        std::fs::write(&fixture.path, old).expect("write old transcript");
+        assert!(
+            !std::fs::read_to_string(&fixture.path)
+                .expect("read transcript bytes")
+                .contains("\"turn_id\""),
+            "saved without turn ids"
+        );
+        // Such messages can only be cut by the counts of a record that
+        // names none.
+        fixture.append_rewind("", 1);
+
+        assert_eq!(fixture.transcript().messages.len(), 1, "the rewind applies");
+        assert!(rewound(&fixture).is_empty(), "when in doubt, show");
     });
 }

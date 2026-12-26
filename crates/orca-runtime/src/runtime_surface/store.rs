@@ -52,17 +52,20 @@ use super::projection::{
 };
 use super::reducer::{canonical_batch_digest, preflight_batch};
 use crate::thread_store::JsonlThreadStore;
+use orca_core::external_content::ExternalSource;
+use orca_core::tool_types::ToolResult;
 use orca_platform::PlatformError;
 use orca_platform::fs::ExclusiveFileLock;
 use orca_platform::fs::{AtomicWritePolicy, atomic_write};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::collections::HashMap;
 #[cfg(any(test, feature = "test-utils"))]
+use std::collections::HashMap;
+#[cfg(test)]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -71,6 +74,7 @@ pub enum SurfaceLedgerError {
     AppendFailed,
     PartialAppend,
     CheckpointFailed,
+    CheckpointIo(String),
     CommitIdentityConflict,
 }
 
@@ -313,6 +317,19 @@ type SurfaceBatchReplay<'a> =
     Box<dyn Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + 'a>;
 
 impl RuntimeSurfaceCommitLedger {
+    pub(crate) fn set_prepared_tool_history(
+        &mut self,
+        batch: &SurfaceCommitBatch,
+        history: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
+    ) {
+        if let Self::Recorded(ledger) = self {
+            ledger.prepared_tool_history = (!history.is_empty()).then(|| PreparedToolHistory {
+                commit_id: SurfaceCommitIndex::commit_id(batch).clone(),
+                results: history,
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn recover_batches(&self) -> Result<RecoveredSurfaceBatches, SurfaceLedgerError> {
         match self {
@@ -1268,6 +1285,8 @@ enum StoredInteractionRequestV1 {
         description: DisplayText,
         preview: Option<DisplayText>,
         authority: StoredAuthorityFingerprintV1,
+        #[serde(default, skip_serializing_if = "super::interaction::is_false")]
+        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: SurfaceToolCallId,
@@ -1293,6 +1312,12 @@ enum StoredInteractionRequestV1 {
         task: StoredTaskFenceV1,
         tool: SurfaceToolRequest,
         authority: StoredAuthorityFingerprintV1,
+        #[serde(default, skip_serializing_if = "super::interaction::is_false")]
+        mcp_definition_changed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_definition_digest: Option<NonEmptyText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_definition_change: Option<DisplayText>,
     },
 }
 
@@ -1304,11 +1329,13 @@ impl StoredInteractionRequestV1 {
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => Self::ToolApproval {
                 tool: tool.clone(),
                 description: description.clone(),
                 preview: preview.clone(),
                 authority: StoredAuthorityFingerprintV1::from_live(authority),
+                mcp_definition_changed: *mcp_definition_changed,
             },
             SurfaceInteractionRequest::PermissionRequest {
                 tool_call_id,
@@ -1350,10 +1377,16 @@ impl StoredInteractionRequestV1 {
                 task,
                 tool,
                 authority,
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
             } => Self::BackgroundApproval {
                 task: StoredTaskFenceV1::from_live(task)?,
                 tool: tool.clone(),
                 authority: StoredAuthorityFingerprintV1::from_live(authority),
+                mcp_definition_changed: *mcp_definition_changed,
+                mcp_definition_digest: mcp_definition_digest.clone(),
+                mcp_definition_change: mcp_definition_change.clone(),
             },
         })
     }
@@ -1365,11 +1398,13 @@ impl StoredInteractionRequestV1 {
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => SurfaceInteractionRequest::ToolApproval {
                 tool,
                 description,
                 preview,
                 authority: authority.into_live(),
+                mcp_definition_changed,
             },
             Self::PermissionRequest {
                 tool_call_id,
@@ -1409,10 +1444,16 @@ impl StoredInteractionRequestV1 {
                 task,
                 tool,
                 authority,
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
             } => SurfaceInteractionRequest::BackgroundApproval {
                 task: task.into_live(),
                 tool,
                 authority: authority.into_live(),
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
             },
         }
     }
@@ -1790,6 +1831,30 @@ enum StoredSurfaceEventV1 {
 }
 
 impl StoredSurfaceEventV1 {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Operation(StoredOperationPatchV1::GenerationStopped { .. }) => {
+                "GenerationStopped"
+            }
+            Self::Operation(_) => "Operation",
+            Self::Item(_) => "Item",
+            Self::Assistant(_) => "Assistant",
+            Self::Tool(_) => "Tool",
+            Self::Plan(_) => "Plan",
+            Self::Usage(_) => "Usage",
+            Self::Context(_) => "Context",
+            Self::Interaction(_) => "Interaction",
+            Self::Task(_) => "Task",
+            Self::Workflow(_) => "Workflow",
+            Self::Subagent(_) => "Subagent",
+            Self::Goal(_) => "Goal",
+            Self::Settings(_) => "Settings",
+            Self::McpCatalog(_) => "McpCatalog",
+            Self::PinnedContext(_) => "PinnedContext",
+            Self::Session(_) => "Session",
+        }
+    }
+
     fn from_live(event: &SurfaceEvent) -> Result<Self, SurfaceLedgerError> {
         Ok(match event {
             SurfaceEvent::Operation(patch) => {
@@ -1847,6 +1912,101 @@ struct StoredSurfaceEventEnvelopeV1 {
     // Keep this outside the event so older readers compute the same digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cut_short: Option<orca_core::conversation::CutShort>,
+    // History metadata stays outside the surface digest and client events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_tool_history: Option<StoredExternalToolHistory>,
+}
+
+/// Where the text of a tool result came from, so that a result restored after
+/// a crash is marked as the live one was.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredExternalToolHistory {
+    source: String,
+    /// The part that came from outside, when it is not the whole text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    span: Option<Range<usize>>,
+}
+
+impl StoredExternalToolHistory {
+    pub(crate) fn for_result(result: &ToolResult, saved: &str) -> Option<Self> {
+        use crate::agent_common::tool_external_span;
+        use crate::thread_store::redact_sensitive_text;
+
+        let source = result.external.as_ref()?.label().to_owned();
+        let text = result.output_preview().or(result.error.as_deref())?;
+        let span = tool_external_span(text, result.external_span.clone()).and_then(|span| {
+            if span == (0..text.len()) {
+                return None;
+            }
+            if saved.starts_with(text) {
+                return Some(span);
+            }
+            // The stored span is in redacted bytes. If redaction changed the
+            // framing across a span boundary, mark the entire saved text.
+            let before = redact_sensitive_text(&text[..span.start]);
+            let external = redact_sensitive_text(&text[span.clone()]);
+            let after = redact_sensitive_text(&text[span.end..]);
+            saved
+                .strip_prefix(&before)
+                .and_then(|rest| rest.strip_prefix(&external))
+                .filter(|rest| rest.starts_with(&after))
+                .map(|_| before.len()..before.len() + external.len())
+        });
+        Some(Self { source, span })
+    }
+
+    pub(crate) fn into_model_text(self, text: &str, is_error: bool) -> String {
+        let source = ExternalSource::from_saved_label(&self.source);
+        let marked = crate::agent_common::mark_external_tool_text(&source, text, self.span);
+        if is_error {
+            crate::agent_common::format_tool_error_for_model(marked)
+        } else {
+            marked
+        }
+    }
+}
+
+#[cfg(test)]
+mod external_tool_history_tests {
+    use super::*;
+    use crate::agent_common::format_tool_result_for_model;
+    use orca_core::approval_types::ActionKind;
+    use orca_core::external_content::{marked_sources, outside_marked_blocks, unmark};
+    use orca_core::tool_types::{ToolName, ToolRequest};
+
+    #[test]
+    fn recovered_external_errors_keep_the_prefix_and_span() {
+        let request = ToolRequest {
+            id: "read".into(),
+            name: ToolName::ReadMcpResource,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let source = ExternalSource::new("read_mcp_resource", Some("memo://example"));
+        let external = "the server said 世界";
+        let error = format!("warning: risky\n{external}\ntry again");
+        for span in [None, Some(15..15 + external.len())] {
+            let result = match span.clone() {
+                Some(span) => ToolResult::failed(&request, &error, None)
+                    .with_external_span(source.clone(), span),
+                None => ToolResult::failed(&request, &error, None).with_external(source.clone()),
+            };
+            let history = StoredExternalToolHistory::for_result(&result, &error).unwrap();
+            let saved = serde_json::to_value(history).unwrap();
+            assert_eq!(saved["source"], source.label());
+            assert_eq!(saved["span"], serde_json::json!(span));
+            let history: StoredExternalToolHistory = serde_json::from_value(saved).unwrap();
+            let recovered = history.into_model_text(&error, true);
+            let live = format_tool_result_for_model(&result);
+            assert_eq!(unmark(&recovered), unmark(&live));
+            assert_eq!(
+                outside_marked_blocks(&recovered),
+                outside_marked_blocks(&live)
+            );
+            assert_eq!(marked_sources(&recovered), std::slice::from_ref(&source));
+        }
+    }
 }
 
 impl StoredSurfaceEventEnvelopeV1 {
@@ -1863,6 +2023,7 @@ impl StoredSurfaceEventEnvelopeV1 {
                 }
                 _ => None,
             },
+            external_tool_history: None,
         })
     }
 
@@ -1889,6 +2050,38 @@ pub(crate) struct StoredSurfaceCommitBatchV1 {
 }
 
 impl StoredSurfaceCommitBatchV1 {
+    fn add_external_tool_history(
+        &mut self,
+        history: &[(SurfaceToolCallId, StoredExternalToolHistory)],
+    ) {
+        for event in &mut self.events {
+            if let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
+                && let Some((_, provenance)) =
+                    history.iter().find(|(id, _)| *id == result.tool_call_id)
+            {
+                event.external_tool_history = Some(provenance.clone());
+            }
+        }
+    }
+
+    fn take_external_tool_history(
+        &mut self,
+    ) -> Vec<(SurfaceToolCallId, StoredExternalToolHistory)> {
+        self.events
+            .iter_mut()
+            .filter_map(|event| {
+                let StoredSurfaceEventV1::Tool(ToolPatch::Completed { result }) = &event.event
+                else {
+                    return None;
+                };
+                Some((
+                    result.tool_call_id.clone(),
+                    event.external_tool_history.take()?,
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn from_live(batch: &SurfaceCommitBatch) -> Result<Self, SurfaceLedgerError> {
         Ok(Self {
             version: 1,
@@ -2984,6 +3177,21 @@ pub struct JsonlSurfaceCommitLedger {
     cursor_template: SurfaceCursor,
     store: JsonlThreadStore,
     commit_index: Result<SurfaceCommitIndex, SurfaceLedgerError>,
+    // Live callers retry CheckpointFailed. Cold open also reports the I/O cause.
+    checkpoint_write_error: Option<std::io::Error>,
+    prepared_tool_history: Option<PreparedToolHistory>,
+}
+
+struct PreparedToolHistory {
+    commit_id: SurfaceCommitId,
+    results: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
+}
+
+pub(crate) struct PositionedSurfaceBatch {
+    pub(crate) committed: bool,
+    pub(crate) batch: SurfaceCommitBatch,
+    pub(crate) offset: u64,
+    pub(crate) tool_history: Vec<(SurfaceToolCallId, StoredExternalToolHistory)>,
 }
 
 #[derive(Clone)]
@@ -3002,10 +3210,24 @@ struct SurfaceCommitHeader {
     cursor_before: SurfaceCursor,
     cursor_after: SurfaceCursor,
     subagent_source_digest: Option<Sha256Digest>,
+    takeover_from_epoch: Option<ThreadOwnerEpoch>,
 }
 
 impl SurfaceCommitHeader {
     fn from_batch(batch: &SurfaceCommitBatch) -> Self {
+        let takeover_from_epoch = match batch.events.as_slice() {
+            [event] if batch.cursor_before.incarnation != batch.cursor_after.incarnation => {
+                match &event.event {
+                    SurfaceEvent::Session(SessionPatch::OwnerEpochChanged { previous, next })
+                        if matches!(batch.commit_class, CommitClass::Recorded { thread_owner_epoch, .. } if thread_owner_epoch == *next) =>
+                    {
+                        Some(*previous)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         Self {
             commit_class: batch.commit_class.clone(),
             event_count: batch.event_count,
@@ -3013,6 +3235,7 @@ impl SurfaceCommitHeader {
             cursor_before: batch.cursor_before.clone(),
             cursor_after: batch.cursor_after.clone(),
             subagent_source_digest: subagent_source_digest(batch),
+            takeover_from_epoch,
         }
     }
 
@@ -3145,10 +3368,24 @@ pub(crate) fn saved_tool_diffs(
     (records.health == StoredSessionHealth::Healthy).then_some(diffs)
 }
 
-#[derive(Clone, Default)]
+#[derive(PartialEq, Eq)]
+struct PreparedSurfaceLine {
+    bytes: Range<u64>,
+    commit_id: Option<SurfaceCommitId>,
+    kind: &'static str,
+}
+
+#[derive(PartialEq, Eq)]
+struct IndexedPreparedSurfaceLine {
+    line: PreparedSurfaceLine,
+    digest: Sha256Digest,
+}
+
+#[derive(Default)]
 struct SurfaceCommitIndex {
     ordered: Vec<IndexedSurfaceCommit>,
     by_id: BTreeMap<SurfaceCommitId, usize>,
+    prepared: Option<IndexedPreparedSurfaceLine>,
     snapshot: Option<Result<crate::thread_store::SessionRecordSnapshot, SurfaceLedgerError>>,
 }
 
@@ -3169,10 +3406,11 @@ impl SurfaceCommitIndex {
         }
         let snapshot =
             SessionRecordSnapshot::open(path).map_err(JsonlSurfaceCommitLedger::io_error)?;
-        for record in snapshot
+        let mut records = snapshot
             .records(crate::thread_store::HydrateImages::NotToolMessages)
-            .map_err(JsonlSurfaceCommitLedger::io_error)?
-        {
+            .map_err(JsonlSurfaceCommitLedger::io_error)?;
+        let mut pending = None;
+        while let Some(record) = records.next() {
             match record.map_err(JsonlSurfaceCommitLedger::io_error)? {
                 SessionRecord::SurfaceCommitPrepared {
                     commit_id,
@@ -3183,24 +3421,41 @@ impl SurfaceCommitIndex {
                     durable_revision,
                     batch,
                 } => {
-                    let batch = batch.ok_or(SurfaceLedgerError::AppendFailed)?.into_live()?;
-                    let id = Self::commit_id(&batch);
-                    if canonical_id(id) != commit_id
-                        || event_count != batch.event_count
-                        || batch_digest != batch.batch_digest.as_bytes()
-                        || cursor_before != batch.cursor_before.next_seq.get()
-                        || cursor_after != batch.cursor_after.next_seq.get()
-                        || !matches!(batch.commit_class, CommitClass::Recorded { durable_revision: revision, .. } if revision.get() == durable_revision)
-                    {
-                        return Err(SurfaceLedgerError::CommitIdentityConflict);
-                    }
-                    if let Some(existing) = index.get(id) {
-                        if existing.header != SurfaceCommitHeader::from_batch(&batch) {
-                            return Err(SurfaceLedgerError::CommitIdentityConflict);
+                    let kind = batch
+                        .as_ref()
+                        .and_then(|batch| batch.events.first())
+                        .map_or("Unknown", |event| event.event.kind());
+                    let batch = batch.and_then(|batch| batch.into_live().ok()).filter(|batch| {
+                        canonical_id(Self::commit_id(batch)) == commit_id
+                            && event_count == batch.event_count
+                            && batch_digest == batch.batch_digest.as_bytes()
+                            && cursor_before == batch.cursor_before.next_seq.get()
+                            && cursor_after == batch.cursor_after.next_seq.get()
+                            && matches!(batch.commit_class, CommitClass::Recorded { durable_revision: revision, .. } if revision.get() == durable_revision)
+                    });
+                    let id = if let Some(batch) = batch {
+                        let id = Self::commit_id(&batch).clone();
+                        if let Some(existing) = index.get(&id) {
+                            if existing.header == SurfaceCommitHeader::from_batch(&batch) {
+                                continue;
+                            }
+                            None
+                        } else {
+                            index.insert_prepared(&batch);
+                            Some(id)
                         }
                     } else {
-                        index.insert_prepared(&batch);
-                    }
+                        None
+                    };
+                    Self::note_prepared(&mut pending, records.current_line_range(), id, kind)?;
+                }
+                SessionRecord::MalformedSurfacePrepare(line) => {
+                    Self::note_prepared(
+                        &mut pending,
+                        records.line_range(line.len()),
+                        None,
+                        "Unknown",
+                    )?;
                 }
                 SessionRecord::SurfaceCommitCommitted {
                     commit_id,
@@ -3211,6 +3466,11 @@ impl SurfaceCommitIndex {
                 } => {
                     let id = serde_json::from_value(serde_json::Value::String(commit_id))
                         .map_err(|_| SurfaceLedgerError::CommitIdentityConflict)?;
+                    if let Some(prepared) = pending.take()
+                        && prepared.commit_id.as_ref() != Some(&id)
+                    {
+                        return Err(SurfaceLedgerError::CommitIdentityConflict);
+                    }
                     let entry = index
                         .get_mut(&id)
                         .ok_or(SurfaceLedgerError::CommitIdentityConflict)?;
@@ -3227,8 +3487,35 @@ impl SurfaceCommitIndex {
                 _ => {}
             }
         }
+        drop(records);
+        if let Some(prepared) = pending {
+            let bytes = snapshot
+                .read_range(prepared.bytes.clone())
+                .map_err(JsonlSurfaceCommitLedger::io_error)?;
+            index.prepared = Some(IndexedPreparedSurfaceLine {
+                line: prepared,
+                digest: Sha256Digest::digest(bytes),
+            });
+        }
         index.snapshot = Some(Ok(snapshot));
         Ok(index)
+    }
+
+    fn note_prepared(
+        pending: &mut Option<PreparedSurfaceLine>,
+        bytes: Range<u64>,
+        commit_id: Option<SurfaceCommitId>,
+        kind: &'static str,
+    ) -> Result<(), SurfaceLedgerError> {
+        if pending.is_some() {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        }
+        *pending = Some(PreparedSurfaceLine {
+            bytes,
+            commit_id,
+            kind,
+        });
+        Ok(())
     }
 
     fn get(&self, commit_id: &SurfaceCommitId) -> Option<&IndexedSurfaceCommit> {
@@ -3253,7 +3540,7 @@ impl SurfaceCommitIndex {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-static TERMINAL_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static TERMINAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
 #[cfg(test)]
 static GOAL_CONTINUATION_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
@@ -3335,10 +3622,18 @@ static GENERATION_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock:
 #[cfg(test)]
 static ADMISSION_REPAIR_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
 #[cfg(test)]
+static ITEM_REMOVAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
 static MANUAL_COMPACTION_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
     OnceLock::new();
 #[cfg(test)]
 static WORKFLOW_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+type PreparedBatchObserver = Box<dyn Fn(&SurfaceCommitBatch) + Send>;
+#[cfg(test)]
+static PREPARED_BATCH_OBSERVERS: OnceLock<Mutex<HashMap<PathBuf, PreparedBatchObserver>>> =
     OnceLock::new();
 
 pub struct JsonlSurfaceControlLedger {
@@ -3501,6 +3796,8 @@ impl JsonlSurfaceCommitLedger {
             cursor_template,
             store,
             commit_index,
+            checkpoint_write_error: None,
+            prepared_tool_history: None,
         }
     }
 
@@ -3508,11 +3805,47 @@ impl JsonlSurfaceCommitLedger {
         &self.path
     }
 
-    pub(crate) fn latest_recorded_owner_epoch(&self) -> Result<u64, SurfaceLedgerError> {
+    /// A history insertion preserves the batch index and replaces its file.
+    pub(crate) fn refresh_transcript_snapshot(&mut self) -> Result<(), SurfaceLedgerError> {
+        let index = self.commit_index.as_mut().map_err(|error| error.clone())?;
+        index.snapshot = Some(Ok(crate::thread_store::SessionRecordSnapshot::open(
+            &self.path,
+        )
+        .map_err(Self::io_error)?));
+        Ok(())
+    }
+
+    pub(crate) fn take_checkpoint_write_error(&mut self) -> Option<String> {
+        self.checkpoint_write_error
+            .take()
+            .map(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_prepared_batches_for_test(
+        path: PathBuf,
+        observer: Option<PreparedBatchObserver>,
+    ) {
+        let mut observers = PREPARED_BATCH_OBSERVERS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap();
+        if let Some(observer) = observer {
+            observers.insert(path, observer);
+        } else {
+            observers.remove(&path);
+        }
+    }
+
+    pub(crate) fn latest_recorded_owner_epoch(
+        &self,
+        acquired_epoch: u64,
+    ) -> Result<u64, SurfaceLedgerError> {
         let index = self.commit_index.as_ref().map_err(Clone::clone)?;
-        Ok(index
+        let committed_epoch = index
             .ordered
             .iter()
+            .filter(|entry| entry.committed)
             .filter_map(|entry| match entry.header.commit_class {
                 CommitClass::Recorded {
                     thread_owner_epoch, ..
@@ -3520,16 +3853,48 @@ impl JsonlSurfaceCommitLedger {
                 CommitClass::Ephemeral { .. } => None,
             })
             .max()
-            .unwrap_or(0))
+            .unwrap_or(0);
+        let prepared = index
+            .prepared
+            .as_ref()
+            .and_then(|pending| index.get(pending.line.commit_id.as_ref()?));
+        let Some(prepared) = prepared else {
+            return Ok(committed_epoch);
+        };
+        let CommitClass::Recorded {
+            thread_owner_epoch, ..
+        } = prepared.header.commit_class
+        else {
+            return Ok(committed_epoch);
+        };
+        let epoch = thread_owner_epoch.get();
+        // A cut at the next takeover may outlive the sidecar that allocated it.
+        // Fence that epoch before replaying the prepare.
+        let previous_epoch = committed_epoch.max(1);
+        if epoch <= acquired_epoch
+            || (previous_epoch.checked_add(1) == Some(epoch)
+                && prepared.header.takeover_from_epoch
+                    == Some(ThreadOwnerEpoch::new(previous_epoch)))
+        {
+            Ok(committed_epoch.max(epoch))
+        } else {
+            Ok(committed_epoch)
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
     pub fn inject_terminal_append_failure_once(path: impl Into<PathBuf>) {
+        Self::inject_terminal_append_failures(path, 1);
+    }
+
+    /// Fails the next `count` appends of a batch that ends an operation.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inject_terminal_append_failures(path: impl Into<PathBuf>, count: usize) {
         TERMINAL_APPEND_FAILURES
-            .get_or_init(|| Mutex::new(HashSet::new()))
+            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(path.into());
+            .insert(path.into(), count);
     }
 
     #[cfg(test)]
@@ -3571,6 +3936,15 @@ impl JsonlSurfaceCommitLedger {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_terminal_checkpoint_failure_once(path: impl Into<PathBuf>) {
+        PENDING_TERMINAL_CHECKPOINT_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .insert(path.into(), 1);
     }
 
     #[cfg(test)]
@@ -3793,6 +4167,25 @@ impl JsonlSurfaceCommitLedger {
             .insert(path.into(), count);
     }
 
+    /// Fails the next `count` appends of a batch that removes items.
+    #[cfg(test)]
+    pub(crate) fn inject_item_removal_append_failures(path: impl Into<PathBuf>, count: usize) {
+        ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_item_removal_append_failures(path: impl Into<PathBuf>) {
+        ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path.into());
+    }
+
     #[cfg(test)]
     pub(crate) fn clear_admission_repair_append_failures(path: impl Into<PathBuf>) {
         ADMISSION_REPAIR_APPEND_FAILURES
@@ -3834,12 +4227,21 @@ impl JsonlSurfaceCommitLedger {
                 SurfaceEvent::Operation(OperationPatch::Terminal { .. })
             )
         });
-        is_terminal
-            && TERMINAL_APPEND_FAILURES
-                .get_or_init(|| Mutex::new(HashSet::new()))
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.path)
+        if !is_terminal {
+            return false;
+        }
+        let mut failures = TERMINAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(left) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        *left -= 1;
+        if *left == 0 {
+            failures.remove(&self.path);
+        }
+        true
     }
 
     #[cfg(test)]
@@ -3982,6 +4384,32 @@ impl JsonlSurfaceCommitLedger {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&self.path)
+    }
+
+    #[cfg(test)]
+    fn take_item_removal_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let removes_items = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Item(super::ItemPatch::Removed { .. })
+            )
+        });
+        if !removes_items {
+            return false;
+        }
+        let mut failures = ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
     }
 
     #[cfg(test)]
@@ -4588,9 +5016,42 @@ impl JsonlSurfaceCommitLedger {
         impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
         SurfaceLedgerError,
     > {
+        Ok(self
+            .replay_index(false, false)?
+            .map(|entry| entry.map(|entry| (entry.committed, entry.batch))))
+    }
+
+    pub(crate) fn replay_batches_with_offsets(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
+        self.replay_index(false, true)
+    }
+
+    pub(crate) fn replay_for_cold_open(
+        &self,
+    ) -> Result<
+        impl Iterator<Item = Result<(bool, SurfaceCommitBatch), SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
+        Ok(self
+            .replay_index(true, false)?
+            .map(|entry| entry.map(|entry| (entry.committed, entry.batch))))
+    }
+
+    fn replay_index(
+        &self,
+        cold_open: bool,
+        load_tool_history: bool,
+    ) -> Result<
+        impl Iterator<Item = Result<PositionedSurfaceBatch, SurfaceLedgerError>> + '_,
+        SurfaceLedgerError,
+    > {
         use crate::thread_store::SessionRecord;
         let index = self.commit_index.as_ref().map_err(Clone::clone)?;
-        let records = index
+        let mut records = index
             .snapshot
             .as_ref()
             .map(|snapshot| {
@@ -4601,46 +5062,112 @@ impl JsonlSurfaceCommitLedger {
                     .map_err(Self::io_error)
             })
             .transpose()?;
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut previous_cursor_after = None;
-        let mut has_prepared = false;
-        Ok(records.into_iter().flatten().filter_map(move |record| {
+        let records = std::iter::from_fn(move || {
+            let records = records.as_mut()?;
+            let record = records.next()?;
+            Some((record, records.current_line_range().end))
+        });
+        Ok(records.filter_map(move |(record, offset)| {
             let record = match record {
                 Ok(record) => record,
                 Err(error) => return Some(Err(Self::io_error(error))),
             };
-            let SessionRecord::SurfaceCommitPrepared {
-                batch: Some(batch), ..
-            } = record
-            else {
-                return None;
+            let batch = match record {
+                SessionRecord::SurfaceCommitPrepared { batch, .. } => batch,
+                SessionRecord::MalformedSurfacePrepare(_) => None,
+                _ => return None,
             };
-            let batch = match batch.into_live() {
-                Ok(batch) => batch,
-                Err(error) => return Some(Err(error)),
+            // The index already validated every committed record. Leave an
+            // invalid last prepare for the cold owner to remove.
+            let invalid =
+                || (!cold_open).then_some(Err(SurfaceLedgerError::CommitIdentityConflict));
+            let Some(mut stored) = batch else {
+                return invalid();
+            };
+            let tool_history = if load_tool_history {
+                stored.take_external_tool_history()
+            } else {
+                Vec::new()
+            };
+            let Ok(batch) = stored.into_live() else {
+                return invalid();
             };
             let id = SurfaceCommitIndex::commit_id(&batch);
+            let Some(indexed) = index.get(id) else {
+                return invalid();
+            };
             if !seen.insert(id.clone()) {
                 return None;
             }
-            let Some(indexed) = index.get(id) else {
-                return Some(Err(SurfaceLedgerError::CommitIdentityConflict));
-            };
             if batch.cursor_before.thread_id != self.cursor_template.thread_id
                 || previous_cursor_after.as_ref().map_or_else(
                     || batch.cursor_before.incarnation != self.cursor_template.incarnation,
                     |cursor| cursor != &batch.cursor_before,
                 )
+                || indexed.header != SurfaceCommitHeader::from_batch(&batch)
             {
-                return Some(Err(SurfaceLedgerError::CommitIdentityConflict));
+                return if indexed.committed {
+                    Some(Err(SurfaceLedgerError::CommitIdentityConflict))
+                } else {
+                    invalid()
+                };
             }
             previous_cursor_after = Some(batch.cursor_after.clone());
-            if has_prepared || indexed.header != SurfaceCommitHeader::from_batch(&batch) {
-                return Some(Err(SurfaceLedgerError::CommitIdentityConflict));
-            }
-            has_prepared = !indexed.committed;
-            Some(Ok((indexed.committed, batch)))
+            Some(Ok(PositionedSurfaceBatch {
+                committed: indexed.committed,
+                batch,
+                offset,
+                tool_history,
+            }))
         }))
+    }
+
+    /// Returns true if the recheck finds a receipt for this batch.
+    pub(crate) fn drop_prepared_on_cold_open(&mut self) -> Result<bool, SurfaceLedgerError> {
+        let _lock = crate::thread_store::acquire_file_lock(&self.path).map_err(Self::io_error)?;
+        let prepared = self
+            .commit_index
+            .as_mut()
+            .map_err(|error| error.clone())?
+            .prepared
+            .take()
+            .ok_or(SurfaceLedgerError::CommitIdentityConflict)?;
+        // Release the old file before replacing it. Recheck the exact record
+        // and its commit status on the current file under the append lock.
+        self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+        let index = SurfaceCommitIndex::load(&self.path)?;
+        if index.prepared.as_ref() != Some(&prepared) {
+            if index.prepared.is_none()
+                && prepared
+                    .line
+                    .commit_id
+                    .as_ref()
+                    .and_then(|id| index.get(id))
+                    .is_some_and(|entry| entry.committed)
+            {
+                self.commit_index = Ok(index);
+                return Ok(true);
+            }
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        }
+        drop(index);
+        let prepared = prepared.line;
+        crate::thread_store::remove_record_unlocked(&self.path, prepared.bytes)
+            .map_err(Self::io_error)?;
+        self.commit_index = Ok(SurfaceCommitIndex::load(&self.path)?);
+        tracing::warn!(
+            kind = prepared.kind,
+            "Dropped an unfinished surface batch on open"
+        );
+        Ok(false)
+    }
+
+    pub(crate) fn has_prepared_line(&self) -> bool {
+        self.commit_index
+            .as_ref()
+            .is_ok_and(|index| index.prepared.is_some())
     }
 }
 
@@ -4671,6 +5198,10 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         }
         #[cfg(test)]
         if self.take_admission_repair_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_item_removal_append_failure(batch) {
             return Err(SurfaceLedgerError::AppendFailed);
         }
         #[cfg(test)]
@@ -4723,22 +5254,42 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
             }));
         }
         let id = Self::id_string(&commit_id);
-        self.store
-            .append_surface_commit_prepared(
-                &self.path,
-                id,
-                batch.event_count,
-                batch.batch_digest.as_bytes().to_vec(),
-                batch.cursor_before.next_seq.get(),
-                batch.cursor_after.next_seq.get(),
-                durable_revision.get(),
-                StoredSurfaceCommitBatchV1::from_live(batch)?,
-            )
-            .map_err(Self::io_error)?;
+        let mut stored = StoredSurfaceCommitBatchV1::from_live(batch)?;
+        if let Some(history) = &self.prepared_tool_history
+            && history.commit_id == commit_id
+        {
+            stored.add_external_tool_history(&history.results);
+        }
+        if let Err(error) = self.store.append_surface_commit_prepared(
+            &self.path,
+            id,
+            batch.event_count,
+            batch.batch_digest.as_bytes().to_vec(),
+            batch.cursor_before.next_seq.get(),
+            batch.cursor_after.next_seq.get(),
+            durable_revision.get(),
+            stored,
+        ) {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::thread_store::CommitAppendRollbackError>())
+            {
+                // Only a new owner can recover an append with an uncertain tail.
+                self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+                tracing::warn!(%error, "Could not restore the transcript after a failed prepare");
+            }
+            return Err(Self::io_error(error));
+        }
         index.insert_prepared(batch);
         index.snapshot = Some(
             crate::thread_store::SessionRecordSnapshot::open(&self.path).map_err(Self::io_error),
         );
+        #[cfg(test)]
+        if let Some(observers) = PREPARED_BATCH_OBSERVERS.get()
+            && let Some(observer) = observers.lock().unwrap().get(&self.path)
+        {
+            observer(batch);
+        }
         let receipt = DurableBatchReceipt {
             commit_id,
             durable_revision,
@@ -4787,12 +5338,27 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
     }
 
     fn checkpoint(&mut self, receipt: &SurfaceBatchReceipt) -> Result<(), SurfaceLedgerError> {
+        self.checkpoint_write_error = None;
         let SurfaceBatchReceipt::Recorded(receipt) = receipt else {
             return Err(SurfaceLedgerError::CommitIdentityConflict);
         };
-        #[cfg(test)]
-        if self.take_pending_terminal_checkpoint_failure() {
-            return Err(SurfaceLedgerError::CheckpointFailed);
+        if self.lookup_commit(&receipt.commit_id).as_ref()
+            == Some(&SurfaceBatchReceipt::Recorded(receipt.clone()))
+        {
+            return Ok(());
+        }
+        let index = self.commit_index.as_ref().map_err(Clone::clone)?;
+        let Some(indexed) = index.get(&receipt.commit_id) else {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
+        };
+        if !indexed.header.matches_receipt(
+            receipt.event_count,
+            receipt.batch_digest.as_bytes(),
+            receipt.cursor_after.next_seq.get(),
+            receipt.durable_revision.get(),
+        ) || indexed.header.cursor_after != receipt.cursor_after
+        {
+            return Err(SurfaceLedgerError::CommitIdentityConflict);
         }
         #[cfg(test)]
         if self.take_admission_checkpoint_failure() {
@@ -4826,8 +5392,8 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         if self.take_background_approval_resume_checkpoint_failure() {
             return Err(SurfaceLedgerError::CheckpointFailed);
         }
-        self.store
-            .append_surface_commit_committed(
+        let write_checkpoint = || {
+            self.store.append_surface_commit_committed(
                 &self.path,
                 Self::id_string(&receipt.commit_id),
                 receipt.event_count,
@@ -4835,21 +5401,31 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
                 receipt.cursor_after.next_seq.get(),
                 receipt.durable_revision.get(),
             )
-            .map_err(|_| SurfaceLedgerError::CheckpointFailed)?;
-        let index = self
-            .commit_index
-            .as_mut()
-            .map_err(|_| SurfaceLedgerError::CheckpointFailed)?;
-        let Some(indexed) = index.get_mut(&receipt.commit_id) else {
-            return Err(SurfaceLedgerError::CommitIdentityConflict);
         };
-        if indexed.header.batch_digest != receipt.batch_digest
-            || indexed.header.event_count != receipt.event_count
-            || indexed.header.cursor_after != receipt.cursor_after
-        {
-            return Err(SurfaceLedgerError::CommitIdentityConflict);
-        }
+        #[cfg(test)]
+        let result = if self.take_pending_terminal_checkpoint_failure() {
+            Err(std::io::Error::other("injected checkpoint write failure"))
+        } else {
+            write_checkpoint()
+        };
+        #[cfg(not(test))]
+        let result = write_checkpoint();
+        result.map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<crate::thread_store::CommitAppendRollbackError>())
+            {
+                self.commit_index = Err(SurfaceLedgerError::AppendFailed);
+            }
+            self.checkpoint_write_error = Some(error);
+            SurfaceLedgerError::CheckpointFailed
+        })?;
+        let index = self.commit_index.as_mut().expect("validated commit index");
+        let indexed = index
+            .get_mut(&receipt.commit_id)
+            .expect("validated receipt");
         indexed.committed = true;
+        index.prepared = None;
         index.snapshot = Some(
             crate::thread_store::SessionRecordSnapshot::open(&self.path).map_err(Self::io_error),
         );
@@ -5224,4 +5800,95 @@ fn lease_paths_match(lock_path: &Path, epoch_path: &Path) -> bool {
         && epoch_path
             .extension()
             .is_some_and(|extension| extension == "epoch")
+}
+
+#[cfg(test)]
+mod interaction_request_tests {
+    use super::*;
+
+    /// The ledger leaves the changed-tool flag out when false, so a request
+    /// recorded before the flag existed reads back the same, and keeps it
+    /// when true.
+    #[test]
+    fn a_recorded_request_keeps_the_changed_mcp_definition_flag_only_when_set() {
+        let plain = crate::runtime_host::test_support::computer_approval_view("fixture").request;
+        let mut flagged = plain.clone();
+        let SurfaceInteractionRequest::ToolApproval {
+            mcp_definition_changed,
+            ..
+        } = &mut flagged
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        *mcp_definition_changed = true;
+        for (request, changed) in [(plain, false), (flagged, true)] {
+            let stored =
+                serde_json::to_value(StoredInteractionRequestV1::from_live(&request).unwrap())
+                    .unwrap();
+            assert_eq!(
+                stored["ToolApproval"]
+                    .get("mcp_definition_changed")
+                    .is_some(),
+                changed
+            );
+            let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
+            assert!(read.into_live() == request);
+        }
+    }
+
+    /// A parked card names the changed definition it showed and what
+    /// changed, so that its approval confirms that one after a restart too;
+    /// a card without them is recorded as before.
+    #[test]
+    fn a_recorded_background_approval_keeps_the_definition_it_showed() {
+        let SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } = crate::runtime_host::test_support::computer_approval_view("fixture").request
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        let parked = |digest: Option<&str>| SurfaceInteractionRequest::BackgroundApproval {
+            task: SurfaceTaskFence {
+                task_id: crate::runtime_surface::SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: crate::runtime_surface::TaskRevision::try_new(1).unwrap(),
+                background_owner: None,
+            },
+            tool: tool.clone(),
+            authority: authority.clone(),
+            mcp_definition_changed: digest.is_some(),
+            mcp_definition_digest: digest.map(|digest| NonEmptyText::try_new(digest).unwrap()),
+            mcp_definition_change: digest
+                .map(|_| DisplayText::new("Changed since 2026-12-21: description.")),
+        };
+        for request in [parked(None), parked(Some("digest-of-the-change"))] {
+            let stored =
+                serde_json::to_value(StoredInteractionRequestV1::from_live(&request).unwrap())
+                    .unwrap();
+            let SurfaceInteractionRequest::BackgroundApproval {
+                mcp_definition_digest,
+                mcp_definition_change,
+                ..
+            } = &request
+            else {
+                unreachable!("a parked card");
+            };
+            assert_eq!(
+                stored["BackgroundApproval"].get("mcp_definition_digest"),
+                mcp_definition_digest
+                    .as_ref()
+                    .map(|digest| serde_json::json!(digest.as_str()))
+                    .as_ref()
+            );
+            assert_eq!(
+                stored["BackgroundApproval"].get("mcp_definition_change"),
+                mcp_definition_change
+                    .as_ref()
+                    .map(|note| serde_json::json!(note.as_str()))
+                    .as_ref(),
+                "what the card showed is recorded, and left out when absent"
+            );
+            let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
+            assert!(read.into_live() == request);
+        }
+    }
 }

@@ -127,6 +127,20 @@ pub struct PendingToolCallSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub arguments: String,
+    /// The runtime said, when it parked the call, that it is to an MCP tool
+    /// whose definition changed since the person last confirmed it: only
+    /// the person may answer it. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_definition_changed: bool,
+    /// What changed in that definition, as the card shows it, such as
+    /// `Changed since 2026-12-21: description.`. Left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_definition_change: Option<String>,
+    /// The digest of the changed definition that note is about: a card
+    /// that shows the note gives it back when the person allows the call,
+    /// which confirms that definition. Left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_definition_digest: Option<String>,
 }
 
 /// A compact, user-visible activity sample retained for delegated agents.

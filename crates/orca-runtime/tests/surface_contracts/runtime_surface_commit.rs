@@ -94,6 +94,7 @@ fn snapshot() -> SurfaceSnapshot {
         operation_history: Vec::new(),
         items: Vec::new(),
         transcript_positions: Default::default(),
+        background_reply_items: Default::default(),
         assistant_streams: Vec::new(),
         tools: Vec::new(),
         plan: SurfacePlanSnapshot {
@@ -2393,7 +2394,12 @@ fn post_materialization_recovery_matches_all_fifteen_manifest_rows() {
             ColdOwnerTakeover,
             FinalizeRequested,
         ),
-        (Reserved, Replayable, ColdOwnerTakeover, StopAndSuspend),
+        (
+            Reserved,
+            Replayable,
+            ColdOwnerTakeover,
+            StopAndFinalizeRecoveryAbort,
+        ),
         (
             Reserved,
             NonReplayableCurrent,

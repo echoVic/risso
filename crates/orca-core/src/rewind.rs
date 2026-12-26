@@ -98,6 +98,11 @@ pub struct RewindCheckpointView {
     /// Human-readable reasons for unavailable modes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable_reasons: Vec<String>,
+    /// The conversation was compacted after this message, so the summarize
+    /// modes are unavailable: a summary there would lose what came after
+    /// the compaction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_compaction: bool,
 }
 
 /// Aggregate file statistics for a rewind plan or apply.
@@ -118,7 +123,7 @@ pub struct RewindSkip {
 /// A non-fatal condition the user should see before confirming.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RewindWarning {
-    /// `untracked_change`, `root_mismatch`, `blob_missing`, `pending_journal`,
+    /// `untracked_change`, `root_mismatch`, `missing_blob`, `pending_journal`,
     /// `snapshot_evicted`, `untracked_roots`, ...
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -205,6 +210,9 @@ pub struct RewindOutcome {
     /// Original prompt text of the target user message, when the conversation
     /// was (or would be) rewound.
     pub prompt: Option<String>,
+    /// The person typed none of `prompt`, such as an MCP prompt they ran: it
+    /// comes back whole, and sent again, nothing in it invokes a skill.
+    pub prompt_untyped: bool,
     /// Zero-based index among the rewindable user messages, used by the TUI to
     /// truncate its rendered view without matching message text.
     pub user_ordinal: u32,
