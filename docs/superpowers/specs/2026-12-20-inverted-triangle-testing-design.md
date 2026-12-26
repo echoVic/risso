@@ -9,7 +9,10 @@
   the author" included. Amended the same day while planning the pilot: the
   pilot's case list passed 60 cases and was split in two (blocks 0 and 1, so
   later blocks moved down by one), and two facts about timeouts and retries
-  were corrected after reading the code
+  were corrected after reading the code. Amended on 2026-12-27 after the
+  pilot, from its report (`docs/testing/pilot-report.md`): measured numbers
+  replace the guesses, and the rules gained what the pilot learned. Each
+  changed passage carries that date
 - Baseline: `main` at `64bcaed3` (v0.6.3)
 - Evidence: counts taken from the baseline with scripts (test attributes per
   directory), a reading of the CI workflows, `.config/nextest.toml`,
@@ -215,10 +218,12 @@ speaks the real wire protocol:
 - **The model**: a scripted DeepSeek server on `127.0.0.1`. A test gives it
   the replies to play (reasoning, text, tool calls, usage) and the faults to
   inject (429, 5xx, a cut stream, a dropped connection, a slow reply). The
-  binary runs with `--provider deepseek` and its base URL pointed at the
-  fake, so the real request building, streaming and retry code runs. The
-  fake records every request. A test fails if the binary asks for more
-  replies than the script holds or leaves replies unplayed.
+  binary runs with its default provider, as people run it, and `--base-url`
+  pointed at the fake, so the real request building, streaming and retry
+  code runs (2026-12-27: tests never pass `--provider`, because the default
+  must be DeepSeek). The fake records every request. A test fails if the
+  binary asks for more replies than the script holds or leaves replies
+  unplayed.
 - **Web search, fetch and OCR backends**: local fake HTTP servers.
 - **MCP servers**: local fixture servers.
 
@@ -238,9 +243,17 @@ tests.
   the ID, so a failing run names the case.
 - The unit section lists subjects, not single tests: the module, the logic
   it covers and why it is pure logic or an unreachable fault.
-- A list holds at most about 60 cases. A block that needs more is split.
+- A list holds at most about 60 rows, every layer counted. The pilot's lists
+  came to just over 50 rows each; plan a list at about 50, so the cases the
+  break-it check and later work add still fit (2026-12-27). A block that
+  needs more is split.
 - A check fails when a case has no test or a test in the two new binaries
-  has no case. The list cannot drift from the tests.
+  has no case. The list cannot drift from the tests. Each binary checks its
+  own layer against the tests it was compiled with, on the machine that runs
+  it (2026-12-27). So a `cfg` gate that removes a test on one platform only
+  is noticed only by a run on that platform, and a test that skips itself at
+  run time cannot be seen: a test never returns early to skip, and a
+  platform limit is a `cfg` gate with a note in its row.
 - **The owner approves a block's list before its tests are written.** This is
   where "is it testing the core" and "are the cases sound" get answered.
 
@@ -252,8 +265,12 @@ Cases for a block come from five sources, in this order:
    `docs/harness-contract.md` gives the normal paths.
 2. **What goes wrong for the person**: cancel, error, timeout, denial, crash
    and restart, for each normal path where it applies.
-3. **Edges**: sizes and limits, paths with spaces and symlinks, platform
-   differences.
+3. **Edges**: sizes and limits, each at its exact value and one past it;
+   every exit code the contract lists; a claim that nothing happened (no
+   writes, no change), checked after a failed attempt too; each output
+   format a promise covers (JSONL and text); paths with spaces and symlinks;
+   platform differences. (2026-12-27: the four additions are the four kinds
+   of case the pilot's break-it check found missing.)
 4. **History**: every bug in this block that reached a release (issues and
    release notes) becomes a case.
 5. **The old tests**: the block's existing tests are read for behaviours
@@ -302,13 +319,26 @@ after the new tests exist and before any old test is deleted.
    E2E case, an interface case, or a named unit subject. An uncaught breakage
    means a missing case: the case is added to the list (the owner sees the
    change) and the check reruns for it. A breakage only the old tests caught
-   is a gap to close the same way.
+   is a gap to close the same way. When two blocks are flipped together, a
+   case in either list counts. A breakage of behaviour another block owns is
+   recorded as outside the block; it passes when a test that stays catches
+   it, and that block turns it into a case when it is flipped (2026-12-27).
 5. **How much rests on the unit layer is shown.** If more than about a
    quarter of a block's breakages are caught only by unit subjects, the
    block's report says so, and the owner decides whether a fixed duration
    should become configurable or the block's cases need another look.
 6. The table is saved as `docs/testing/cases/<nn>-<block>.break-it.md`. The
    breakages themselves are not committed.
+7. What the pilot learned about running the check (2026-12-27). It applied
+   the breakages with a shell runner and sorted the results with a Python
+   classifier, both kept outside the repository; block 2 decides whether
+   they move under `scripts/`. One breakage took about two minutes of
+   machine time (a build and four suites). The runner patched the shared
+   worktree instead of a scratch one; no commit was contaminated, but
+   later blocks keep to step 2. A breakage the agent cannot write is
+   recorded as not tried, and its case as not yet shown red: the pilot's
+   attempt at #114 was stopped by a safety check, so TURN-E-010 has never
+   gone red. Breakages about security may need a person to write them.
 
 ### Deleting old tests
 
@@ -323,7 +353,11 @@ After the break-it check passes:
   modules and root test files. Tests in files shared by several blocks (for
   example `runtime_host_tests.rs`) are assigned by what they test and
   recorded in a mapping the plan produces. A test no block claims stays until
-  the final sweep.
+  the final sweep. The mapping is refreshed just before deletion, so tests
+  added to the block's files after the plan was written are claimed too
+  (2026-12-27: the pilot's mapping predates the tests v0.6.5 to v0.6.7
+  added, except the two #230 contract tests; those stay until the final
+  sweep).
 - Old root test files (`cli_contracts`, `runtime_contracts`,
   `workflow_contracts`, `session_server_contract`, `subagent_contract`,
   `subagent_recovery_contract`, `workflow_cli_contract`,
@@ -373,6 +407,12 @@ Running a layer is one command: `cargo nextest run --test e2e` or
   header from the fake model), the fake sets it short. If neither, the
   behaviour is a unit subject with time injected and is listed as such; a
   narrow seam for time may be added to product code for it.
+- **Time only as a lower bound.** A test asserts that a measured gap is at
+  least some duration, or checks a value the product reports; it never
+  asserts that something finished within a duration. The harness's generous
+  limit, which only catches hangs, is not such an assertion (2026-12-27: a
+  review in the pilot found a hidden upper bound, which fails a correct
+  product on a slow machine).
 - **A case skipped on a platform says so** in the case list.
 
 ### While blocks are still unflipped
@@ -401,7 +441,11 @@ that the old tests stop growing. From the day the pilot lands:
   block's turn.
 
 The pilot builds no CI check for these rules beyond the case-to-test check;
-review carries them. The pilot's report says whether a check is needed.
+review carries them. The pilot's report says whether a check is needed. Its
+answer (2026-12-27): not yet. The rules start when the pilot merges, so the
+pilot could not watch them work. Block 2's report counts the tests added
+outside the case lists in blocks 0 and 1 since the merge; if there are any,
+a check is added.
 
 ### Checks outside the triangle
 
@@ -485,8 +529,9 @@ Block 14 was added when the pilot's case lists were reviewed: no block owned
 the cost estimate, and its tests (`tests/cli_contracts/pricing_contract.rs`)
 sit in the pilot's files. They stay until block 14.
 
-A block larger than 60 cases is split when its list is written. The TUI is
-the next likely one.
+A block larger than about 60 rows is split when its list is written; an
+area as large as the pilot's comes to about 100 rows, two lists
+(2026-12-27). The TUI is the next likely one.
 
 ## The pilot: "a task runs to the end" and "talking to the model service"
 
@@ -552,7 +597,12 @@ behaviour of blocks 0 and 1: 60 stay as the unit subjects the case lists
 name and 157 are deleted. The other 150 sit in the same files but belong to
 later blocks and stay where they are. The plan carries the row-by-row
 inventory and the fate of each test. `crates/orca-provider/src/context.rs` and `context_tests.rs`
-(142 more tests) are about context management and belong to block 5.
+(142 more tests) are about context management and belong to block 5. Two
+tests main added for #230 during the pilot
+(`tests/cli_contracts/exec_text_tool_call_contract.rs`) joined the delete
+list on 2026-12-21, making 159 rows. The deletion removed 158 tests, 2 files
+and 5,344 lines; the 159th, `jitter_value_is_in_range`, had already given
+way to the jitter tests MODEL-U-002 keeps (2026-12-27).
 
 **What the pilot delivers.**
 
@@ -585,7 +635,31 @@ inventory and the fate of each test. `crates/orca-provider/src/context.rs` and `
 
 **After the pilot** the owner reads the report. Its numbers replace the
 guesses in this design (run time per case, cases per block, how many old
-tests a block removes), and this document is amended before block 1 starts.
+tests a block removes), and this document is amended before block 2 starts
+(2026-12-27: the block numbers moved down by one when the pilot was split).
+
+**Measured by the pilot** (2026-12-27; details in
+`docs/testing/pilot-report.md`):
+
+- **Cases per block**: just over 50 rows each, about 40 to 50 of them E2E
+  and interface cases with one test each; the counts by layer are in the
+  report. An area as large as the pilot's needed two blocks.
+- **Run time per test**: about one second of test time per test on the CI
+  runners, about 1 to 1.6 seconds per E2E test and 0.6 to 1 second per
+  interface test: 89 to 137 seconds summed for the tests the pilot had then
+  (109 on Linux and macOS, 105 on Windows, which lacks the four Unix-only
+  ones); 30 seconds of wall time on the macOS runner, about 15.5 seconds
+  for the final 113 tests on a developer's Mac. If later blocks are like
+  these, all blocks together come to about 700 tests and ten to fifteen
+  minutes of summed test time per platform.
+- **Old tests per block**: the pilot claimed 219 old tests, kept 60 as unit
+  subjects and deleted 158 (one more had already been replaced by new unit
+  tests): under 2% of the repository's tests. Most old tests sit in blocks
+  still to come; `orca-tui` alone has about 2,700 unit tests.
+- **Break-it**: 47 breakages. The 44 inside the two blocks were all caught
+  by cases (by unit subjects alone: 1 of 23 and 3 of 24); the blocks' old
+  tests caught 27 of the 47. The check found 4 missing cases, all in
+  block 0.
 
 ## Facts the plan must confirm first
 

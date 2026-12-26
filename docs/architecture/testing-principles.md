@@ -1,72 +1,131 @@
-# Risso Testing Architecture and Principles
+# Risso Testing Principles
 
-This document establishes the binding engineering standards for tests, contract validators, and CI gates across Risso. It exists to keep verification fast, deterministic, and non-redundant as the codebase scales.
+Risso's tests form an inverted triangle: end-to-end (E2E) tests widest,
+interface tests in the middle, unit tests narrowest. These rules bind every
+new test. The reasons and the procedure for flipping a block are in the
+[design](../superpowers/specs/2026-12-20-inverted-triangle-testing-design.md),
+the cases in [`docs/testing/cases/`](../testing/cases/), the numbers in the
+[pilot report](../testing/pilot-report.md).
 
-## Measured Baseline (2026-12-12)
+## Layers
 
-| Dimension | Baseline Measurement |
-|---|---|
-| Rust source vs. test LOC | 837,851 Rust LOC total; 440,315 test LOC (**52.6%**), plus 26,558 LOC of JS/Python/Shell tests & validators |
-| Integration test binaries | **83** separate binaries (`tests/` 38 + `crates/*/tests/` 45, ~99K LOC); **32** have < 250 LOC (smallest: 16 LOC / 1 test) |
-| Local debug artifact footprint | `target/` **42 GB** (`target/debug/deps/` **21 GB**) |
-| Single-job CI wall-clock time | Linux **45.9 min** (`linux-full`), Windows x64 **74.4 min**, Windows ARM64 **71.6 min** |
-| Static validator self-test | `test-validate-runtime-surface-contract.mjs` re-scans the full repo 78× (**250–317 s** per CI job, ~120 s locally) |
-| Nextest serialization patches | **27** single-test/binary `threads-required = 2` overrides in `.config/nextest.toml`, plus whole-crate `ci-serial` for `orca-tui` (2,708 tests) |
-| Monolithic inline test files | `runtime_host.rs` (54,009 LOC: 26K prod / 27.8K test), `ui.rs` (17,621 LOC), `renderer_input_router.rs` (9,214 LOC), `hosted_child.rs` (10,386 LOC), `acp/supervisor.rs` (7,775 LOC) |
+- **E2E: a person's task**, from what they do (a prompt, a key, a client
+  request) to what they get (the files, the answer, the exit status, the
+  screen), failures they live through included.
+- **Interface: a written contract** with a party that programs against
+  Risso: CLI flags, exit codes and JSONL events
+  ([harness contract](../harness-contract.md)), protocol messages, tool
+  schemas, DeepSeek requests and responses, files older versions wrote.
+- **Unit: pure logic** (parsers, state machines, arithmetic, rendering),
+  faults nothing outside can trigger, and durations too long to wait out.
+  No process, no network, no real clock.
+- **Live checks** above the triangle: the real-API scripts and evals run
+  before a release cover the model's judgment.
+- In a block, E2E cases outnumber interface cases, which outnumber unit
+  subjects, unless its list says why not.
 
----
+## Real on this machine, fake across the network
 
-## Seven Binding Testing Principles
+- Tests run the real `risso` binary with real files, commands, sandbox and
+  session store, through `risso exec`, the TUI, or an app-server or ACP
+  client.
+- Everything across the network is a local fake speaking the real wire
+  (not the in-product `mock` or `deepseek-fixture` providers). The model is
+  a scripted DeepSeek server on `127.0.0.1` that also plays faults; the
+  binary runs with its default provider and `--base-url` pointed at it.
+- A test asserts only what a person or client can observe (events,
+  messages, exit codes, output, workspace files, the screen, the fake's
+  requests), never the session store, logs or test home; saved state is
+  checked by resuming through the product.
 
-### 1. Test Pyramid Discipline
-- **Unit & in-process tests own logic**: State machines, parsers, projections, config migrations, and error matrices belong in fast, zero-I/O unit or in-process tests.
-- **Black-box binary & PTY tests own wiring**: `CARGO_BIN_EXE_*` subprocess tests and PTY tests exist strictly to prove process startup, signal/process-tree reaping, stdio/IPC framing, terminal rendering/raw-mode behavior, and cross-process crash/restart recovery.
-- **No multi-layer combinatorial duplication**: Never test the same decision matrix exhaustively at unit, crate integration, CLI subprocess, and static-validator layers simultaneously.
+## Case lists and IDs
 
-### 2. Grouped Integration Test Binaries
-- **Domain-grouped entrypoints**: Integration tests must be organized into domain-grouped binaries (`tests/<domain>/main.rs` + submodules) sharing `tests/common` / `crates/<crate>/tests/common` fixtures rather than dozens of one-off `tests/*.rs` files.
-- **Reserve standalone binaries for OS-process isolation**: A standalone 1-test or 2-test integration binary is justified only when testing process-global state that cannot coexist with other tests in the same process (e.g., process-wide TLS configuration or environment mutation on startup).
-- **Consolidate fixtures**: Shared helpers (`test_config`, home/cwd guards, scripted executors, mock servers) belong in a shared test-support module, not copy-pasted across binaries.
+- Each block has one list, `docs/testing/cases/<nn>-<block>.md`, in Chinese
+  a user would understand: at most about 60 rows, every layer counted, or
+  the block is split.
+- A row has an ID such as `TURN-E-003` (block, layer `E`, `I`, `U` or `L`,
+  number; never reused), one sentence of scenario and expected result, the
+  entry point and the source (a promise, or a past bug's issue).
+- Each E case has exactly one test in `tests/e2e` and each I case one in
+  `tests/interface`, named with the ID in snake case (`turn_e_003_…`); every
+  other test there is a `harness_` self-test. A `U` row names a subject (the
+  module, the logic, why it stays a unit), not a test.
+- A `阻塞 #N` row's test is `#[ignore = "blocked: #N"]`. A `待定` row fails
+  the case-list check, so the owner decides it, or drops the case, before
+  the pull request merges.
+- A platform limit is noted in the row (`仅 Unix`, `仅 Windows`) and made
+  with a `cfg` gate covering everything only that test uses, never by
+  returning early, which the check cannot see.
 
-### 3. Deterministic Time & Injectable Budgets
-- **Never wait on production timeouts in tests**: Tests must not sleep or block for real production grace periods (e.g., 30 s shutdown grace) or full production iteration caps (e.g., 20 sequential unattended turns).
-- **Inject clocks, budgets, and thresholds**: Production code exposes narrow test-only or `#[doc(hidden)]` hooks for time/grace/count limits so tests verify exact state transitions in milliseconds, alongside a fast constant/unit assertion covering the production default.
+## Designing cases
 
-### 4. Targeted Isolation Over Blanket Serialization
-- **Parallel by default**: Pure unit suites must run concurrently. Never lock an entire crate's unit suite (such as `orca-tui`'s 2,700+ unit tests, >80% of which finish in <100 ms) into single-threaded execution because of a few process-spawning or git-creating tests.
-- **Isolate only the actual contenders**: When a test mutates process-global state or spawns heavy subprocesses/git fixtures, isolate that specific module or binary in `.config/nextest.toml` using `threads-required = 2` or `test-groups`.
+Cases come from five sources, in this order:
 
-### 5. Run Every Test Once per CI Gate
-- **Zero duplicate reruns**: Never rerun a binary serially at the end of a workflow after `cargo nextest run` already executed it; encode serial scheduling directly in `.config/nextest.toml`.
-- **Fail-closed inventory without double execution**: Required platform smoke/behavior test names are verified to exist via fast `cargo nextest list` inventory checks (or single pass), and executed once inside the full suite.
-- **Parallelize independent CI legs**: Split multi-minute platform workflows into independent parallel jobs rather than running everything in a single 45–75 minute job.
+1. **Promises** in the README and the harness contract.
+2. **What goes wrong**: cancel, error, timeout, denial, crash, restart.
+3. **Edges**: each limit at its exact value and one past it; every exit code
+   the contract lists; a claim that nothing happened ("no writes"), checked
+   after a failed attempt too; each output format a promise covers; paths
+   with spaces and symlinks; platform differences.
+4. **History**: every released bug in the block, naming its issue.
+5. **The old tests**: behaviour worth keeping that the others missed.
 
-### 6. Compiler Boundaries Over Regex Scanners (and Memoized Validators)
-- **Prefer Rust's type system**: Enforce module encapsulation, sealed constructor/authority invariants, and visibility rules via Rust privacy (`pub(crate)`, private modules, `#[doc(hidden)]`, `compile_fail` doctests) whenever possible instead of regex-parsing `.rs` files in external scripts.
-- **Memoize static validators**: Where external source/manifest validators are retained, cache unchanged repository file lists and per-file analysis keyed by exact file content so validator self-tests run in seconds rather than minutes.
+A reviewer who did not write the list checks it against sources 1 and 4;
+the owner approves a block's full list before its tests are written.
 
-### 7. Cross-Platform Symmetry
-- **Gate `#[cfg(...)]` symmetrically**: Every `#[cfg(unix)]`, `#[cfg(windows)]`, or `#[cfg(target_os = "...")]` function or test must also gate its exclusive `use` imports, constants, and helper functions.
-- **Scope dependencies accurately**: Platform-only crates belong under `[target.'cfg(...)'.dependencies]` or `[target.'cfg(...)'.dev-dependencies]`, and test-only crates under `[dev-dependencies]`, keeping Linux, macOS, and Windows builds zero-warning under `cargo check` and `cargo::unused_dependencies`.
+## When a new case fails
 
----
+A case states the promise, not today's behaviour; a test is never bent to
+match the product.
 
-## Phased Optimization Roadmap and Target Budgets
+- Nothing promises the behaviour: the owner decides it or drops the case.
+- The product is wrong: fix it in the same pull request, in its own commit,
+  with a line in `docs/releases/unreleased.md` and an entry under "Product
+  changes".
+- The fix is too large: open an issue and mark the row `阻塞 #N`.
+- The test fails now and then: a product race or an isolation hole. Fix the
+  cause, or remove the test with its case.
 
-| Phase | Scope | Target Outcome |
-|---|---|---|
-| **P0 — Immediate Wins** | Memoize `validate-runtime-surface-contract.mjs` scans; inject bounded timings into top wall-clock slow tests (`computer-use` shutdown, `alarm_firing`, `subagent_recovery`); remove duplicate CI reruns and unlock fast `orca-tui` unit-test parallelism | Validator self-test **< 10 s** (from 4–5 min); Top slow tests cut by **> 3 min**; Linux & Windows CI stop running duplicate passes |
-| **P1 — Structural Slimming** | Merge 83 integration binaries into ~10–15 domain-grouped binaries with shared fixtures; shard Linux & Windows CI into parallel jobs | ~65–70 fewer heavy binary links; smaller `target/`; PR CI wall-clock **< 15–20 min** |
-| **P2 — Long-Term Maintainability** | Extract monolithic inline `mod tests` out of oversized source files (`runtime_host.rs`, `ui.rs`, `renderer_input_router.rs`, `hosted_child.rs`, `acp/supervisor.rs`, `server.rs`, `orca-tools/src/registry.rs`); trim redundant cross-layer black-box tests; migrate Rust-expressible checks out of JS scanners | Faster incremental `cargo check`/`test` edits; single-responsibility source files; minimal static-scanner maintenance |
+## Flipping a block
 
----
+- **Break-it check.** Before old tests go, a fresh agent that has not seen
+  the new tests writes 15 to 25 realistic breakages, each applied alone in
+  its own worktree. Each must be caught by a case of the block or of a block
+  flipped with it; one caught by nothing, or only by old tests, gets a new
+  case, which the owner sees. A breakage of another block's behaviour passes
+  only if a test that stays catches it. One the agent cannot write is
+  recorded as not tried. If more than about a quarter are caught only by
+  unit subjects, the report says so. The record goes in
+  `docs/testing/cases/<nn>-<block>.break-it.md`.
+- **Deleting.** After refreshing the mapping of old tests to blocks, delete
+  the block's old tests except its named unit subjects, with everything only
+  they used, in one commit; unclaimed tests stay until the final sweep.
 
-## Completed Optimization Results (P0–P2)
+## Trust rules
 
-| Dimension | Baseline | After P0–P2 |
-|---|---|---|
-| Static contract validator self-test (`test-validate-runtime-surface-contract.mjs`) | ~120 s local (250–317 s CI) | **~6.2 s** local via content-keyed memoization (`validate-runtime-surface-contract.mjs`: **~1.4 s**) |
-| Top slow wall-clock tests | `computer-use` drop **37.1 s**; 2 `alarm_firing` limit tests **82.1 s**; `subagent_recovery` **103.1 s** CPU | **0.19 s** (`computer-use` drop); **26.8 s** (all 18 `alarm_firing` tests); **48.8 s** (`subagent_recovery`) |
-| Integration test binaries | **83** separate binaries | **27** domain-grouped binaries (**-56 binaries / -67%**) with shared fixtures (`parse_jsonl`, `test_home_guard`, `tests/support/`) |
-| CI execution & sharding | Duplicate TUI gate, trailing serial reruns, 18 duplicate Windows filter runs, single-job serial walls (45.9 / 74.4 / 71.6 min) | Single pass per gate via `.config/nextest.toml`, fail-closed `nextest list` inventory checks, concurrent `orca-tui` unit suite, Linux 3-way (`linux-full`) & Windows 2-way (`native-x64` / `native-arm64`) parallel shards |
-| Monolithic inline `#[cfg(test)]` files | Top 12 source files held ~92K inline test LOC (e.g. `runtime_host.rs` 54,009 LOC, `ui.rs` 17,621 LOC) | **92,091 LOC** extracted into sibling `*_tests.rs` / `tests.rs` modules (0 tests changed across all 9,074 nextest cases), plus memoized `git --version` probe in `console::review` |
+- **No retries.** The `e2e` and `interface` binaries run with `--retries 0`
+  everywhere.
+- **No overrides.** A new test never gets a `.config/nextest.toml` entry;
+  its isolation is fixed instead.
+- **No sleeps.** Wait for an event, a screen or an exit, under a generous
+  limit that fails with the transcript; a pause the scripted model plays is
+  not a sleep.
+- **No long waits.** Never wait out a product timeout over about two
+  seconds: set a configurable duration short, let the fake send a short
+  `Retry-After`, or make it a unit subject with time injected.
+- **Time only as a lower bound.** Assert that a measured gap is at least
+  some duration, or check a value the product reports; never that something
+  finished within a duration (the generous limit only catches hangs).
+- **Isolation.** Every test builds its own environment and scripted model,
+  so any two tests can run at once.
+
+## New work in any block
+
+- New behaviour and bug fixes start as a case in their block's list, then
+  get their test.
+- A block without a list gets its file with its first case; the owner
+  approves the full list when the block is flipped. List changes ride in the
+  pull request that needs them, under "Case list changes".
+- Where the harness cannot express a case yet, write the test the old way
+  and say so in the pull request.
+- In a flipped block, no test is added outside its list.
