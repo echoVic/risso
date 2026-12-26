@@ -1694,44 +1694,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Default)]
-    struct RecordingProviderStepIngress {
-        batches: Mutex<Vec<Vec<ProviderStep>>>,
-    }
-
-    impl crate::runtime_surface::RuntimeProviderResponseIngress for RecordingProviderStepIngress {
-        fn commit_response(&self, _response: &mut RuntimeModelResponse) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn commit_provider_step(
-            &self,
-            _identity: &ModelResponseIdentity,
-            _step: &ProviderStep,
-        ) -> io::Result<()> {
-            panic!("provider step batcher must use the batch ingress")
-        }
-
-        fn commit_provider_steps(
-            &self,
-            _identity: &ModelResponseIdentity,
-            steps: &[ProviderStep],
-        ) -> io::Result<()> {
-            self.batches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(steps.to_vec());
-            Ok(())
-        }
-
-        fn commit_tool_results(
-            &self,
-            _results: &[orca_core::tool_types::ToolResult],
-        ) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn runtime_response(response: ProviderResponse) -> RuntimeModelResponse {
         RuntimeModelResponse::new(response, orca_core::thread_identity::TurnId::new())
     }
