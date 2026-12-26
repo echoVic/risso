@@ -1812,6 +1812,11 @@ mod tests {
         assert_eq!(response_header_timeout(), Duration::from_secs(120));
     }
 
+    #[test]
+    fn retryable_errors_wait_250_milliseconds_for_their_body() {
+        assert_eq!(TRANSIENT_ERROR_BODY_TIMEOUT, Duration::from_millis(250));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn streaming_retry_backoff_stops_when_cancelled() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind retry endpoint");

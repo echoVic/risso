@@ -1224,6 +1224,50 @@ fn turn_e_035_a_command_no_one_can_approve_is_denied_with_exit_3() {
     assert_eq!(requests.len(), 1, "{requests:#?}");
 }
 
+#[test]
+fn turn_e_036_an_answer_that_quotes_tool_markup_stays_an_answer() {
+    // The answer opens with the block TURN-E-017's model writes in place of a
+    // call, so the product holds the text back until it can tell; the
+    // sentences after the block make the reply an answer about the markup.
+    let reply = format!(
+        "{TOOL_CALL_AS_TEXT}\n\nThat block is a tool call written as text, the way DeepSeek \
+         writes one when it does not send a real call. Nothing runs it."
+    );
+    // In pieces of a few characters, as DeepSeek streams a reply.
+    let characters: Vec<char> = reply.chars().collect();
+    let stream = characters
+        .chunks(16)
+        .fold(Stream::new(), |stream, piece| {
+            stream.text(&piece.iter().collect::<String>())
+        })
+        .finish("stop")
+        .usage(100, 10, 0)
+        .done();
+    let env = TestEnv::new();
+    // The run's one reply: a run that took the answer for a call written as
+    // text would ask the model again and find no reply.
+    let model = ScriptedModel::start([stream.into()]);
+
+    let run = env
+        .exec(&model)
+        .prompt("How does DeepSeek write a tool call as text?")
+        .run();
+
+    run.expect(0, "success");
+    assert_eq!(run.message_text(), reply);
+    assert!(
+        run.events_of("tool.call.requested").is_empty(),
+        "the quoted call was requested: {:#?}",
+        run.events_of("tool.call.requested")
+    );
+    assert!(
+        !env.exists("out.txt"),
+        "the quoted call ran: out.txt exists"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
 /// The TUI on `model`, past the review of its new workspace. Automatic memory
 /// is off: after each turn it sends the turn to the model from a worker of its
 /// own, and that request would take the next scripted reply, in a race with

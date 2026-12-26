@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::risso::{ExecRun, TEST_KEY, TestEnv, parse_events};
+use crate::risso::{ExecRun, TEST_KEY, TestEnv, is_scrubbed, parse_events};
 use crate::scripted_model::{Reply, ScriptedModel, Stream, answer};
 
 /// How long one exchange, or `finish()`, may take before the test fails
@@ -324,6 +324,41 @@ fn env_key(name: impl AsRef<OsStr>) -> String {
         name.to_ascii_uppercase()
     } else {
         name.into_owned()
+    }
+}
+
+#[test]
+fn harness_scrub_covers_each_prefix_proxy_and_the_search_key_in_any_case() {
+    // A fixed list: `harness_runs_ignore_the_callers_risso_environment` checks
+    // only the variables this process happens to have, and CI sets none.
+    for name in [
+        "RISSO_HOME",
+        "risso_api_key",
+        "ORCA_HOME",
+        "Orca_Model",
+        "DEEPSEEK_API_KEY",
+        "deepseek_base_url",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "BRAVE_SEARCH_API_KEY",
+        "brave_search_api_key",
+    ] {
+        assert!(
+            is_scrubbed(OsStr::new(name)),
+            "the caller's {name} would reach a run"
+        );
+    }
+    for name in ["PATH", "HOME"] {
+        assert!(
+            !is_scrubbed(OsStr::new(name)),
+            "the scrub must leave {name} alone"
+        );
     }
 }
 

@@ -57,7 +57,8 @@ const TAIL_LINE_CHARS: usize = 400;
 /// `work space/` the workspace.
 pub struct TestEnv {
     dir: TempDir,
-    /// `dir`'s path; on Unix with symlinks resolved, see `new`.
+    /// `dir`'s path, resolved on every platform and without the `\\?\`
+    /// prefix on Windows; see `new`.
     root: PathBuf,
 }
 
@@ -213,7 +214,7 @@ impl TestEnv {
 
 /// Whether a caller's variable is kept from every run. Names compare in any
 /// case, as Windows compares them.
-fn is_scrubbed(name: &OsStr) -> bool {
+pub(crate) fn is_scrubbed(name: &OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_uppercase();
     SCRUBBED_PREFIXES
         .iter()

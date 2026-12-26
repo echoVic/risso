@@ -511,7 +511,7 @@ fn turn_i_008_settings_follow_the_documented_precedence() {
     let env = TestEnv::new();
     // Three scripted models, each reached by one route only:
     // - `model`, by `--base-url`, which five of the six runs pass;
-    // - `configured`, by the `base_url` of the user's config, which the sixth
+    // - `configured`, by the `base_url` of the user's config, which the fourth
     //   run, without `--base-url`, takes (the flag outranks every config);
     // - `decoy`, by the `base_url` of the project's config. Nothing is
     //   scripted: a request would find no reply and fail the test.

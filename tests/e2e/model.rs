@@ -53,7 +53,9 @@ fn model_e_001_streamed_pieces_join_in_order() {
 
 #[test]
 fn model_e_002_a_pause_mid_reply_does_not_cut_it() {
-    const PAUSE: Duration = Duration::from_secs(1);
+    // JSONL merges the text deltas that come within a second of the first, so
+    // the pause is longer than that.
+    const PAUSE: Duration = Duration::from_millis(1500);
     let env = TestEnv::new();
     let model = ScriptedModel::start([Stream::new()
         .text("part-1")
@@ -67,6 +69,29 @@ fn model_e_002_a_pause_mid_reply_does_not_cut_it() {
 
     run.expect(0, "success");
     assert_eq!(run.message_text(), "part-1part-2");
+    // The part before the pause came out first: two events, the second at
+    // least a second after the first. A product that held the reply back until
+    // its end would put out one event, or two at the same time.
+    let deltas = run.events_of("assistant.message.delta");
+    let texts: Vec<&str> = deltas
+        .iter()
+        .map(|event| event["payload"]["text"].as_str().unwrap_or("<no text>"))
+        .collect();
+    assert_eq!(
+        texts,
+        ["part-1", "part-2"],
+        "the text before the pause and the text after it must be two events"
+    );
+    let stamp = |event: &Value| {
+        event["timestamp_ms"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("an event without a timestamp_ms: {event}"))
+    };
+    let gap = stamp(deltas[1]).saturating_sub(stamp(deltas[0]));
+    assert!(
+        gap >= 1000,
+        "the text after the pause came out {gap} ms after the text before it, less than a second"
+    );
     let requests = model.finish();
     assert_eq!(requests.len(), 1, "{requests:#?}");
     // A lower bound, from the arrival of the request to the end of the run: the
@@ -781,6 +806,64 @@ fn model_e_020_a_huge_error_page_is_cut_short() {
     assert_eq!(requests.len(), 1, "{requests:#?}");
 }
 
+#[test]
+fn model_e_022_an_empty_final_report_is_asked_for_once_more() {
+    // An explicitly read-only task. Once the child it delegated has ended,
+    // Risso takes the tools away and asks the model for its final report.
+    const PROMPT: &str = "Read-only review: do not edit files. What does README.md say?";
+    let env = TestEnv::new();
+    // The parent waits for this child (`"mode": "sync"`), so the child's one
+    // request comes between the parent's. A child the parent did not wait for
+    // would send it in a race with the parent's next request.
+    let delegate = json!({
+        "description": "Read README.md",
+        "prompt": "Read README.md and report what it says.",
+        "mode": "sync",
+    })
+    .to_string();
+    // No text, no call, finish `stop`, and the usage DeepSeek bills for it.
+    let empty = || -> Reply { Stream::new().finish("stop").usage(100, 5, 0).done().into() };
+    let model = ScriptedModel::start([
+        // Run A: the report comes back empty twice.
+        calls(&[("c1", "subagent", &delegate)]),
+        answer("child-report"),
+        empty(),
+        empty(),
+        // Run B: empty, then the report.
+        calls(&[("c1", "subagent", &delegate)]),
+        answer("child-report"),
+        empty(),
+        answer("final-report"),
+    ]);
+
+    let run_a = env.exec(&model).prompt(PROMPT).run();
+
+    run_a.expect(1, "failed");
+    assert_error_says(
+        &run_a,
+        "after two empty final reports",
+        &["did not contain content or tool calls"],
+    );
+    // The parent's request and the child's offer tools; the two asks for the
+    // report offer none, and no third ask follows.
+    assert_eq!(
+        offers_tools(&model.requests()),
+        [true, true, false, false],
+        "run A: whether each request offers tools"
+    );
+
+    let run_b = env.exec(&model).prompt(PROMPT).run();
+
+    run_b.expect(0, "success");
+    assert_eq!(run_b.message_text(), "final-report");
+    let requests = model.finish();
+    assert_eq!(
+        offers_tools(&requests[4..]),
+        [true, true, false, false],
+        "run B: whether each request offers tools"
+    );
+}
+
 /// Asserts that one `error` event of the run has a message that holds every
 /// fragment, whatever the case. `what` says what the run did, for the failure
 /// message.
@@ -800,6 +883,19 @@ fn assert_error_says(run: &ExecRun, what: &str, fragments: &[&str]) {
             .map(|message| excerpt(message))
             .collect::<Vec<_>>()
     );
+}
+
+/// Whether each request offers the model tools. A turn's request always does
+/// (MODEL-I-001); the ask for the final report offers none.
+fn offers_tools(requests: &[Request]) -> Vec<bool> {
+    requests
+        .iter()
+        .map(|request| {
+            request.json()["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        })
+        .collect()
 }
 
 /// `text` quoted, its first and last 200 characters only when it is longer,
