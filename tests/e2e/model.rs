@@ -54,8 +54,8 @@ fn model_e_001_streamed_pieces_join_in_order() {
 #[test]
 fn model_e_002_a_pause_mid_reply_does_not_cut_it() {
     // JSONL merges the text deltas that come within a second of the first, so
-    // the pause is longer than that.
-    const PAUSE: Duration = Duration::from_millis(1500);
+    // the pause is twice that: a busy runner has a second of slack.
+    const PAUSE: Duration = Duration::from_millis(2000);
     let env = TestEnv::new();
     let model = ScriptedModel::start([Stream::new()
         .text("part-1")

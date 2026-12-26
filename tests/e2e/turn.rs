@@ -28,7 +28,7 @@ const SERVER_EVENT_LIMIT: Duration = Duration::from_secs(60);
 const TOOL_CALL_AS_TEXT: &str = "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"write_file\">\n<｜｜DSML｜｜ parameter name=\"path\" string=\"true\">out.txt</｜｜DSML｜｜ parameter>\n<｜｜DSML｜｜ parameter name=\"content\" string=\"true\">written</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
 
 #[test]
-fn turn_e_001_a_question_gets_a_streamed_answer() {
+fn turn_e_001_a_question_gets_its_answer() {
     let env = TestEnv::new();
     let model = ScriptedModel::start([Stream::new()
         .text("Hel")
