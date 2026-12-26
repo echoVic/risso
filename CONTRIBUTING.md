@@ -38,8 +38,9 @@ tokens, private source code, or sensitive logs.
   adding, changing, or deleting tests.
 - New behavior and bug fixes start as a case in their block's list under
   [`docs/testing/cases/`](docs/testing/cases/), and the case then gets its
-  test; the testing principles say which layer and how it is named. List the
-  changes under "Case list changes" in the pull request.
+  test; the testing principles say which layer and how it is named, and what
+  to do where the harness cannot run the case yet. List the changes under
+  "Case list changes" in the pull request.
 - Keep pull requests focused on one concern.
 - Update contracts and documentation when behavior or interfaces change.
 - Include screenshots for visible TUI changes.

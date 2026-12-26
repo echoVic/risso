@@ -1,7 +1,7 @@
 # What happens to each old test of the pilot
 
 One row per old test the inventories put in the pilot (`block` 0 in
-`old-tests-provider.md` and `old-tests-runtime.md`). Task 15 deletes every
+`old-tests-provider.md` and `old-tests-runtime.md`). Task 17 deletes every
 row marked `delete` and keeps every row marked with a unit subject. Rows the
 inventories put in other blocks are not listed here and are not touched.
 

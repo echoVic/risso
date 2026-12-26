@@ -15,7 +15,8 @@ the cases in [`docs/testing/cases/`](../testing/cases/), the numbers in the
 - **Interface: a written contract** with a party that programs against
   Risso: CLI flags, exit codes and JSONL events
   ([harness contract](../harness-contract.md)), protocol messages, tool
-  schemas, DeepSeek requests and responses, files older versions wrote.
+  schemas, MCP, hook, plugin and skill formats, DeepSeek requests and
+  responses, files older versions wrote.
 - **Unit: pure logic** (parsers, state machines, arithmetic, rendering),
   faults nothing outside can trigger, and durations too long to wait out.
   No process, no network, no real clock.
@@ -126,6 +127,6 @@ match the product.
 - A block without a list gets its file with its first case; the owner
   approves the full list when the block is flipped. List changes ride in the
   pull request that needs them, under "Case list changes".
-- Where the harness cannot express a case yet, write the test the old way
-  and say so in the pull request.
+- Where the harness cannot express a case yet, write the test the old way,
+  say so in the pull request, and add the case when the harness can run it.
 - In a flipped block, no test is added outside its list.

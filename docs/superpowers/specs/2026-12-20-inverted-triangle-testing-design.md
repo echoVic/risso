@@ -356,8 +356,8 @@ After the break-it check passes:
   the final sweep. The mapping is refreshed just before deletion, so tests
   added to the block's files after the plan was written are claimed too
   (2026-12-27: the pilot's mapping predates the tests v0.6.5 to v0.6.7
-  added, except the two #230 contract tests; those stay until the final
-  sweep).
+  added, except the two #230 contract tests, which were deleted; the rest
+  stay until the final sweep).
 - Old root test files (`cli_contracts`, `runtime_contracts`,
   `workflow_contracts`, `session_server_contract`, `subagent_contract`,
   `subagent_recovery_contract`, `workflow_cli_contract`,
@@ -648,7 +648,7 @@ tests a block removes), and this document is amended before block 2 starts
   runners, about 1 to 1.6 seconds per E2E test and 0.6 to 1 second per
   interface test: 89 to 137 seconds summed for the tests the pilot had then
   (109 on Linux and macOS, 105 on Windows, which lacks the four Unix-only
-  ones); 30 seconds of wall time on the macOS runner, about 15.5 seconds
+  ones); 30 seconds of wall time on the macOS runner, about 15.6 seconds
   for the final 113 tests on a developer's Mac. If later blocks are like
   these, all blocks together come to about 700 tests and ten to fifteen
   minutes of summed test time per platform.
