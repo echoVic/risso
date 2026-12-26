@@ -20,6 +20,8 @@ mod restricted_shell;
 mod sandbox_test_support;
 #[path = "support/server_test_client.rs"]
 mod server_test_client;
+#[path = "support/server_test_client_tests.rs"]
+mod server_test_client_tests;
 
 use restricted_shell::host_refuses_restricted_shells;
 use sandbox_test_support::sandbox_test_parent;

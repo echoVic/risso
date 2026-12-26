@@ -1,4 +1,5 @@
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
     Arc,
@@ -33,11 +34,13 @@ pub struct VerificationResult {
     pub stderr: String,
 }
 
-pub fn run(command: &str) -> VerificationResult {
-    run_with_timeout(command, Duration::from_secs(30))
+/// Runs the verification `command` through the platform shell in `cwd`, the
+/// workspace of the run it checks, not the folder the process started in.
+pub fn run(command: &str, cwd: &Path) -> VerificationResult {
+    run_with_timeout(command, cwd, Duration::from_secs(30))
 }
 
-fn run_with_timeout(command: &str, timeout: Duration) -> VerificationResult {
+fn run_with_timeout(command: &str, cwd: &Path, timeout: Duration) -> VerificationResult {
     let shell = match ShellResolver::for_current_host().resolve_from_environment() {
         Ok(shell) => shell,
         Err(error) => {
@@ -52,7 +55,6 @@ fn run_with_timeout(command: &str, timeout: Duration) -> VerificationResult {
     };
     let child_command = build_verifier_command(&shell, command);
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let broker = ExecutionBroker::with_backend(
         crate::capability::EnforcementState::Advisory,
         "verification-user-trusted",
@@ -350,6 +352,11 @@ mod tests {
         }
     }
 
+    /// A folder of its own for one verifier run, removed when dropped.
+    fn verifier_folder() -> tempfile::TempDir {
+        tempfile::tempdir().expect("create a folder for the verifier")
+    }
+
     #[test]
     fn verifier_command_uses_resolved_windows_shell_dialect() {
         let shell = ShellResolver::new(
@@ -382,6 +389,7 @@ mod tests {
 
     #[test]
     fn verifier_command_timeout_kills_descendant_processes() {
+        let folder = verifier_folder();
         let start = Instant::now();
         let command = platform_verifier_script(
             "printf before; sleep 30 && printf after",
@@ -396,7 +404,7 @@ mod tests {
         } else {
             Duration::from_secs(5)
         };
-        let result = run_with_timeout(&command, budget);
+        let result = run_with_timeout(&command, folder.path(), budget);
 
         assert!(
             start.elapsed() < budget + Duration::from_secs(10),
@@ -413,7 +421,8 @@ mod tests {
             "printf HEAD; yes x | tr -d '\\n' | head -c 2097144; printf TAIL",
             "[Console]::Out.Write('HEAD'); [Console]::Out.Write([string]::new([char]'x', 2097144)); [Console]::Out.Write('TAIL')",
         );
-        let result = run(&command);
+        let folder = verifier_folder();
+        let result = run(&command, folder.path());
 
         assert!(result.success, "{}", result.stderr);
         assert!(result.stdout.len() <= 1024 * 1024 + 128);
@@ -425,9 +434,14 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn inherited_pipe_descendant_cannot_extend_verifier_deadline() {
+        let folder = verifier_folder();
         let start = Instant::now();
 
-        let result = run_with_timeout("(sleep 5) & printf parent-done", Duration::from_millis(200));
+        let result = run_with_timeout(
+            "(sleep 5) & printf parent-done",
+            folder.path(),
+            Duration::from_millis(200),
+        );
 
         assert!(
             start.elapsed() < Duration::from_secs(2),
@@ -446,9 +460,10 @@ mod tests {
         let command = format!(
             "ORCA_VERIFIER_ESCAPE_HOLDER=1 {helper:?} --exact verification::tests::escaped_verifier_pipe_holder_helper --nocapture & printf parent-done"
         );
+        let folder = verifier_folder();
         let start = Instant::now();
 
-        let result = run_with_timeout(&command, Duration::from_millis(200));
+        let result = run_with_timeout(&command, folder.path(), Duration::from_millis(200));
 
         assert!(
             start.elapsed() < Duration::from_secs(2),

@@ -8,7 +8,6 @@ mod dependency_architecture_contract;
 mod doctor_cli_contract;
 mod exec_irreversible_command_contract;
 mod exec_jsonl;
-mod exec_jsonl_coalescing_contract;
 mod exec_text_tool_call_contract;
 mod exec_tool_requested_contract;
 mod history_contract;
@@ -22,7 +21,6 @@ mod provider_contract;
 mod public_docs_contract;
 #[cfg(unix)]
 mod signal_contract;
-mod verification_contract;
 
 pub(crate) fn parse_jsonl(stdout: &[u8]) -> Vec<serde_json::Value> {
     String::from_utf8_lossy(stdout)

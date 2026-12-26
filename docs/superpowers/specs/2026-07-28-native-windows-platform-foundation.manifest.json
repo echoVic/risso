@@ -946,13 +946,6 @@
       "windows-test-portability"
     ],
     [
-      "server-test-client-shell",
-      "tests/support/server_test_client.rs",
-      "unix_shell_spawn",
-      1,
-      "windows-test-portability"
-    ],
-    [
       "server-test-client-unix-command-api",
       "tests/support/server_test_client.rs",
       "unix_std_api",
@@ -963,7 +956,35 @@
       "server-test-client-unix-libc",
       "tests/support/server_test_client.rs",
       "unix_libc_process",
-      7,
+      6,
+      "windows-test-portability"
+    ],
+    [
+      "server-test-client-tests-shell",
+      "tests/support/server_test_client_tests.rs",
+      "unix_shell_spawn",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "server-test-client-tests-unix-libc",
+      "tests/support/server_test_client_tests.rs",
+      "unix_libc_process",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "risso-run-limit-kill-unix-libc",
+      "tests/support/risso.rs",
+      "unix_libc_process",
+      3,
+      "windows-test-portability"
+    ],
+    [
+      "pty-tui-signals-unix-libc",
+      "tests/support/pty.rs",
+      "unix_libc_process",
+      3,
       "windows-test-portability"
     ],
     [

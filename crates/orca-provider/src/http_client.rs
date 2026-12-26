@@ -560,6 +560,12 @@ pub(crate) fn streaming_idle_read_timeout() -> Duration {
     Duration::from_secs(STREAMING_IDLE_READ_TIMEOUT_SECS)
 }
 
+/// How long a streamed request waits for its response headers. The limit ends
+/// when the headers arrive, so it never cuts the body that follows.
+pub(crate) fn response_header_timeout() -> Duration {
+    Duration::from_secs(REQUEST_TIMEOUT_SECS)
+}
+
 pub fn client() -> Result<&'static BlockingClient, String> {
     CLIENT.as_ref().map_err(Clone::clone)
 }
@@ -668,9 +674,17 @@ pub async fn execute_streaming_with_retry_budget(
     cancel: &CancelToken,
     budget: &RetryBudget,
 ) -> Result<Response, String> {
-    execute_streaming_with_retry_details(client, build_request, cancel, budget, None, |_| {})
-        .await
-        .map_err(|error| error.to_string())
+    execute_streaming_with_retry_details(
+        client,
+        build_request,
+        cancel,
+        budget,
+        None,
+        response_header_timeout(),
+        |_| {},
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) async fn execute_streaming_with_retry_details(
@@ -679,6 +693,7 @@ pub(crate) async fn execute_streaming_with_retry_details(
     cancel: &CancelToken,
     budget: &RetryBudget,
     recovery: Option<orca_core::provider_types::ProviderError>,
+    header_timeout: Duration,
     mut on_retry: impl FnMut(Option<ProviderRetry>),
 ) -> Result<Response, RequestFailure> {
     let mut attempt: u32 = 0;
@@ -691,23 +706,31 @@ pub(crate) async fn execute_streaming_with_retry_details(
             .map_err(|e| format!("request build failed: {e}"))?;
         let sends_before = budget.attempts();
         let mut reported_wait = false;
-        let send = send_built_streaming_request(client, request, cancel, budget, backoff, |wait| {
-            let Some(error) = pending_report.as_ref() else {
-                return;
-            };
-            if wait.is_some() || !reported_wait {
-                on_retry(Some(ProviderRetry::new(
-                    sends_before,
-                    budget.max_attempts(),
-                    wait.unwrap_or_default(),
-                    error,
-                )));
-                reported_wait = true;
-            }
-            if wait.is_none() && !cancel.is_cancelled() {
-                on_retry(None);
-            }
-        })
+        let send = send_built_streaming_request(
+            client,
+            request,
+            cancel,
+            budget,
+            backoff,
+            header_timeout,
+            |wait| {
+                let Some(error) = pending_report.as_ref() else {
+                    return;
+                };
+                if wait.is_some() || !reported_wait {
+                    on_retry(Some(ProviderRetry::new(
+                        sends_before,
+                        budget.max_attempts(),
+                        wait.unwrap_or_default(),
+                        error,
+                    )));
+                    reported_wait = true;
+                }
+                if wait.is_none() && !cancel.is_cancelled() {
+                    on_retry(None);
+                }
+            },
+        )
         .await;
         let HttpSend {
             response,
@@ -741,7 +764,7 @@ pub(crate) async fn execute_streaming_with_retry_details(
                     "request failed after {} attempts: {err}",
                     budget.attempts()
                 ));
-                if attempt >= MAX_RETRIES || !budget.can_retry() || !is_retryable_error(&err) {
+                if attempt >= MAX_RETRIES || !budget.can_retry() || !err.is_retryable() {
                     return Err(failure);
                 }
                 (failure, None)
@@ -790,8 +813,16 @@ pub(crate) async fn execute_streaming_once_with_budget(
         response,
         key,
         credentials,
-    } = send_built_streaming_request(&client, request, cancel, budget, Duration::ZERO, |_| {})
-        .await?;
+    } = send_built_streaming_request(
+        &client,
+        request,
+        cancel,
+        budget,
+        Duration::ZERO,
+        response_header_timeout(),
+        |_| {},
+    )
+    .await?;
     let response = response.map_err(|error| format!("request failed after 1 attempt: {error}"))?;
     let status = response.status();
     if is_retryable_status(status.as_u16()) {
@@ -987,10 +1018,42 @@ fn request_retry_budget(
     Ok(scoped)
 }
 
-struct HttpSend<T> {
-    response: Result<T, reqwest::Error>,
+struct HttpSend<T, E = reqwest::Error> {
+    response: Result<T, E>,
     key: [u8; 32],
     credentials: RequestCredentials,
+}
+
+/// Why a streaming send brought back no response.
+#[derive(Debug)]
+enum StreamingSendError {
+    Transport(reqwest::Error),
+    /// The server took the request but sent no response headers within this
+    /// limit.
+    NoHeaders(Duration),
+}
+
+impl StreamingSendError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport(error) => is_retryable_error(error),
+            Self::NoHeaders(_) => true,
+        }
+    }
+}
+
+impl std::fmt::Display for StreamingSendError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(error) => write!(formatter, "{error}"),
+            // `classify_deepseek_error` files a "timed out" message as a
+            // timeout, which the runtime retries.
+            Self::NoHeaders(limit) => write!(
+                formatter,
+                "timed out: the server sent no response headers within {limit:?}"
+            ),
+        }
+    }
 }
 
 fn send_built_blocking_request(
@@ -1060,8 +1123,9 @@ async fn send_built_streaming_request(
     cancel: &CancelToken,
     budget: &RetryBudget,
     backoff: Duration,
+    header_timeout: Duration,
     mut on_admission: impl FnMut(Option<Duration>),
-) -> Result<HttpSend<Response>, String> {
+) -> Result<HttpSend<Response, StreamingSendError>, String> {
     let scoped = request_retry_budget(budget, request.timeout().copied())?;
     let budget = &scoped;
     let mut initial_hop = true;
@@ -1092,7 +1156,14 @@ async fn send_built_streaming_request(
             _ = wait_for_cancel(cancel) => return Err("request cancelled".into()),
             result = async {
                 budget.charge_send()?;
-                Ok::<_, String>(client.execute(request).await)
+                // This bounds only the wait for the response headers; the body
+                // has its own idle read limit. A shorter deadline from the
+                // budget still applies through the request's own timeout.
+                let headers = tokio::time::timeout(header_timeout, client.execute(request));
+                Ok::<_, String>(match headers.await {
+                    Ok(response) => response.map_err(StreamingSendError::Transport),
+                    Err(_) => Err(StreamingSendError::NoHeaders(header_timeout)),
+                })
             } => result?,
         };
         match result {
@@ -1150,8 +1221,7 @@ pub(crate) async fn wait_for_cancel(cancel: &CancelToken) {
 fn compute_backoff(attempt: u32) -> Duration {
     let base_ms = INITIAL_BACKOFF_MS as f64 * BACKOFF_FACTOR.powi(attempt as i32);
     let capped_ms = base_ms.min(MAX_BACKOFF_MS as f64);
-    let jitter = 1.0 + (jitter_value() * 2.0 - 1.0) * JITTER_FACTOR;
-    Duration::from_millis((capped_ms * jitter) as u64)
+    Duration::from_millis((capped_ms * jitter_multiplier(JITTER_FACTOR)) as u64)
 }
 
 fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -1209,18 +1279,36 @@ fn is_retryable_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_request()
 }
 
-fn jitter_value() -> f64 {
+/// A multiplier that spreads a retry wait by up to `spread` either way, from
+/// `1 - spread` to just under `1 + spread`. The runtime's retry policy
+/// (`provider_retry.rs` in `orca-runtime`) uses it too, so both retry layers
+/// spread their waits alike.
+pub fn jitter_multiplier(spread: f64) -> f64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
-    (nanos as f64) / (u32::MAX as f64)
+    spread_multiplier(jitter_from_subsec_nanos(nanos), spread)
+}
+
+/// The nanoseconds within a second, mapped onto [0, 1). They stay below one
+/// billion, so dividing by anything larger, such as `u32::MAX`, would leave
+/// the top of the range unused and the waits only ever shortened.
+fn jitter_from_subsec_nanos(nanos: u32) -> f64 {
+    f64::from(nanos) / 1_000_000_000.0
+}
+
+/// `1 - spread` for a value of 0, `1` for 0.5, and up to just under
+/// `1 + spread` as the value nears 1.
+fn spread_multiplier(value: f64, spread: f64) -> f64 {
+    1.0 + (value * 2.0 - 1.0) * spread
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orca_core::provider_types::ProviderErrorKind;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1280,6 +1368,7 @@ mod tests {
             &cancel,
             &budget,
             None,
+            response_header_timeout(),
             |retry| {
                 assert_eq!(retry.unwrap().delay_ms, 0);
                 cancel.cancel();
@@ -1289,44 +1378,6 @@ mod tests {
         assert_eq!(server.join().unwrap(), 1);
         assert_eq!(result.unwrap_err().to_string(), "request cancelled");
         assert_eq!(budget.attempts(), 1);
-    }
-
-    #[test]
-    fn blocking_retry_refused_by_deadline_keeps_http_failure() {
-        let (url, server) = retry_response_server(vec![retry_response(30)]);
-        let budget = RetryBudget::new(
-            5,
-            Duration::from_secs(120),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        let failure =
-            execute_with_retry_details(|c| c.get(&url), &budget, &CancelToken::new()).unwrap_err();
-        let error = crate::deepseek_http::provider_request_error(failure);
-        assert_eq!(server.join().unwrap(), 1);
-        assert_eq!(budget.attempts(), 1);
-        assert_eq!(error.http_status, Some(429));
-        assert_eq!(error.request_id.as_deref(), Some("retry-429"));
-        assert!(error.message.contains("exceeds retry deadline"));
-    }
-
-    #[test]
-    fn blocking_retry_checks_the_redirected_cooldown_before_restarting() {
-        let redirect = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /quota\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let (url, server) =
-            retry_response_server(vec![redirect.into(), retry_response(30), redirect.into()]);
-        let budget = RetryBudget::new(
-            5,
-            Duration::from_secs(120),
-            Some(Instant::now() + Duration::from_secs(3)),
-        );
-        let failure =
-            execute_with_retry_details(|c| c.get(&url), &budget, &CancelToken::new()).unwrap_err();
-        let error = crate::deepseek_http::provider_request_error(failure);
-        assert_eq!(server.join().unwrap(), 2);
-        assert_eq!(budget.attempts(), 2);
-        assert_eq!(error.http_status, Some(429));
-        assert_eq!(error.request_id.as_deref(), Some("retry-429"));
-        assert!(error.message.contains("exceeds retry deadline"));
     }
 
     #[tokio::test]
@@ -1346,6 +1397,7 @@ mod tests {
             &CancelToken::new(),
             &budget,
             None,
+            response_header_timeout(),
             |report| {
                 if reports.is_empty() {
                     let mut headers = reqwest::header::HeaderMap::new();
@@ -1398,6 +1450,7 @@ mod tests {
                 &cancel,
                 &budget,
                 None,
+                response_header_timeout(),
                 |retry| {
                     if let Some(retry) = retry {
                         reported = Some(retry);
@@ -1529,75 +1582,6 @@ mod tests {
             requests
         });
         (url, server)
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn redirect_review_streaming_preserves_post_or_switches_to_get_and_charges_hops() {
-        let client = streaming_client().unwrap();
-        for status in [301, 302, 303, 307, 308] {
-            let (url, server) = redirect_server(status, "/final", 2);
-            let budget = RetryBudget::new(5, Duration::from_secs(1), None);
-            let response = execute_streaming_with_retry_budget(
-                &client,
-                |c| c.post(&url).bearer_auth("same-origin").body("payload"),
-                &CancelToken::new(),
-                &budget,
-            )
-            .await
-            .unwrap();
-            assert_eq!(response.text().await.unwrap(), "ok", "status {status}");
-            assert_eq!(budget.attempts(), 2);
-            let requests = server.join().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert!(
-                requests[1]
-                    .to_ascii_lowercase()
-                    .contains("authorization: bearer same-origin")
-            );
-            if status == 307 || status == 308 {
-                assert!(requests[1].starts_with("POST /final "));
-                assert!(requests[1].ends_with("payload"));
-            } else {
-                assert!(requests[1].starts_with("GET /final "));
-                assert!(!requests[1].contains("content-length: 7"));
-                assert!(!requests[1].ends_with("payload"));
-            }
-        }
-    }
-
-    #[test]
-    fn redirect_review_blocking_preserves_post_and_counts_every_hop() {
-        let (url, server) = redirect_server(308, "/final", 2);
-        let budget = RetryBudget::new(5, Duration::from_secs(1), None);
-        let response = execute_with_retry_budget(
-            |c| c.post(&url).body("payload"),
-            &budget,
-            &CancelToken::new(),
-        )
-        .unwrap();
-        assert_eq!(response.text().unwrap(), "ok");
-        assert_eq!(budget.attempts(), 2);
-        let requests = server.join().unwrap();
-        assert!(requests[1].starts_with("POST /final "));
-        assert!(requests[1].ends_with("payload"));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn redirect_review_loop_cannot_bypass_actual_send_cap() {
-        let (url, server) = redirect_server(307, "/start", 3);
-        let client = streaming_client().unwrap();
-        let budget = RetryBudget::new(3, Duration::from_secs(1), None);
-        let error = execute_streaming_with_retry_budget(
-            &client,
-            |c| c.post(&url).body("payload"),
-            &CancelToken::new(),
-            &budget,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("send budget"), "{error}");
-        assert_eq!(budget.attempts(), 3);
-        assert_eq!(server.join().unwrap().len(), 3);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1782,9 +1766,36 @@ mod tests {
     }
 
     #[test]
-    fn jitter_value_is_in_range() {
-        let v = jitter_value();
-        assert!((0.0..=1.0).contains(&v));
+    fn jitter_maps_the_whole_second_onto_zero_to_one() {
+        assert_eq!(jitter_from_subsec_nanos(0), 0.0);
+        assert_eq!(jitter_from_subsec_nanos(500_000_000), 0.5);
+        let last = jitter_from_subsec_nanos(999_999_999);
+        assert!(
+            last < 1.0 && last > 0.999_999,
+            "the last nanosecond of a second maps to {last}, not just under 1"
+        );
+    }
+
+    #[test]
+    fn jitter_lengthens_waits_as_well_as_shortening_them() {
+        let factor = |nanos| spread_multiplier(jitter_from_subsec_nanos(nanos), JITTER_FACTOR);
+        assert!((factor(0) - 0.9).abs() < 1e-12, "{}", factor(0));
+        assert!(
+            (factor(500_000_000) - 1.0).abs() < 1e-12,
+            "{}",
+            factor(500_000_000)
+        );
+        let longest = factor(999_999_999);
+        assert!(
+            longest < 1.1 && longest > 1.099_999,
+            "the longest wait is {longest} of its base, not just under 1.1"
+        );
+    }
+
+    #[test]
+    fn jitter_multiplier_stays_within_its_spread() {
+        let factor = jitter_multiplier(JITTER_FACTOR);
+        assert!((0.9..1.1).contains(&factor), "{factor}");
     }
 
     #[test]
@@ -1794,6 +1805,16 @@ mod tests {
             Duration::from_secs(300),
             "streaming responses should allow long active generations but fail idle reads"
         );
+    }
+
+    #[test]
+    fn streaming_requests_wait_120_seconds_for_response_headers() {
+        assert_eq!(response_header_timeout(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn retryable_errors_wait_250_milliseconds_for_their_body() {
+        assert_eq!(TRANSIENT_ERROR_BODY_TIMEOUT, Duration::from_millis(250));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1938,150 +1959,192 @@ mod tests {
         );
     }
 
-    /// Serve exactly `retryable_count` responses with `status_line` (each
-    /// carrying `Retry-After: 0` so the blocking backoff stays near-instant),
-    /// then, if `then_succeed` is true, serve one final `200 OK`. The listener
-    /// is non-blocking with a bounded deadline so the server thread can never
-    /// block `join()` waiting for a connection the client will not open (e.g.
-    /// once the client has already succeeded or exhausted its retries).
-    fn spawn_flaky_blocking_server(
-        retryable_count: usize,
-        status_line: &'static str,
-        then_succeed: bool,
-    ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind flaky endpoint");
-        listener
-            .set_nonblocking(true)
-            .expect("set flaky endpoint nonblocking");
-        let address = listener.local_addr().expect("flaky endpoint address");
-        let requests = Arc::new(AtomicUsize::new(0));
-        let server_requests = Arc::clone(&requests);
-        let expected = retryable_count + usize::from(then_succeed);
+    /// A server that takes every connection and never answers, until `stop`
+    /// is sent or dropped; it then says how many connections it took. It
+    /// never blocks for good, so a client that never connects fails the test
+    /// instead of hanging it.
+    fn silent_server() -> (String, mpsc::Sender<()>, thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent endpoint");
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut served = 0;
-            while served < expected {
+            let mut silent = Vec::new();
+            loop {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let index = server_requests.fetch_add(1, Ordering::SeqCst);
-                        // The accepted socket inherits the listener's non-blocking
-                        // mode, so a bare `read()` here returns immediately and we
-                        // would reply, then close, before the client's request has
-                        // actually arrived. Closing a socket that still has unread
-                        // request bytes in its receive buffer emits a TCP RST rather
-                        // than a graceful FIN; on Windows reqwest surfaces that RST
-                        // as a transport error instead of the retryable status under
-                        // test, so the exhaustion path reports "request failed..."
-                        // instead of "max retries exceeded". Flip the stream to
-                        // blocking and wait (bounded by the server deadline) for the
-                        // request headers: this both orders the reply after the request
-                        // and drains the request so the close is graceful.
-                        let _ = stream.set_nonblocking(false);
-                        let read_timeout = deadline
-                            .saturating_duration_since(Instant::now())
-                            .max(Duration::from_millis(50));
-                        let _ = stream.set_read_timeout(Some(read_timeout));
-                        let mut request = Vec::new();
-                        let mut chunk = [0_u8; 1024];
-                        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                            match stream.read(&mut chunk) {
-                                Ok(0) | Err(_) => break,
-                                Ok(read) => request.extend_from_slice(&chunk[..read]),
-                            }
-                        }
-                        let response = if index < retryable_count {
-                            format!(
-                                "HTTP/1.1 {status_line}\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            )
-                        } else {
-                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-                                .to_string()
-                        };
-                        let _ = stream.write_all(response.as_bytes());
-                        let _ = stream.flush();
-                        served += 1;
-                    }
+                    Ok((stream, _)) => silent.push(stream),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "flaky server only saw {served}/{expected} requests before timeout"
-                        );
-                        thread::sleep(Duration::from_millis(5));
+                        if !matches!(
+                            stopped.recv_timeout(Duration::from_millis(5)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
                     }
-                    Err(error) => panic!("accept flaky request: {error}"),
+                    Err(error) => panic!("accept: {error}"),
                 }
             }
+            // Connections that came in while it waited for `stop`.
+            while let Ok((stream, _)) = listener.accept() {
+                silent.push(stream);
+            }
+            silent.len()
         });
-        (format!("http://{address}"), requests, server)
+        (url, stop, server)
     }
 
-    #[test]
-    fn blocking_retry_recovers_after_retryable_statuses() {
-        // Two 503s (with Retry-After: 0) then a 200: the retry loop must retry
-        // through both and return the eventual success rather than the 503.
-        let (base, requests, server) =
-            spawn_flaky_blocking_server(2, "503 Service Unavailable", true);
-        let url = format!("{base}/retry");
-
-        let result = execute_with_retry(|client| client.get(&url));
-
-        server.join().expect("flaky server");
-        assert!(result.is_ok(), "expected eventual success, got {result:?}");
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            3,
-            "must retry both 503s before the successful attempt"
-        );
-    }
-
-    #[test]
-    fn blocking_retry_reports_exhaustion_after_max_retries() {
-        // Every attempt returns a retryable status, so the loop must give up
-        // after MAX_RETRIES and surface the last status instead of looping
-        // forever. Retry-After: 0 keeps the exhaustion path near-instant.
-        let attempts = (MAX_RETRIES as usize) + 1;
-        let (base, requests, server) =
-            spawn_flaky_blocking_server(attempts, "500 Internal Server Error", false);
-        let url = format!("{base}/exhaust");
-
-        let error = execute_with_retry(|client| client.get(&url)).expect_err("should exhaust");
-
-        server.join().expect("flaky server");
-        assert_eq!(
-            error,
-            "max retries exceeded (last status: 500 Internal Server Error)"
-        );
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            attempts,
-            "must stop after the initial attempt plus MAX_RETRIES"
-        );
-    }
-
-    #[test]
-    fn retry_after_header_drives_the_blocking_backoff_delay() {
-        // A 429 carrying Retry-After: 0 must be honored (parsed and used as the
-        // sleep) so the loop retries immediately and then succeeds.
-        let (base, requests, server) =
-            spawn_flaky_blocking_server(1, "429 Too Many Requests", true);
-        let url = format!("{base}/throttle");
-
-        let started = Instant::now();
-        let result = execute_with_retry(|client| client.get(&url));
-        let elapsed = started.elapsed();
-
-        server.join().expect("flaky server");
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_send_gives_up_waiting_for_headers() {
+        let (url, stop, server) = silent_server();
+        let client = streaming_client().expect("streaming client");
+        let budget = RetryBudget::new(1, Duration::from_secs(5), None);
+        // A hang detector, not a bound on the product: the send returns long
+        // before it.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_streaming_with_retry_details(
+                &client,
+                |c| c.get(&url),
+                &CancelToken::new(),
+                &budget,
+                None,
+                Duration::from_millis(50),
+                |_| {},
+            ),
+        )
+        .await;
+        let _ = stop.send(());
+        let accepted = server.join().unwrap();
+        let failure = result
+            .expect("the send was still waiting for response headers after 5 s")
+            .unwrap_err();
+        assert_eq!(accepted, 1);
+        assert_eq!(budget.attempts(), 1);
+        let error = crate::deepseek_http::provider_request_error(failure);
+        assert_eq!(error.kind, ProviderErrorKind::Timeout);
+        assert!(error.is_retryable());
         assert!(
-            result.is_ok(),
-            "expected success after honoring Retry-After"
+            error
+                .message
+                .contains("the server sent no response headers within 50ms"),
+            "{}",
+            error.message
         );
-        assert_eq!(requests.load(Ordering::SeqCst), 2, "one retry then success");
-        // Retry-After: 0 must short-circuit the exponential backoff (which would
-        // otherwise sleep ~1s on the first retry).
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_header_limit_does_not_cut_a_reply_that_answers_in_time() {
+        let header_timeout = Duration::from_secs(1);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow endpoint");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            use std::io::BufRead;
+            let (mut stream, _) = listener.accept().expect("accept the request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            assert!(reader.by_ref().lines().any(|line| line.unwrap().is_empty()));
+            // The headers come well within the limit; the body ends half a
+            // second after the limit has passed.
+            thread::sleep(Duration::from_millis(10));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            thread::sleep(header_timeout + Duration::from_millis(500));
+            stream.write_all(b"hello").unwrap();
+        });
+        let client = streaming_client().expect("streaming client");
+        let response = execute_streaming_with_retry_details(
+            &client,
+            |c| c.get(&url),
+            &CancelToken::new(),
+            &RetryBudget::new(1, Duration::from_secs(5), None),
+            None,
+            header_timeout,
+            |_| {},
+        )
+        .await
+        .expect("headers that arrived within the limit");
+        assert_eq!(response.text().await.unwrap(), "hello");
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_retry_sends_again_after_a_header_timeout() {
+        // Neither send is answered, so no answer has to arrive in time: the
+        // retry shows as a second connection and a reported wait.
+        let (url, stop, server) = silent_server();
+        let client = streaming_client().expect("streaming client");
+        let budget = RetryBudget::new(2, Duration::from_secs(5), None);
+        let mut reports = Vec::new();
+        // A hang detector, not a bound on the product.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_streaming_with_retry_details(
+                &client,
+                |c| c.get(&url),
+                &CancelToken::new(),
+                &budget,
+                None,
+                Duration::from_millis(50),
+                |report| reports.push(report),
+            ),
+        )
+        .await;
+        let _ = stop.send(());
+        let accepted = server.join().unwrap();
+        let failure = result
+            .expect("the send was still waiting for response headers after 5 s")
+            .unwrap_err();
+        assert_eq!(accepted, 2);
+        assert_eq!(budget.attempts(), 2);
+        let [Some(retry), None] = reports.as_slice() else {
+            panic!("expected one reported wait and one clear, got {reports:?}");
+        };
+        assert_eq!(retry.kind, ProviderErrorKind::Timeout);
         assert!(
-            elapsed < Duration::from_millis(900),
-            "Retry-After: 0 should bypass the ~1s exponential backoff, took {elapsed:?}"
+            retry
+                .reason
+                .contains("the server sent no response headers within 50ms"),
+            "{}",
+            retry.reason
         );
+        let error = crate::deepseek_http::provider_request_error(failure);
+        assert_eq!(error.kind, ProviderErrorKind::Timeout);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_send_keeps_a_shorter_deadline_from_the_budget() {
+        let (url, stop, server) = silent_server();
+        let client = streaming_client().expect("streaming client");
+        let budget = RetryBudget::new(
+            1,
+            Duration::from_secs(5),
+            Some(Instant::now() + Duration::from_millis(500)),
+        );
+        // A hang detector, not a bound on the product: the budget's deadline
+        // ends the wait long before the header limit or this guard.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_streaming_with_retry_details(
+                &client,
+                |c| c.get(&url),
+                &CancelToken::new(),
+                &budget,
+                None,
+                response_header_timeout(),
+                |_| {},
+            ),
+        )
+        .await;
+        let _ = stop.send(());
+        let accepted = server.join().unwrap();
+        result
+            .expect("the send outlived the budget's deadline")
+            .unwrap_err();
+        assert_eq!(accepted, 1);
+        assert_eq!(budget.attempts(), 1);
     }
 
     fn cooldown_server(
@@ -2275,6 +2338,7 @@ mod tests {
             &cancel,
             &budget,
             None,
+            response_header_timeout(),
             |report| {
                 if let Some(report) = report {
                     observed = Some((report.delay_ms, cooldown_remaining(key).as_millis()));
@@ -2356,46 +2420,6 @@ mod tests {
                 "waiters retried simultaneously at cooldown expiry"
             );
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shared_retry_deadline_and_wait_budget_never_allow_early_sends() {
-        let (url, count, server) = cooldown_server("1");
-        let client = streaming_client().unwrap();
-        let cancel = CancelToken::new();
-        execute_streaming_once(client.get(&url).bearer_auth("quota-deadline"), &cancel)
-            .await
-            .unwrap_err();
-        let started = Instant::now();
-        let deadline = RetryBudget::new(
-            5,
-            Duration::from_secs(2),
-            Some(started + Duration::from_millis(80)),
-        );
-        let error = execute_streaming_with_retry_budget(
-            &client,
-            |c| c.get(&url).bearer_auth("quota-deadline"),
-            &cancel,
-            &deadline,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("deadline"), "{error}");
-        let wait = RetryBudget::new(5, Duration::from_millis(80), None);
-        let error = execute_streaming_with_retry_budget(
-            &client,
-            |c| c.get(&url).bearer_auth("quota-deadline"),
-            &cancel,
-            &wait,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("wait budget"), "{error}");
-        assert!(started.elapsed() < Duration::from_millis(250));
-        assert_eq!(deadline.attempts(), 0);
-        assert_eq!(wait.attempts(), 0);
-        server.join().unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

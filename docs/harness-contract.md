@@ -25,7 +25,7 @@ Options:
 - `--output-format text|jsonl` — Output format (default: text)
 - `--cwd <path>` — Workspace directory
 - `--approval-mode suggest|auto-edit|full-auto` — Approval policy (default: auto-edit)
-- `--verifier <command>` — Post-completion verification command
+- `--verifier <command>` — Post-completion verification command; it runs in the workspace (`--cwd`, default the current folder)
 - `--model <name>` — Model override
 - `--base-url <url>` — API base URL override
 
@@ -680,7 +680,7 @@ The default (and only production) provider is DeepSeek. Internal test providers 
 - Streaming: SSE with real-time reasoning/content deltas
 - Authentication: `DEEPSEEK_API_KEY` (required)
 - HTTP retry: up to 3 retries after the initial send, with exponential backoff and integer/date `Retry-After`; runtime, transport and response recovery share a logical send/wait budget. Same-process endpoint-path and credential digests share 429/503 cooldown.
-- Timeout: 30s connect, 120s request, 300s streaming
+- Timeout: 30s to connect. A turn's streamed request waits at most 120s for the response headers, then at most 300s between reads of the body, with no total limit unless `--max-wall-time-secs` sets one. Summaries and replays end within 120s in total. Other requests end within 120s per try, and the final report of a read-only investigation within 90s per try.
 - `finish_reason=length` → error (response truncated)
 - `finish_reason=content_filter` → error (content blocked)
 

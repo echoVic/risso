@@ -946,8 +946,13 @@ impl<'a, 'session, W: io::Write> PreparedThreadTurn<'a, 'session, W> {
                         request.workflow_lifecycle_ingress(),
                     )?;
                 }
-                let (status, verification) =
-                    run_verifier_if_needed(status, config.verifier.as_deref(), events, sink)?;
+                let (status, verification) = run_verifier_if_needed(
+                    status,
+                    config.verifier.as_deref(),
+                    &cwd,
+                    events,
+                    sink,
+                )?;
                 if status != result.status {
                     // Verifier (or another post-loop step) changed the terminal
                     // status; the original end reason no longer describes it.
@@ -2495,9 +2500,12 @@ fn canonical_action_for_tool(
     )
 }
 
+/// Runs the verifier, when one is set and the run succeeded, in `cwd`: the
+/// turn's workspace, where its tools ran.
 fn run_verifier_if_needed(
     status: RunStatus,
     verifier: Option<&str>,
+    cwd: &Path,
     events: &mut EventFactory,
     sink: &mut EventSink<impl io::Write>,
 ) -> io::Result<(
@@ -2513,7 +2521,7 @@ fn run_verifier_if_needed(
     };
 
     sink.emit(events.verification_started(command))?;
-    let result = orca_core::verification::run(command);
+    let result = orca_core::verification::run(command, cwd);
     let success = result.success;
     sink.emit(events.verification_completed(&result))?;
 
