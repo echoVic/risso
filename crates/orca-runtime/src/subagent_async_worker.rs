@@ -408,7 +408,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         Ok(coordinator) => coordinator,
         Err(error) => {
             let mut message = continuation_error("failed to initialize async continuation", &error);
-            let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+            let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
             append_worktree_outcome(&mut message, worktree.as_ref());
             let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, message, None);
             return 1;
@@ -443,7 +443,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         Ok(prepared) => prepared,
         Err(error) => {
             let mut message = continuation_error("failed to load async continuation", &error);
-            let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+            let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
             append_worktree_outcome(&mut message, worktree.as_ref());
             let message = match coordinator.fail_unstarted_worker(
                 &agent_id,
@@ -460,7 +460,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         }
     };
     if let Err(error) = restore_worker_agent(&mut config, &request, &prepared) {
-        let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+        let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
         let mut error = error;
         append_worktree_outcome(&mut error, worktree.as_ref());
         let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, error, None);
@@ -473,7 +473,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         Ok(lease) => lease,
         Err(error) => {
             let mut message = continuation_error("failed to acquire async continuation", &error);
-            let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+            let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
             append_worktree_outcome(&mut message, worktree.as_ref());
             let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, message, None);
             return 1;
@@ -491,7 +491,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
             Err(error) => {
                 let mut message =
                     continuation_error("failed to construct async continuation start", &error);
-                let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+                let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
                 append_worktree_outcome(&mut message, worktree.as_ref());
                 let projection = commit_async_terminal(
                     &coordinator,
@@ -581,7 +581,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         batch_id: format!("async-{agent_id}"),
         batch_size: 1,
     }) {
-        let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+        let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
         let mut message = format!("failed to publish async subagent start: {error}");
         append_worktree_outcome(&mut message, worktree.as_ref());
         let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, message, None);
@@ -644,7 +644,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
                 "Async subagent worker panicked after execution started: {}. Inspect external state before retrying.",
                 panic_payload_message(payload)
             );
-            let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+            let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
             append_worktree_outcome(&mut message, worktree.as_ref());
             let projection = match commit_async_terminal(
                 &coordinator,
@@ -709,7 +709,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
                     .clone()
             })
         });
-    let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+    let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
     let usage = usage_totals_if_non_empty(child_cost_tracker.totals());
     if child.status == RunStatus::Success {
         let mut output = child
@@ -1253,7 +1253,7 @@ fn launch_admitted_async_subagent(
     }
     request.model = child_config.model.as_option();
     let launch_worktree =
-        match prepare_async_launch_worktree(source.as_ref(), request.isolation, cwd) {
+        match prepare_async_launch_worktree(source.as_ref(), request.isolation, cwd, config) {
             Ok(worktree) => worktree,
             Err(error) => {
                 let _ = task_registry.fail(&agent_id, error.clone());
@@ -1559,6 +1559,7 @@ fn prepare_async_launch_worktree(
     source: Option<&PreparedContinuation>,
     isolation: SubagentIsolation,
     parent_cwd: &Path,
+    config: &RunConfig,
 ) -> Result<AsyncLaunchWorktree, String> {
     if let Some(source) = source {
         let child_cwd = PathBuf::from(&source.compatibility.effective_cwd);
@@ -1595,7 +1596,7 @@ fn prepare_async_launch_worktree(
             fresh_guard: None,
         }),
         SubagentIsolation::Worktree => {
-            let guard = WorktreeGuard::create(parent_cwd)
+            let guard = WorktreeGuard::create(parent_cwd, config)
                 .map_err(|error| format!("failed to create subagent worktree: {error}"))?;
             let child_cwd = guard.path().to_path_buf();
             let worker = Some(AsyncSubagentWorktree {
@@ -1914,10 +1915,11 @@ pub(crate) fn usage_totals_if_non_empty(usage: UsageTotals) -> Option<UsageTotal
 fn finish_async_worker_worktree(
     worktree: Option<AsyncSubagentWorktree>,
     owns_worktree: bool,
+    config: &RunConfig,
 ) -> Option<crate::worktree::WorktreeOutcome> {
     worktree.and_then(|worktree| {
         if owns_worktree {
-            WorktreeGuard::finish_existing(worktree.repo_root, worktree.path).ok()
+            WorktreeGuard::finish_existing(worktree.repo_root, worktree.path, config).ok()
         } else {
             Some(crate::worktree::WorktreeOutcome {
                 path: worktree.path,
@@ -2933,6 +2935,7 @@ mod tests {
                 path: PathBuf::from("/missing/inherited-worktree"),
             }),
             false,
+            &RunConfig::default(),
         )
         .expect("worktree outcome");
 

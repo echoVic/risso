@@ -1,0 +1,443 @@
+//! The git commands Risso runs outside the sandbox (creating and removing a
+//! subagent's worktree, where the sandbox cannot write the repository's
+//! `.git`), kept to repositories the session's commands could not have made
+//! or changed, with nothing the repository names to start on its own.
+
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// Options for every git run outside the sandbox, before the subcommand: no
+/// bare repository found by searching (a folder that only looks like one is
+/// not a repository), and no file system monitor program.
+pub const GUARD_ARGS: [&str; 4] = [
+    "-c",
+    "safe.bareRepository=explicit",
+    "-c",
+    "core.fsmonitor=false",
+];
+
+/// `-c core.hooksPath=/dev/null`: no hook of the repository runs. `/dev/null`
+/// holds no hooks on any platform.
+pub const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+
+/// The environment variables that point git at another repository, work tree
+/// or configuration (`git rev-parse --local-env-vars`), cleared so that only
+/// the options Risso passes decide.
+const GIT_REPOSITORY_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+const GUARD_TIMEOUT: Duration = Duration::from_secs(30);
+const GUARD_OUTPUT_BYTES: usize = 1024 * 1024;
+/// The most of a `.git` file read to find the folder it names.
+const GIT_FILE_BYTES: u64 = 4096;
+
+/// What a session lets git run in outside the sandbox.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GitTrust {
+    /// The folder the workspace's own `.git` resolved to when the session
+    /// accepted the workspace, or `None` when it had none.
+    pub accepted_git_dir: Option<PathBuf>,
+    /// The folders the session's commands can write. `None` when they run
+    /// without a sandbox and can write anywhere, so nothing here is
+    /// narrower than what they can do already.
+    pub writable_roots: Option<Vec<PathBuf>>,
+}
+
+/// A repository git may run in outside the sandbox: the folders git printed
+/// for it, which are passed back to git as they are.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrustedRepository {
+    pub git_dir: PathBuf,
+    pub work_tree: PathBuf,
+}
+
+impl GitTrust {
+    /// The repository git finds from `cwd`, when git may run in it outside
+    /// the sandbox. In a session whose commands run in a sandbox that is the
+    /// workspace's own repository as it was when the session accepted the
+    /// workspace, or one whose folder the session's commands cannot write;
+    /// and every configuration file git reads for it is inside that folder
+    /// or outside what the commands can write. Otherwise the commands could
+    /// have made the repository, or changed what it runs.
+    pub fn repository(&self, cwd: &Path) -> Result<TrustedRepository, String> {
+        let mut command = guarded_command(cwd);
+        command.args(["rev-parse", "--absolute-git-dir", "--show-toplevel"]);
+        let output = run(command, cwd)?;
+        let mut lines = output.lines().filter(|line| !line.is_empty());
+        let (Some(git_dir), Some(work_tree)) = (lines.next(), lines.next()) else {
+            return Err(format!(
+                "git found no repository with a work tree in {}",
+                cwd.display()
+            ));
+        };
+        let repository = TrustedRepository {
+            git_dir: PathBuf::from(git_dir),
+            work_tree: PathBuf::from(work_tree),
+        };
+        let Some(roots) = &self.writable_roots else {
+            return Ok(repository);
+        };
+        let roots: Vec<PathBuf> = roots.iter().map(|root| resolved(root)).collect();
+        let git_dir = resolved(&repository.git_dir);
+        let accepted = self.accepted_git_dir.as_deref().map(resolved);
+        if accepted.as_ref() != Some(&git_dir) && inside_any(&git_dir, &roots) {
+            return Err(format!(
+                "refusing to run git outside the sandbox: the repository at {} is in a folder this session's commands can change",
+                repository.git_dir.display()
+            ));
+        }
+        for file in repository.config_files()? {
+            if !file.starts_with(&git_dir) && inside_any(&file, &roots) {
+                return Err(format!(
+                    "refusing to run git outside the sandbox: the repository's configuration reads {}, which this session's commands can change",
+                    file.display()
+                ));
+            }
+        }
+        Ok(repository)
+    }
+}
+
+impl TrustedRepository {
+    /// `git` with [`GUARD_ARGS`], this repository's git folder and work tree
+    /// named explicitly, and `args`, run in the work tree.
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut command = guarded_command(&self.work_tree);
+        command
+            .arg(prefixed("--git-dir=", &self.git_dir))
+            .arg(prefixed("--work-tree=", &self.work_tree))
+            .args(args);
+        command
+    }
+
+    /// The configuration files git reads for this repository, resolved:
+    /// the system and global files, the repository's own, and every file
+    /// they include.
+    fn config_files(&self) -> Result<Vec<PathBuf>, String> {
+        let output = run(
+            self.command(&["config", "--list", "--show-origin", "-z"]),
+            &self.work_tree,
+        )?;
+        // `-z` with `--show-origin`: the origin, then the entry, each ended
+        // by a NUL.
+        let mut files = Vec::new();
+        for origin in output
+            .split('\0')
+            .step_by(2)
+            .filter(|origin| !origin.is_empty())
+        {
+            if origin == "command line:" {
+                continue;
+            }
+            let Some(file) = origin.strip_prefix("file:") else {
+                return Err(format!(
+                    "refusing to run git outside the sandbox: the repository's configuration comes from {origin}"
+                ));
+            };
+            let file = Path::new(file);
+            let file = if file.is_absolute() {
+                file.to_path_buf()
+            } else {
+                self.work_tree.join(file)
+            };
+            let file = resolved(&file);
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        Ok(files)
+    }
+}
+
+/// The folder `root`'s own `.git` resolves to, as git finds it: the `.git`
+/// folder, or the folder a `.git` file names on its `gitdir:` line. `None`
+/// when there is none.
+pub fn own_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let metadata = std::fs::symlink_metadata(&dot_git).ok()?;
+    if metadata.is_file() {
+        let named = read_git_file(&dot_git)?;
+        let named = if named.is_absolute() {
+            named
+        } else {
+            root.join(named)
+        };
+        return Some(resolved(&named));
+    }
+    dot_git.canonicalize().ok()
+}
+
+/// The folder a `.git` file names on its `gitdir:` line.
+fn read_git_file(file: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+
+    let mut text = String::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(GIT_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let named = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    (!named.is_empty()).then(|| PathBuf::from(named))
+}
+
+/// `git` in `cwd` with [`GUARD_ARGS`], without the variables that would
+/// point it elsewhere, and without a terminal to ask on.
+fn guarded_command(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(GUARD_ARGS)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in GIT_REPOSITORY_ENV {
+        command.env_remove(name);
+    }
+    crate::process::prepare_non_interactive_command(&mut command);
+    command
+}
+
+/// Runs `command`, a git command for `cwd`, and returns its standard output,
+/// or its error.
+fn run(command: Command, cwd: &Path) -> Result<String, String> {
+    let output = crate::process::spawn_user_trusted(command, "git-guard", cwd)
+        .and_then(|(child, process_job, _receipt)| {
+            crate::process::wait_for_child_output_with_timeout_or_cancel_and_limit(
+                child,
+                process_job,
+                GUARD_TIMEOUT,
+                &|| false,
+                GUARD_OUTPUT_BYTES,
+            )
+        })
+        .map_err(|error| format!("failed to run git: {error}"))?;
+    if output.status.success() && !output.timed_out && !output.output_was_omitted() {
+        Ok(output.stdout_text())
+    } else {
+        let stderr = output.stderr_text();
+        Err(if stderr.trim().is_empty() {
+            "git failed".to_string()
+        } else {
+            stderr.trim().to_string()
+        })
+    }
+}
+
+/// `path` as git takes it: on Windows without the `\\?\` prefix that
+/// `canonicalize` adds and git refuses.
+pub fn for_git(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str()
+        && let Ok(ordinary) = orca_platform::fs::ordinary_windows_path(text)
+    {
+        return PathBuf::from(ordinary.as_ref());
+    }
+    path.to_path_buf()
+}
+
+fn prefixed(prefix: &str, path: &Path) -> OsString {
+    let mut argument = OsString::from(prefix);
+    argument.push(path);
+    argument
+}
+
+/// `path` canonical, or with `.` and `..` taken out when it does not exist.
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                Component::CurDir => {}
+                component => normalized.push(component),
+            }
+        }
+        normalized
+    })
+}
+
+fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::{GitTrust, TrustedRepository, own_git_dir};
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {}", args.join(" "));
+    }
+
+    /// A resolved folder holding a repository with one commit.
+    fn repository() -> (tempfile::TempDir, PathBuf) {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        git(&repo, &["add", "tracked.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        (fixture, repo)
+    }
+
+    fn confined(accepted: Option<PathBuf>, writable: &[&Path]) -> GitTrust {
+        GitTrust {
+            accepted_git_dir: accepted,
+            writable_roots: Some(writable.iter().map(|root| root.to_path_buf()).collect()),
+        }
+    }
+
+    fn assert_refused(result: Result<TrustedRepository, String>) -> String {
+        let error = result.expect_err("refused");
+        assert!(
+            error.contains("refusing to run git outside the sandbox"),
+            "{error}"
+        );
+        error
+    }
+
+    #[test]
+    fn a_repository_the_commands_cannot_write_is_used() {
+        let (_fixture, repo) = repository();
+        let workspace = repo.join("sub");
+        std::fs::create_dir(&workspace).unwrap();
+
+        let found = confined(None, &[&workspace])
+            .repository(&workspace)
+            .unwrap();
+
+        assert_eq!(found.git_dir.canonicalize().unwrap(), repo.join(".git"));
+        assert_eq!(found.work_tree.canonicalize().unwrap(), repo);
+    }
+
+    /// A repository in a folder the commands can write is used only when
+    /// it is the workspace's own, there before they ran.
+    #[test]
+    fn a_repository_the_commands_can_write_is_used_only_as_accepted() {
+        let (_fixture, repo) = repository();
+
+        assert_refused(confined(None, &[&repo]).repository(&repo));
+        let accepted = confined(own_git_dir(&repo), &[&repo]).repository(&repo);
+        assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
+    #[test]
+    fn configuration_the_commands_can_change_is_refused() {
+        let (_fixture, repo) = repository();
+        std::fs::write(repo.join("shared.gitconfig"), "[user]\n\tname = shared\n").unwrap();
+        git(
+            &repo,
+            &["config", "--local", "include.path", "../shared.gitconfig"],
+        );
+
+        let error = assert_refused(confined(own_git_dir(&repo), &[&repo]).repository(&repo));
+
+        assert!(error.contains("shared.gitconfig"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_that_only_looks_like_a_bare_repository_is_no_repository() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        git(fixture.path(), &["init", "--bare", "-q", "."]);
+
+        let error = GitTrust::default()
+            .repository(fixture.path())
+            .expect_err("no repository");
+
+        assert!(error.contains("safe.bareRepository"), "{error}");
+    }
+
+    /// Commands without a sandbox can write anywhere, so nothing narrower
+    /// is asked of the repository.
+    #[test]
+    fn a_session_without_a_sandbox_uses_the_repository_git_finds() {
+        let (_fixture, repo) = repository();
+
+        assert!(GitTrust::default().repository(&repo).is_ok());
+    }
+
+    #[test]
+    fn a_git_file_names_the_repository_folder() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let real = fixture.path().join("real-git");
+        let workspace = fixture.path().join("workspace");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join(".git"), "gitdir: ../real-git\n").unwrap();
+
+        assert_eq!(own_git_dir(&workspace), Some(real));
+        assert_eq!(own_git_dir(fixture.path()), None);
+    }
+
+    #[test]
+    fn a_command_names_the_repository_and_runs_no_monitor() {
+        let repository = TrustedRepository {
+            git_dir: PathBuf::from("/repo/.git"),
+            work_tree: PathBuf::from("/repo"),
+        };
+
+        let command = repository.command(&["status", "--short"]);
+
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                "-c",
+                "safe.bareRepository=explicit",
+                "-c",
+                "core.fsmonitor=false",
+                "--git-dir=/repo/.git",
+                "--work-tree=/repo",
+                "status",
+                "--short"
+            ]
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "GIT_DIR" && value.is_none()),
+            "a GIT_DIR in Risso's environment does not decide the repository"
+        );
+    }
+}

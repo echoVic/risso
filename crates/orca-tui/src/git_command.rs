@@ -64,11 +64,7 @@ pub(crate) fn run_git_read(
     index: Option<&Path>,
     should_cancel: impl Fn() -> bool,
 ) -> io::Result<GitCommandResult> {
-    let mut command = git_command(workspace, args)?;
-    command.env("GIT_OPTIONAL_LOCKS", "0");
-    if let Some(index) = index {
-        set_git_index_file(&mut command, index)?;
-    }
+    let mut command = read_command(workspace, args, index)?;
     orca_tools::process::prepare_non_interactive_command(&mut command);
     collect_output(
         orca_tools::process::spawn_user_trusted(command, label, workspace)?,
@@ -397,6 +393,24 @@ fn worktree_path_argument(path: &str) -> io::Result<std::borrow::Cow<'_, str>> {
     Ok(std::borrow::Cow::Borrowed(path))
 }
 
+/// A git read in `workspace`: it writes no index (`GIT_OPTIONAL_LOCKS=0`),
+/// takes no folder that only looks like a bare repository for the
+/// workspace's repository, and starts no file system monitor program, so a
+/// repository made in the workspace cannot start one on its own.
+fn read_command(workspace: &Path, args: &[&str], index: Option<&Path>) -> io::Result<Command> {
+    let guarded: Vec<&str> = orca_tools::git_guard::GUARD_ARGS
+        .iter()
+        .copied()
+        .chain(args.iter().copied())
+        .collect();
+    let mut command = git_command(workspace, &guarded)?;
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    if let Some(index) = index {
+        set_git_index_file(&mut command, index)?;
+    }
+    Ok(command)
+}
+
 fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
     #[cfg(windows)]
     let ordinary = workspace
@@ -627,6 +641,65 @@ pub(crate) mod test_repo {
 mod tests {
     use super::*;
 
+    /// Every git read the TUI makes, Review's included, writes no index,
+    /// takes no bare-looking folder for the repository and starts no file
+    /// system monitor.
+    #[test]
+    fn git_reads_run_without_the_programs_a_repository_can_name() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let command = read_command(workspace.path(), &["status", "--porcelain=v1"], None)
+            .expect("read command");
+
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                "-c",
+                "safe.bareRepository=explicit",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1"
+            ]
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "GIT_OPTIONAL_LOCKS"
+                    && value.is_some_and(|value| value == "0"))
+        );
+    }
+
+    #[test]
+    fn a_bare_looking_workspace_is_not_read_as_a_repository() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let init = Command::new("git")
+            .args(["init", "--bare", "-q", "."])
+            .current_dir(workspace.path())
+            .status()
+            .expect("git init --bare");
+        assert!(init.success());
+
+        let result = run_git(
+            workspace.path(),
+            &["rev-parse", "--absolute-git-dir"],
+            "test:git",
+            Duration::from_secs(10),
+            4096,
+        )
+        .expect("run git");
+
+        assert!(!result.success);
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("safe.bareRepository"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
     fn init_write_fixture(path: &Path) -> bool {
         let run = |args: &[&str]| run_git(path, args, "test:git", Duration::from_secs(2), 4096);
         if !run(&["--version"]).is_ok_and(|output| output.success) {
@@ -829,7 +902,8 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         make_test_program(
             &repo.path().join("git"),
-            "#!/bin/sh\n[ \"$1\" = config ] || exit 98\n/bin/chmod -x \"$0\"\n: > lookup-finished\nexit 1\n",
+            // The lookup is a read, so the guard options come first.
+            "#!/bin/sh\n[ \"$5\" = config ] || exit 98\n/bin/chmod -x \"$0\"\n: > lookup-finished\nexit 1\n",
         );
         let output = Command::new(std::env::current_exe().unwrap())
             .args([

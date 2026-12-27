@@ -1060,7 +1060,9 @@ fn isolated_subagent_cleanup_failure_returns_started_terminal() {
     run_git(repo.path(), &["add", "tracked.txt"]);
     run_git(repo.path(), &["commit", "-m", "seed"]);
 
-    let config = config(SubagentConfig::default());
+    let mut config = config(SubagentConfig::default());
+    // As the runtime does when a session starts in the repository.
+    crate::command::config::accept_workspace(&mut config, repo.path()).expect("accept workspace");
     let request = tool_types::ToolRequest {
         raw_arguments: Some(
             serde_json::json!({"mode": "sync",
@@ -1134,7 +1136,9 @@ fn isolated_subagent_panic_cleans_registered_worktree_before_returning() {
     run_git(repo.path(), &["add", "tracked.txt"]);
     run_git(repo.path(), &["commit", "-m", "seed"]);
 
-    let config = config(SubagentConfig::default());
+    let mut config = config(SubagentConfig::default());
+    // As the runtime does when a session starts in the repository.
+    crate::command::config::accept_workspace(&mut config, repo.path()).expect("accept workspace");
     let request = tool_types::ToolRequest {
         raw_arguments: Some(
             serde_json::json!({"mode": "sync",

@@ -333,6 +333,12 @@ pub struct ToolConfig {
     /// Canonical workspace path selected by the runtime.
     #[serde(skip)]
     pub workspace_read_root: Option<PathBuf>,
+    /// The folder the workspace's own `.git` resolved to when the runtime
+    /// accepted the workspace, or `None` when it had none. git runs outside
+    /// the sandbox only in a repository the session's commands could not
+    /// have made, and this one was there before they ran.
+    #[serde(skip)]
+    pub workspace_git_dir: Option<PathBuf>,
 }
 
 // Cold recovery compares the debug representation of the durable settings.
@@ -410,6 +416,7 @@ impl Default for ToolConfig {
             shell_enforcement_decision: None,
             headless_exec: false,
             workspace_read_root: None,
+            workspace_git_dir: None,
         }
     }
 }

@@ -2033,7 +2033,8 @@ fn run_subagent_worker(
         .unwrap_or(delegation);
     let effective_model = child_config.model.as_option();
 
-    let worktree_execution = match prepare_sync_worktree(source.as_ref(), isolation, &cwd) {
+    let worktree_execution = match prepare_sync_worktree(source.as_ref(), isolation, &cwd, &config)
+    {
         Ok(worktree) => worktree,
         Err(error) => {
             return sync_setup_failure(
@@ -2702,6 +2703,7 @@ fn prepare_sync_worktree(
     source: Option<&PreparedContinuation>,
     isolation: SubagentIsolation,
     parent_cwd: &Path,
+    config: &RunConfig,
 ) -> Result<SyncWorktreeExecution, String> {
     if let Some(source) = source {
         let effective_cwd = PathBuf::from(&source.compatibility.effective_cwd);
@@ -2727,7 +2729,7 @@ fn prepare_sync_worktree(
 
     match isolation {
         SubagentIsolation::None => Ok(SyncWorktreeExecution::Plain(parent_cwd.to_path_buf())),
-        SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd)
+        SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd, config)
             .map(SyncWorktreeExecution::Fresh)
             .map_err(|error| format!("failed to create subagent worktree: {error}")),
     }

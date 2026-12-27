@@ -15,6 +15,7 @@ pub mod external;
 mod external_source;
 pub mod file_admission;
 pub mod git;
+pub mod git_guard;
 pub mod glob;
 pub mod grep;
 pub mod list_files;

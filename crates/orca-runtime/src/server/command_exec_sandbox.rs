@@ -96,6 +96,47 @@ pub(crate) fn protected_metadata_for_writes(
     }
 }
 
+/// What git may run in outside the sandbox for a session with `config` in
+/// `cwd`: the repository the workspace had when the session accepted it, or
+/// one outside every folder the session's commands can write. Commands
+/// without a sandbox can write anywhere, so then nothing is narrowed; a
+/// sandbox that cannot be decided counts as one.
+pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::git_guard::GitTrust {
+    let accepted_git_dir = config.tools.workspace_git_dir.clone();
+    let sandbox = bash_sandbox_for_cwd(config, cwd).ok();
+    if sandbox
+        .as_ref()
+        .is_some_and(|sandbox| sandbox.mode == ShellSandboxMode::DangerFullAccess)
+    {
+        return orca_tools::git_guard::GitTrust {
+            accepted_git_dir,
+            writable_roots: None,
+        };
+    }
+    // As many folders as a command of the session can write, and more: the
+    // workspace, the temporary folders, and every folder granted.
+    let mut roots = vec![cwd.to_path_buf()];
+    roots.extend(config.tools.workspace_read_root.clone());
+    roots.extend(
+        config
+            .additional_working_directories
+            .iter()
+            .map(|directory| directory.path.clone()),
+    );
+    roots.extend(config.runtime_workspace_roots.iter().flatten().cloned());
+    roots.push(PathBuf::from("/tmp"));
+    roots.push(std::env::temp_dir());
+    roots.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
+    if let Some(sandbox) = sandbox {
+        roots.extend(sandbox.additional_writable_roots);
+        roots.extend(sandbox.metadata_writable_roots);
+    }
+    orca_tools::git_guard::GitTrust {
+        accepted_git_dir,
+        writable_roots: Some(roots),
+    }
+}
+
 pub(crate) fn command_exec_sandbox_mode(
     config: &RunConfig,
     options: &protocol::CommandExecOptions,
@@ -906,6 +947,32 @@ mod write_tool_tests {
                 "{mode:?} with {profile:?}"
             );
         }
+    }
+
+    /// git outside the sandbox is kept to repositories the commands could
+    /// not have made: in a sandbox it knows what they can write and which
+    /// repository the workspace had when accepted.
+    #[test]
+    fn git_trust_follows_the_sandbox_a_command_gets() {
+        let _home = crate::history::isolated_test_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let workspace = cwd.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join(".git")).unwrap();
+        let mut sandboxed = config(ApprovalMode::AutoEdit, None);
+        crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
+
+        let trust = git_trust_for_cwd(&sandboxed, &workspace);
+
+        assert_eq!(trust.accepted_git_dir, Some(workspace.join(".git")));
+        let roots = trust.writable_roots.expect("a sandbox has writable roots");
+        assert!(roots.contains(&workspace), "{roots:?}");
+        assert!(roots.contains(&std::env::temp_dir()), "{roots:?}");
+        let mut unconfined = sandboxed;
+        unconfined.approval_mode = ApprovalMode::FullAuto;
+        assert_eq!(
+            git_trust_for_cwd(&unconfined, &workspace).writable_roots,
+            None
+        );
     }
 
     #[test]

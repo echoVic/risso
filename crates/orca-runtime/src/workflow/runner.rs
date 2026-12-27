@@ -819,14 +819,16 @@ impl WorkflowRunner {
         tasks: TaskRegistry,
         cwd: &Path,
     ) -> io::Result<Self> {
+        let mut config = config;
+        if config.tools.workspace_read_root.is_none() {
+            crate::command::config::accept_workspace(&mut config, cwd)?;
+        }
         let workspace = config
             .tools
             .workspace_read_root
             .clone()
             .map_or_else(|| cwd.canonicalize(), Ok)?;
         let session_dir = tasks.workflow_session_dir(&workspace)?;
-        let mut config = config;
-        config.tools.workspace_read_root = Some(workspace.clone());
         let mut runner = Self::new(config, tasks.clone(), session_dir);
         runner.state = runner.state.with_session(tasks, workspace);
         Ok(runner)
@@ -2335,11 +2337,12 @@ impl WorkflowRunner {
             }
             scope.wait_for_capacity(Some(cancel), std::time::Duration::from_millis(50));
         }
-        let worktree_execution = prepare_workflow_child_worktree(source.as_ref(), isolation, cwd)
-            .map_err(|error| {
-            let _ = self.tasks.fail(&child_task_id, error.clone());
-            workflow_continuation_error(error)
-        })?;
+        let worktree_execution =
+            prepare_workflow_child_worktree(source.as_ref(), isolation, cwd, &self.config)
+                .map_err(|error| {
+                    let _ = self.tasks.fail(&child_task_id, error.clone());
+                    workflow_continuation_error(error)
+                })?;
         let child_cwd = worktree_execution.cwd().to_path_buf();
         let worktree_binding = worktree_execution.binding();
         let (mut workflow_child_config, mcp_registry) =
@@ -3095,6 +3098,7 @@ fn prepare_workflow_child_worktree(
     source: Option<&PreparedContinuation>,
     isolation: crate::subagent::SubagentIsolation,
     parent_cwd: &std::path::Path,
+    config: &RunConfig,
 ) -> Result<WorkflowChildWorktree, String> {
     if let Some(source) = source {
         let effective_cwd = PathBuf::from(&source.compatibility.effective_cwd);
@@ -3122,7 +3126,7 @@ fn prepare_workflow_child_worktree(
         crate::subagent::SubagentIsolation::None => {
             Ok(WorkflowChildWorktree::Plain(parent_cwd.to_path_buf()))
         }
-        crate::subagent::SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd)
+        crate::subagent::SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd, config)
             .map(WorkflowChildWorktree::Fresh)
             .map_err(|error| format!("failed to create workflow child worktree: {error}")),
     }

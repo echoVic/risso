@@ -43,9 +43,9 @@ use command_exec_manager::{
     CommandExecDrainOutcome, CommandExecManager, CommandExecPermissionPolicy, CommandExecProcess,
     CommandExecProcessSnapshot,
 };
-pub(crate) use command_exec_sandbox::protected_metadata_for_writes;
 pub use command_exec_sandbox::{CommandExecSandbox, bash_sandbox_for_cwd};
 use command_exec_sandbox::{command_exec_sandbox_mode, materialize_workspace_roots_paths};
+pub(crate) use command_exec_sandbox::{git_trust_for_cwd, protected_metadata_for_writes};
 use connection_supervisor::{
     JsonlConnectionServices, JsonlConnectionSupervisor, JsonlNonIoCloseTrigger,
     JsonlSupervisorCloseTrigger, JsonlSupervisorIoFailure,

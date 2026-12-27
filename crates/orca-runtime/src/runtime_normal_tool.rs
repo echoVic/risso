@@ -103,6 +103,19 @@ pub(crate) fn execute_runtime_normal_tool(
             };
         }
         ToolName::Bash => return execute_bash(invocation, context),
+        ToolName::GitStatus => {
+            return crate::git_status_tool::execute(
+                &invocation.request,
+                &invocation.config,
+                &invocation.cwd,
+                // As much as any tool result may hold, as the tool context
+                // gives other tools.
+                orca_tools::ToolContext::new(&invocation.cwd)
+                    .with_output_truncation(invocation.output_truncation)
+                    .max_output_bytes(),
+                || context.cancel.is_cancelled(),
+            );
+        }
         ToolName::TaskReadOutput => {
             return with_what_the_children_read(invocation, read_task_output(invocation));
         }
@@ -1357,6 +1370,41 @@ pub(crate) mod pinned_workspace_tests {
 
         assert!(workspace.join("top.txt").exists());
         assert!(workspace.join("sub/nested.txt").exists());
+    }
+
+    /// `git_status` takes the runtime's way, which checks the workspace and
+    /// runs git in the session's sandbox.
+    #[test]
+    fn git_status_is_refused_when_the_workspace_was_replaced_by_a_link() {
+        let (_fixture, workspace, config) = accepted_workspace();
+        let outside = workspace.with_file_name("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::rename(&workspace, workspace.with_file_name("moved")).unwrap();
+        link_folder_for_test(&workspace, &outside);
+        let mut invocation = crate::runtime_tool_call::tests::normal_invocation(
+            "git-status",
+            orca_core::tool_types::InterruptSemantics::WaitForTerminal,
+        );
+        invocation.config = config;
+        invocation.cwd = workspace.clone();
+        let request = orca_core::tool_types::ToolRequest {
+            id: "git-status".to_string(),
+            name: orca_core::tool_types::ToolName::GitStatus,
+            action: orca_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+
+        let result = super::execute_runtime_normal_tool_for_test(&invocation, &request);
+
+        assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(MOVED)),
+            "{result:?}"
+        );
     }
 
     #[test]

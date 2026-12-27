@@ -108,7 +108,9 @@ pub(crate) fn canonicalize_config_path(path: &Path) -> std::io::Result<PathBuf> 
 }
 
 pub(crate) fn accept_workspace(config: &mut RunConfig, cwd: &Path) -> std::io::Result<()> {
-    config.tools.workspace_read_root = Some(cwd.canonicalize()?);
+    let root = cwd.canonicalize()?;
+    config.tools.workspace_git_dir = orca_tools::git_guard::own_git_dir(&root);
+    config.tools.workspace_read_root = Some(root);
     Ok(())
 }
 
@@ -139,6 +141,10 @@ pub(crate) fn inherit_workspace(
         && let Some(root) = &accepted.tools.workspace_read_root
     {
         config.tools.workspace_read_root = Some(root.clone());
+        config
+            .tools
+            .workspace_git_dir
+            .clone_from(&accepted.tools.workspace_git_dir);
     } else {
         accept_workspace(config, cwd)?;
     }

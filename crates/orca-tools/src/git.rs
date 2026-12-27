@@ -12,7 +12,9 @@ pub fn status(request: &ToolRequest, cwd: &Path, max_bytes: usize) -> ToolResult
     status_or_cancel(request, cwd, max_bytes, || false)
 }
 
-/// Like [`status`], but skips or stops git when `should_cancel` says so.
+/// Like [`status`], but skips or stops git when `should_cancel` says so. git
+/// runs on the host here: the runtime runs `git_status` inside the session's
+/// sandbox instead wherever the session's commands run in one.
 pub fn status_or_cancel(
     request: &ToolRequest,
     cwd: &Path,
@@ -39,58 +41,103 @@ pub fn status_or_cancel(
                 retained_bytes,
             )
         });
-
     match output {
-        Ok(output) if output.termination == crate::process::CommandTermination::Cancelled => {
-            ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None)
-        }
-        Ok(output) if output.status.success() && !output.timed_out => {
-            let stdout = output.stdout_text();
-            let text = if stdout.trim().is_empty() {
-                "(no changes)".to_string()
-            } else {
-                stdout
-            };
-            let (text, truncated) = truncate_output(text, max_bytes);
-            let text =
-                crate::process::preserve_ingress_omission_notice(text, output.stdout_omitted_bytes);
-            ToolResult::completed(request, text, output.output_was_omitted() || truncated)
-        }
-        Ok(output) => {
-            let stderr = output.stderr_text().trim().to_string();
-            ToolResult::failed(
-                request,
-                if output.timed_out {
-                    if stderr.is_empty() {
-                        "git status timed out after 120s".to_string()
-                    } else {
-                        format!("git status timed out after 120s: {stderr}")
-                    }
-                } else {
-                    stderr
-                },
-                output.status.code(),
-            )
-        }
+        Ok(output) => status_result(
+            request,
+            StatusRun {
+                success: output.status.success(),
+                exit_code: output.status.code(),
+                timed_out: output.timed_out,
+                cancelled: output.termination == crate::process::CommandTermination::Cancelled,
+                stdout_omitted_bytes: output.stdout_omitted_bytes,
+                output_omitted: output.output_was_omitted(),
+                stdout: output.stdout_text(),
+                stderr: output.stderr_text(),
+            },
+            max_bytes,
+        ),
         Err(error) => {
             ToolResult::failed(request, format!("failed to run git status: {error}"), None)
         }
     }
 }
 
-/// `git status --short` as Risso runs it outside the sandbox, without
-/// starting a program the repository's config names. The file system monitor
-/// hook (`core.fsmonitor`) is turned off, and `--no-optional-locks` keeps git
-/// from writing the index, which would run the `post-index-change` hook.
-/// Both reach git's runs in submodules too, and neither changes the output.
-/// Content filters the repository's attributes name still run.
-pub const STATUS_ARGS: [&str; 5] = [
+/// How long `git status` may run before it is stopped.
+pub const STATUS_TIMEOUT: Duration = GIT_STATUS_TIMEOUT;
+
+/// What one run of [`STATUS_ARGS`] produced, on the host or in a sandbox.
+#[derive(Debug, Default)]
+pub struct StatusRun {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    /// Bytes of standard output left out before Risso received the rest.
+    pub stdout_omitted_bytes: usize,
+    /// Whether any output was left out before Risso received the rest.
+    pub output_omitted: bool,
+}
+
+/// The `git_status` result for `run`: the short status, or `(no changes)`,
+/// cut to `max_bytes`; git's error when it failed.
+pub fn status_result(request: &ToolRequest, run: StatusRun, max_bytes: usize) -> ToolResult {
+    if run.cancelled {
+        return ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None);
+    }
+    if run.success && !run.timed_out {
+        let text = if run.stdout.trim().is_empty() {
+            "(no changes)".to_string()
+        } else {
+            run.stdout
+        };
+        let (text, truncated) = truncate_output(text, max_bytes);
+        let text = crate::process::preserve_ingress_omission_notice(text, run.stdout_omitted_bytes);
+        return ToolResult::completed(request, text, run.output_omitted || truncated);
+    }
+    let stderr = run.stderr.trim().to_string();
+    ToolResult::failed(
+        request,
+        if run.timed_out {
+            if stderr.is_empty() {
+                "git status timed out after 120s".to_string()
+            } else {
+                format!("git status timed out after 120s: {stderr}")
+            }
+        } else {
+            stderr
+        },
+        run.exit_code,
+    )
+}
+
+/// `git status --short` as Risso runs it, without starting a program the
+/// repository's config names where it can avoid it: the file system monitor
+/// hook (`core.fsmonitor`) is turned off, `--no-optional-locks` keeps git
+/// from writing the index, which would run the `post-index-change` hook, and
+/// `safe.bareRepository=explicit` keeps git from taking a folder that only
+/// looks like a bare repository for the workspace's repository. All three
+/// reach git's runs in submodules too, and none changes the output of an
+/// ordinary repository.
+pub const STATUS_ARGS: [&str; 7] = [
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
+    "-c",
+    "safe.bareRepository=explicit",
     "status",
     "--short",
 ];
+
+/// [`STATUS_ARGS`] as one command line for a shell: `git` and the arguments,
+/// none of which needs quoting.
+pub fn status_command_line() -> String {
+    std::iter::once("git")
+        .chain(STATUS_ARGS)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// `git status --short` in `cwd`; see [`STATUS_ARGS`].
 fn status_command(cwd: &Path) -> Command {
@@ -147,9 +194,46 @@ mod tests {
                 "--no-optional-locks",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "safe.bareRepository=explicit",
                 "status",
                 "--short"
             ]
+        );
+        assert_eq!(
+            status_command_line(),
+            "git --no-optional-locks -c core.fsmonitor=false -c safe.bareRepository=explicit status --short"
+        );
+    }
+
+    /// A folder at the workspace root that only looks like a bare
+    /// repository is not taken for the workspace's repository.
+    #[test]
+    fn git_status_does_not_take_a_bare_looking_folder_for_the_repository() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let init = Command::new("git")
+            .args(["init", "--bare", "-q", "."])
+            .current_dir(workspace.path())
+            .status()
+            .expect("git init --bare");
+        assert!(init.success());
+        let request = ToolRequest {
+            id: "git-status-bare".to_string(),
+            name: ToolName::GitStatus,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+
+        let result = status(&request, workspace.path(), 4 * 1024);
+
+        assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("safe.bareRepository")),
+            "{result:?}"
         );
     }
 
