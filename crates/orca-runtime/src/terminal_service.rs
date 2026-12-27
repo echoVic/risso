@@ -60,6 +60,7 @@ struct TerminalSessionState {
     deadline_after: Option<Duration>,
     requested_terminal: ShellTerminalMode,
     effective_terminal: ShellTerminalMode,
+    model_input: ModelPtyInput,
     terminal: Option<TerminalState>,
     finish_error: Option<String>,
     background_notifiable: bool,
@@ -71,6 +72,27 @@ struct TerminalSessionState {
     network_proxy: Option<RuntimeNetworkProxy>,
     network_block_receiver: Option<Receiver<RuntimeNetworkBlockRequest>>,
     pending_network_block: Option<RuntimeNetworkBlockRequest>,
+}
+
+/// ConPTY expects CR for Enter. A CRLF can span two task_send_input calls.
+#[derive(Clone, Copy, Default)]
+struct ModelPtyInput {
+    after_cr: bool,
+}
+
+impl ModelPtyInput {
+    fn translate(&mut self, input: &str) -> String {
+        let mut translated = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match ch {
+                '\n' if self.after_cr => {}
+                '\n' => translated.push('\r'),
+                _ => translated.push(ch),
+            }
+            self.after_cr = ch == '\r';
+        }
+        translated
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1042,7 +1064,7 @@ impl TerminalServiceState {
     }
 
     fn write(&mut self, session_id: &str, chars: &str) -> io::Result<()> {
-        let session = self.sessions.get(session_id).ok_or_else(|| {
+        let session = self.sessions.get_mut(session_id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("unknown terminal session: {session_id}"),
@@ -1054,7 +1076,16 @@ impl TerminalServiceState {
                 format!("terminal session has already completed: {session_id}"),
             ));
         }
-        self.manager.write_stdin(session_id, chars)
+        if cfg!(windows) && session.effective_terminal.is_pty() {
+            // A failed write must not swallow a leading LF on the next call.
+            let mut input = session.model_input;
+            self.manager
+                .write_stdin(session_id, &input.translate(chars))?;
+            session.model_input = input;
+            Ok(())
+        } else {
+            self.manager.write_stdin(session_id, chars)
+        }
     }
 
     fn poll(
@@ -1633,6 +1664,7 @@ impl TerminalSessionState {
             deadline_after: None,
             requested_terminal: handle.requested_terminal,
             effective_terminal: handle.effective_terminal,
+            model_input: ModelPtyInput::default(),
             terminal: None,
             finish_error: None,
             background_notifiable: false,
@@ -2006,6 +2038,7 @@ mod tests {
                 deadline_after: None,
                 requested_terminal: ShellTerminalMode::pipe(),
                 effective_terminal: ShellTerminalMode::pipe(),
+                model_input: ModelPtyInput::default(),
                 terminal: None,
                 finish_error: None,
                 background_notifiable: false,
@@ -2269,6 +2302,53 @@ mod tests {
         assert_eq!(completed.status, "completed");
         assert_eq!(completed.output, "resumed");
         server.join().expect("upstream server");
+    }
+
+    #[test]
+    fn model_pty_input_sends_one_enter_per_line_across_writes() {
+        let mut input = ModelPtyInput::default();
+        assert_eq!(
+            input.translate("one\r\ntwo\n终端\u{1a}"),
+            "one\rtwo\r终端\u{1a}"
+        );
+        assert_eq!(input.translate("a\r"), "a\r");
+        assert_eq!(input.translate("\nb"), "b");
+        assert_eq!(input.translate("\r"), "\r");
+        assert_eq!(input.translate("\r"), "\r");
+        assert_eq!(input.translate("\n"), "");
+        assert_eq!(input.translate("\n"), "\r");
+        assert_eq!(input.translate("\n"), "\r");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_model_writes_to_an_effective_pty_translate_newlines() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut state = TerminalServiceState::new(test_registry(cwd.path()), None);
+        // Back the session with a pipe to capture the exact bytes sent to
+        // the writer before a console could interpret them as keystrokes.
+        let handle = spawn_writable_pipe(
+            &mut state,
+            cwd.path(),
+            r#"node -e "process.stdin.pipe(require('fs').createWriteStream('received'))""#,
+        );
+        state.write(&handle.id, "pipe\n").unwrap();
+        state
+            .sessions
+            .get_mut(&handle.id)
+            .unwrap()
+            .effective_terminal = ShellTerminalMode::pty(None, None);
+        state.write(&handle.id, "a\r").unwrap();
+        state.write(&handle.id, "\nb\n").unwrap();
+        // Server protocol writes go straight to the manager.
+        state.manager.write_stdin(&handle.id, "raw\r\n").unwrap();
+        state.manager.close_stdin(&handle.id).unwrap();
+        let output = state.manager.wait(&handle.id, SHELL_START_TIMEOUT).unwrap();
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        assert_eq!(
+            std::fs::read(cwd.path().join("received")).unwrap(),
+            b"pipe\na\rb\rraw\r\n"
+        );
     }
 
     #[test]

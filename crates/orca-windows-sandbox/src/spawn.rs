@@ -10,7 +10,6 @@ use orca_platform::process::{
     ProcessAttributeList, ProcessJob, batch_command_line, is_windows_batch_file,
     lock_windows_spawn, validate_windows_environment_entry, windows_launch_current_dir,
 };
-use orca_platform::terminal::normalize_pty_input;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
     SetHandleInformation, WAIT_OBJECT_0,
@@ -287,7 +286,7 @@ impl SandboxedPtyInput {
             .writer
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "sandbox PTY is closed"))?;
-        writer.write_all(&normalize_pty_input(input))?;
+        writer.write_all(input)?;
         writer.flush()
     }
 
