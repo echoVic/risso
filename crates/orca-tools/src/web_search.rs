@@ -484,9 +484,6 @@ fn search_client() -> Result<reqwest::Client, SearchError> {
     let builder = orca_mcp::http::client_builder().timeout(SEARCH_TIMEOUT);
     #[cfg(any(test, feature = "test-utils"))]
     let builder = builder.no_proxy();
-    // A scripted response must not redirect a search off the local listener.
-    #[cfg(feature = "test-utils")]
-    let builder = builder.redirect(reqwest::redirect::Policy::none());
     builder.build().map_err(|error| {
         SearchError::Failed(format!(
             "failed to build web search client: {}",
