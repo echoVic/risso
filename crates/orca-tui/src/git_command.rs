@@ -1069,6 +1069,13 @@ mod tests {
                 git_program_on(workspace.path(), Some(&planted_first)).unwrap(),
                 system_git
             );
+            // A link in the workspace to the system's git is passed over
+            // too: what the workspace holds can change before git runs.
+            let linked = workspace.path().join("linked");
+            std::fs::create_dir(&linked).unwrap();
+            std::os::unix::fs::symlink(&system_git, linked.join("git")).unwrap();
+            let through_a_link = git_program_on(workspace.path(), Some(linked.as_os_str()));
+            assert!(through_a_link.is_err(), "{through_a_link:?}");
         }
     }
 

@@ -203,13 +203,17 @@ const GIT_PROGRAM: &str = if cfg!(windows) { "git.exe" } else { "git" };
 
 /// The git to run outside the sandbox: the first on the search path `path`
 /// in an absolute folder that, resolved, is outside every one of `roots`,
-/// the folders the session's commands can write. A git those commands put
-/// on the search path, or link to from it, is passed over; with no git
-/// elsewhere, git is refused.
+/// the folders the session's commands can write, itself resolving outside
+/// them too, named as it resolves (see
+/// [`orca_platform::shell::resolve_program_outside`]) in the spelling git
+/// takes ([`for_git`]). A folder those commands can write is passed over
+/// whole, whatever it holds; with no git elsewhere, git is refused.
 pub fn git_program_in(path: Option<&OsStr>, roots: &[PathBuf]) -> Result<PathBuf, String> {
-    orca_platform::shell::resolve_program_outside(GIT_PROGRAM, path, roots).ok_or_else(|| {
-        "refusing to run git outside the sandbox: found no git on the search path (PATH) outside the folders this session's commands can change".to_string()
-    })
+    orca_platform::shell::resolve_program_outside(GIT_PROGRAM, path, roots)
+        .map(|program| for_git(&program))
+        .ok_or_else(|| {
+            "refusing to run git outside the sandbox: found no git on the search path (PATH) outside the folders this session's commands can change".to_string()
+        })
 }
 
 /// The temporary folders a sandbox lets commands write unless its settings
@@ -366,6 +370,11 @@ mod tests {
         program
     }
 
+    /// `program` as the guard runs it: resolved, in the spelling git takes.
+    fn as_run(program: &Path) -> PathBuf {
+        super::for_git(&program.canonicalize().unwrap())
+    }
+
     fn search_path(folders: &[&Path]) -> std::ffi::OsString {
         std::env::join_paths(folders).unwrap()
     }
@@ -506,7 +515,7 @@ mod tests {
         let found = git_program_in(Some(&search_path(&[&writable, &elsewhere])), &roots);
         let refused = git_program_in(Some(&search_path(&[&writable])), &roots);
 
-        assert_eq!(found, Ok(expected));
+        assert_eq!(found, Ok(as_run(&expected)));
         let error = refused.expect_err("refused");
         assert!(
             error.contains("refusing to run git outside the sandbox"),
@@ -536,6 +545,33 @@ mod tests {
         assert!(found.is_err(), "{found:?}");
     }
 
+    /// A folder the commands can write is passed over whole, even when the
+    /// git in it links to a git outside: what the folder holds can change
+    /// before git runs. The git found after it is run as it resolves, and
+    /// so is one that a folder outside reaches through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_folder_holding_a_link_to_a_real_git_is_passed_over() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let writable = fixture.path().join("writable");
+        let system = fixture.path().join("system");
+        let real = fake_git(&system);
+        std::fs::create_dir(&writable).unwrap();
+        crate::tests::symlink(&real, writable.join("git")).unwrap();
+        let linked = fixture.path().join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        crate::tests::symlink(&real, linked.join("git")).unwrap();
+        let roots = [writable.clone()];
+
+        let alone = git_program_in(Some(&search_path(&[&writable])), &roots);
+        let first = git_program_in(Some(&search_path(&[&writable, &system])), &roots);
+        let through_a_link = git_program_in(Some(&search_path(&[&linked])), &roots);
+
+        assert!(alone.is_err(), "{alone:?}");
+        assert_eq!(first, Ok(as_run(&real)));
+        assert_eq!(through_a_link, Ok(as_run(&real)));
+    }
+
     /// A relative folder on the search path names a folder relative to
     /// wherever git is looked up, so git is not looked up there.
     #[cfg(unix)]
@@ -552,7 +588,7 @@ mod tests {
 
         assert_eq!(
             git_program_in(Some(&search_path(&[&folder])), &[]),
-            Ok(expected)
+            Ok(as_run(&expected))
         );
         let found = git_program_in(Some(&search_path(&[&relative])), &[]);
         assert!(found.is_err(), "{found:?}");
@@ -572,7 +608,7 @@ mod tests {
         assert!(error.contains("no git"), "{error}");
 
         let found = GitTrust::default().repository(&repo).unwrap();
-        assert!(found.program.is_absolute(), "{:?}", found.program);
+        assert_eq!(found.program, as_run(&found.program), "kept as it resolves");
         assert_eq!(
             found.command(&["status"]).get_program(),
             found.program.as_os_str()
