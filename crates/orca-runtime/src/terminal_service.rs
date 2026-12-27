@@ -1750,6 +1750,7 @@ fn prepare_shell_command(
     let metadata_writable_directories = sandbox.metadata_writable_roots;
     Ok((
         ShellSessionCommand {
+            pinned_root: request.config.tools.workspace_read_root.clone(),
             command: request.command.to_string(),
             argv: None,
             cwd: request.cwd.to_path_buf(),

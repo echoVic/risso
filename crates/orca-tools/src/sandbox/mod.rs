@@ -139,6 +139,22 @@ pub fn workspace_metadata_containing(workspace: &Path, path: &Path) -> Option<&'
     })
 }
 
+/// A command that only says the workspace moved, when `resolved_cwd`, the
+/// folder the sandbox resolved the command's folder to, is not inside
+/// `pinned`, the workspace the session accepted. The runtime refuses such a
+/// command before it gets here; this holds when the folder is swapped for a
+/// link in between, because the sandbox enforces the path it resolved now.
+#[cfg(unix)]
+pub(crate) fn outside_pinned_root(resolved_cwd: &Path, pinned: Option<&Path>) -> Option<Command> {
+    let pinned = pinned.filter(|pinned| !resolved_cwd.starts_with(pinned))?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "printf '%s\\n' \"$1\" >&2; exit 1", "sh"])
+        .arg(crate::workspace_moved(pinned))
+        .current_dir("/");
+    Some(command)
+}
+
 pub fn is_safe_metadata_writable_root(path: &Path) -> bool {
     if !is_protected_metadata_root(path) {
         return false;
@@ -149,6 +165,101 @@ pub fn is_safe_metadata_writable_root(path: &Path) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Ok(metadata) => !metadata.file_type().is_symlink(),
         Err(_) => false,
+    }
+}
+
+/// The sandbox resolves the command's folder again when it builds its
+/// policy. A command whose folder now resolves outside the workspace the
+/// session accepted is refused there, so a folder swapped for a link after
+/// the runtime's check does not become the folder the sandbox lets it write.
+#[cfg(all(test, unix))]
+mod pinned_root_tests {
+    use super::*;
+
+    const MOVED: &str = "workspace path changed while Risso was running";
+
+    fn workspace_write(cwd: &Path, pinned: Option<&Path>) -> Command {
+        workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: pinned,
+            command: "echo planted > planted.txt",
+            cwd,
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        })
+    }
+
+    fn read_only(cwd: &Path, pinned: Option<&Path>) -> Command {
+        read_only_bash_command(ReadOnlySandboxCommandContext {
+            pinned_root: pinned,
+            command: "echo planted > planted.txt",
+            cwd,
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            denied_roots: &[],
+            network_access: false,
+            allow_global_read: true,
+            allowed_unix_socket_roots: &[],
+        })
+    }
+
+    fn says_the_workspace_moved(command: &Command) -> bool {
+        command
+            .get_args()
+            .any(|argument| argument.to_string_lossy().contains(MOVED))
+    }
+
+    #[test]
+    fn a_command_whose_folder_now_resolves_outside_the_workspace_is_refused() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let pinned = workspace.clone();
+        std::fs::rename(&workspace, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &workspace).unwrap();
+
+        for mut command in [
+            workspace_write(&workspace, Some(&pinned)),
+            read_only(&workspace, Some(&pinned)),
+        ] {
+            assert!(says_the_workspace_moved(&command), "{command:?}");
+            let output = command.output().unwrap();
+
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(MOVED));
+        }
+        assert!(!outside.join("planted.txt").exists());
+    }
+
+    #[test]
+    fn a_command_in_the_workspace_gets_its_sandbox() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join("sub")).unwrap();
+
+        for cwd in [workspace.clone(), workspace.join("sub")] {
+            assert!(!says_the_workspace_moved(&workspace_write(
+                &cwd,
+                Some(&workspace)
+            )));
+            assert!(!says_the_workspace_moved(&read_only(
+                &cwd,
+                Some(&workspace)
+            )));
+        }
+        assert!(!says_the_workspace_moved(&workspace_write(
+            &workspace, None
+        )));
     }
 }
 
@@ -186,6 +297,10 @@ pub(crate) fn linux_platform_default_read_roots() -> Vec<PathBuf> {
 pub struct WorkspaceWriteSandboxCommandContext<'a> {
     pub command: &'a str,
     pub cwd: &'a Path,
+    /// The resolved workspace the session accepted, when there is one: the
+    /// command is refused unless the folder the sandbox resolves `cwd` to,
+    /// and allows writes below, is inside it.
+    pub pinned_root: Option<&'a Path>,
     pub readable_roots: &'a [PathBuf],
     pub additional_roots: &'a [PathBuf],
     /// Roots explicitly escalated to write workspace metadata
@@ -205,6 +320,8 @@ pub struct WorkspaceWriteSandboxCommandContext<'a> {
 pub struct ReadOnlySandboxCommandContext<'a> {
     pub command: &'a str,
     pub cwd: &'a Path,
+    /// As for [`WorkspaceWriteSandboxCommandContext::pinned_root`].
+    pub pinned_root: Option<&'a Path>,
     pub readable_roots: &'a [PathBuf],
     pub additional_roots: &'a [PathBuf],
     pub metadata_writable_roots: &'a [PathBuf],
@@ -216,6 +333,7 @@ pub struct ReadOnlySandboxCommandContext<'a> {
 
 pub fn bash_command(command: &str, cwd: &Path) -> Command {
     workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+        pinned_root: None,
         command,
         cwd,
         readable_roots: &[],
@@ -242,6 +360,7 @@ pub fn bash_command_with_additional_roots(
     additional_roots: &[PathBuf],
 ) -> Command {
     workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+        pinned_root: None,
         command,
         cwd,
         readable_roots: &[],
@@ -744,7 +863,11 @@ mod platform {
     pub fn workspace_write_bash_command(
         context: WorkspaceWriteSandboxCommandContext<'_>,
     ) -> Command {
-        crate::sandbox::linux::sandbox_command(workspace_write_request(&context))
+        let request = workspace_write_request(&context);
+        if let Some(refusal) = outside_pinned_root(&request.policy.cwd, context.pinned_root) {
+            return refusal;
+        }
+        crate::sandbox::linux::sandbox_command(request)
     }
 
     #[cfg(target_os = "linux")]
@@ -930,7 +1053,11 @@ mod platform {
 
     #[cfg(target_os = "linux")]
     pub fn read_only_bash_command(context: ReadOnlySandboxCommandContext<'_>) -> Command {
-        crate::sandbox::linux::sandbox_command(read_only_request(&context))
+        let request = read_only_request(&context);
+        if let Some(refusal) = outside_pinned_root(&request.policy.cwd, context.pinned_root) {
+            return refusal;
+        }
+        crate::sandbox::linux::sandbox_command(request)
     }
 
     #[cfg(target_os = "linux")]
@@ -1079,6 +1206,7 @@ mod platform {
             let git_dir = workspace.join(".git").canonicalize().unwrap();
             let read_only = [git_dir.join("config"), git_dir.join("hooks")];
             let context = WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
                 command: "printf ok > .git/probe; printf x >> .git/config; printf y > .git/hooks/pre-commit; true",
                 cwd: &workspace,
                 readable_roots: &[],
@@ -1155,6 +1283,7 @@ mod platform {
         fn restricted_compatibility_commands_fail_closed() {
             let cwd = std::env::current_dir().expect("current directory");
             let command = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
                 command: "Write-Output orca",
                 cwd: &cwd,
                 readable_roots: &[],

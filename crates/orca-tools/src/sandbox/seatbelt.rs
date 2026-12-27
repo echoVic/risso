@@ -83,6 +83,7 @@ struct ReadOnlyProfileContext<'a> {
 
 pub fn bash_command(command: &str, cwd: &Path) -> Command {
     workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+        pinned_root: None,
         command,
         cwd,
         readable_roots: &[],
@@ -103,6 +104,7 @@ pub fn bash_command_with_additional_roots(
     additional_roots: &[PathBuf],
 ) -> Command {
     workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+        pinned_root: None,
         command,
         cwd,
         readable_roots: &[],
@@ -122,6 +124,12 @@ pub fn workspace_write_bash_command(context: WorkspaceWriteSandboxCommandContext
         .cwd
         .canonicalize()
         .unwrap_or_else(|_| normalize_path_for_seatbelt(context.cwd));
+    // The profile allows writes below this resolved path, and Seatbelt
+    // matches the paths a process resolves at access time against it.
+    if let Some(refusal) = crate::sandbox::outside_pinned_root(&canonical_cwd, context.pinned_root)
+    {
+        return refusal;
+    }
     let canonical_readable_roots = context
         .readable_roots
         .iter()
@@ -182,6 +190,10 @@ pub fn read_only_bash_command(context: ReadOnlySandboxCommandContext<'_>) -> Com
         .cwd
         .canonicalize()
         .unwrap_or_else(|_| normalize_path_for_seatbelt(context.cwd));
+    if let Some(refusal) = crate::sandbox::outside_pinned_root(&canonical_cwd, context.pinned_root)
+    {
+        return refusal;
+    }
     let canonical_readable_roots = context
         .readable_roots
         .iter()
@@ -758,6 +770,7 @@ mod tests {
         let workspace = TempDir::new().unwrap();
 
         let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
             command: &format!("/usr/bin/nc -z -w 1 127.0.0.1 {port}"),
             cwd: workspace.path(),
             readable_roots: &[],
@@ -805,6 +818,7 @@ mod tests {
         let helper_command = "\"$ORCA_SEATBELT_SOCKET_HELPER\" --exact sandbox::seatbelt::tests::unix_socket_client_helper --nocapture";
 
         let mut allowed = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
             command: helper_command,
             cwd: workspace.path(),
             readable_roots: &[],
@@ -832,6 +846,7 @@ mod tests {
         assert_eq!(payload, "connected");
 
         let mut blocked = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
             command: helper_command,
             cwd: workspace.path(),
             readable_roots: &[],
@@ -936,6 +951,7 @@ mod tests {
         for path in [orca.join("secret.txt"), risso.join("secret.txt")] {
             let command = format!("/bin/cat '{}'", path.display());
             let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
                 command: &command,
                 cwd: &root,
                 readable_roots: &[],
@@ -970,6 +986,7 @@ mod tests {
         std::fs::create_dir_all(backup_auth.parent().unwrap()).unwrap();
         std::fs::write(&backup_auth, "credential\n").unwrap();
         let context = WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
             cwd: Path::new("/workspace"),
             readable_roots: &[],
             additional_roots: &[],
@@ -1003,6 +1020,7 @@ mod tests {
         if available() {
             let command = format!("/bin/cat '{}'", backup_auth.display());
             let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
                 command: &command,
                 cwd: account.path(),
                 readable_roots: &[],
@@ -1132,6 +1150,7 @@ mod tests {
         let workspace = TempDir::new().unwrap();
         let command = "sleep 0.2 & child=$!; kill -TERM \"$child\"; rc=$?; wait \"$child\" || true; exit \"$rc\"";
         let output = read_only_bash_command(ReadOnlySandboxCommandContext {
+            pinned_root: None,
             command,
             cwd: workspace.path(),
             readable_roots: &[],
@@ -1323,6 +1342,7 @@ mod tests {
         let read_only = [git_dir.join("config"), git_dir.join("hooks")];
 
         let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
             command: "printf ok > .git/probe; printf x >> .git/config; printf y > .git/hooks/pre-commit; true",
             cwd: &workspace,
             readable_roots: &[],
@@ -1592,6 +1612,7 @@ mod tests {
         let target = metadata_target.join("blocked.txt");
 
         let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
             command: &format!("printf blocked > {}", target.display()),
             cwd: &workspace,
             readable_roots: &[],
@@ -1623,6 +1644,7 @@ mod tests {
         // Only an explicit metadata escalation may override the default
         // protection and write workspace metadata.
         let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
             command: &format!("printf allowed > {}", target.display()),
             cwd: workspace.path(),
             readable_roots: &[],
@@ -1700,6 +1722,7 @@ mod tests {
         let target = git_dir.join("blocked.txt");
 
         let output = read_only_bash_command(ReadOnlySandboxCommandContext {
+            pinned_root: None,
             command: &format!("printf blocked > {}", target.display()),
             cwd: &workspace,
             readable_roots: &[],
@@ -1836,6 +1859,7 @@ mod tests {
             blocked.display()
         );
         let output: Output = read_only_bash_command(ReadOnlySandboxCommandContext {
+            pinned_root: None,
             command: &command_text,
             cwd: &workspace_path,
             readable_roots: &[readable_path],
@@ -1862,6 +1886,7 @@ mod tests {
         let workspace = TempDir::new().unwrap();
         let roots = platform_default_read_roots();
         let output = read_only_bash_command(ReadOnlySandboxCommandContext {
+            pinned_root: None,
             command: "echo hi",
             cwd: workspace.path(),
             readable_roots: &roots,

@@ -64,6 +64,11 @@ pub struct ShellSessionCommand {
     pub description: String,
     pub terminal: ShellTerminalMode,
     pub sandbox: ShellSandboxMode,
+    /// The resolved workspace the session accepted, when there is one. The
+    /// sandbox refuses to start the command unless the folder it resolves
+    /// `cwd` to is inside it: the folder can be swapped for a link between
+    /// the runtime's check and the sandbox's own resolution of the path.
+    pub pinned_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -557,6 +562,7 @@ impl RuntimeShellSessionManager {
                     exclude_slash_tmp,
                 } => orca_tools::sandbox::workspace_write_bash_command(
                     orca_tools::sandbox::WorkspaceWriteSandboxCommandContext {
+                        pinned_root: command.pinned_root.as_deref(),
                         command: &command.command,
                         cwd: &command.cwd,
                         readable_roots: &command.additional_readable_directories,
@@ -575,6 +581,7 @@ impl RuntimeShellSessionManager {
                     allow_global_read,
                 } => orca_tools::sandbox::read_only_bash_command(
                     orca_tools::sandbox::ReadOnlySandboxCommandContext {
+                        pinned_root: command.pinned_root.as_deref(),
                         command: &command.command,
                         cwd: &command.cwd,
                         readable_roots: &command.additional_readable_directories,
@@ -2480,6 +2487,7 @@ mod tests {
             .join("orca-shell-test-workspace");
         let approved = cwd.join("approved-output");
         let command = ShellSessionCommand {
+            pinned_root: None,
             command: "true".to_string(),
             argv: None,
             cwd: cwd.clone(),
@@ -2593,6 +2601,7 @@ mod tests {
         let script = "process.stdout.write('restricted-conpty-ready'); setTimeout(() => {}, 1500);";
         let handle = sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: script.to_string(),
                 argv: Some(vec![
                     "node".to_string(),
@@ -2756,6 +2765,7 @@ mod tests {
         let mut sessions = RuntimeShellSessionManager::new(tasks);
         let handle = sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: "\"$ORCA_SHELL_ESCAPE_HELPER\" --exact shell_session::tests::escaped_shell_pipe_holder_helper --nocapture & printf parent-done".to_string(),
                 argv: None,
                 cwd: temp.path().to_path_buf(),

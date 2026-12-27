@@ -90,6 +90,7 @@ pub(crate) fn status_launch(
         }
     }
     Ok(StatusLaunch::Sandboxed(Box::new(ShellSessionCommand {
+        pinned_root: pinned.map(Path::to_path_buf),
         command: command_line.clone(),
         argv: Some(
             std::iter::once("git")

@@ -36,6 +36,7 @@ fn shell_sessions_do_not_inherit_orca_credentials() {
     // user-trusted process: the case a launch-class rule would miss.
     let handle = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: command.to_string(),
             argv: None,
             cwd: cwd.path().to_path_buf(),
