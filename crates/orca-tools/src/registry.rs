@@ -19,7 +19,7 @@ use orca_mcp::{McpElicitationHandler, McpRegistry, McpRequestError, client::McpC
 
 use crate::deepseek_web::DeepSeekWebAccess;
 use crate::{
-    edit, external, git, glob, grep, list_files, read_document, read_file, report_blocker, skills,
+    edit, external, glob, grep, list_files, read_document, read_file, report_blocker, skills,
     update_goal, update_plan, web_fetch, web_search, write_file,
 };
 
@@ -2501,10 +2501,12 @@ impl Tool for BuiltinTool {
                 workspace,
                 &ctx.protected_metadata,
             ),
+            // The runtime runs `git_status` in the sandbox the session's
+            // commands get (on the host only for commands without one).
+            // This arm is the fail-closed fallback for a caller that
+            // bypassed the runtime.
             BuiltinExecutor::GitStatus => {
-                git::status_or_cancel(request, ctx.cwd, ctx.max_output_bytes(), || {
-                    ctx.is_cancelled()
-                })
+                ToolResult::failed(request, "git_status must be executed by the runtime", None)
             }
             BuiltinExecutor::WebSearch => web_search::execute_in_session(
                 request,
