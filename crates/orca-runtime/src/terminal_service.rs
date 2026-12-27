@@ -581,9 +581,13 @@ impl TerminalService {
                 session_id: session_id.clone(),
                 response,
             })?;
-            // A terminal without a stdin pipe cannot be closed; that must not
-            // fail the write that already succeeded.
-            let _ = receive_response(receiver, "terminal close input");
+            // A command can exit after consuming the final write, before the
+            // supervisor receives CloseInput. Report other delivery failures.
+            if let Err(error) = receive_response(receiver, "terminal close input")?
+                && (chars.is_empty() || error.kind() != io::ErrorKind::BrokenPipe)
+            {
+                return Err(error);
+            }
         }
         self.poll_until(
             &session_id,

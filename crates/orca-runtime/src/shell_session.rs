@@ -276,7 +276,10 @@ enum ShellInput {
     #[cfg(windows)]
     WindowsSandboxPty(SandboxedPtyInput),
     #[cfg(unix)]
-    UnixPty(File),
+    UnixPty {
+        master: File,
+        closed: bool,
+    },
     #[cfg(windows)]
     WindowsPty(WindowsPtyInput),
 }
@@ -706,6 +709,16 @@ impl RuntimeShellSessionManager {
 
     pub fn close_stdin(&mut self, id: &str) -> io::Result<()> {
         let session = self.session_mut(id)?;
+        // Only an explicit end of input should send keystrokes. Cleanup also
+        // closes the handle, including when a workspace command stays alive.
+        #[cfg(unix)]
+        if let ShellInput::UnixPty {
+            master,
+            closed: false,
+        } = &mut session.stdin
+        {
+            send_pty_eof(master)?;
+        }
         session.stdin.close();
         Ok(())
     }
@@ -1739,7 +1752,15 @@ impl ShellInput {
             #[cfg(windows)]
             Self::WindowsSandboxPty(pty) => pty.write_all(input),
             #[cfg(unix)]
-            Self::UnixPty(master) => master.write_all(input),
+            Self::UnixPty {
+                master,
+                closed: false,
+            } => master.write_all(input),
+            #[cfg(unix)]
+            Self::UnixPty { closed: true, .. } => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("shell session '{id}' stdin is closed"),
+            )),
             #[cfg(windows)]
             Self::WindowsPty(pty) => pty.write_all(input),
         }
@@ -1757,7 +1778,7 @@ impl ShellInput {
             #[cfg(windows)]
             Self::WindowsSandboxPty(pty) => pty.close(),
             #[cfg(unix)]
-            Self::UnixPty(_) => {}
+            Self::UnixPty { closed, .. } => *closed = true,
             #[cfg(windows)]
             Self::WindowsPty(pty) => pty.close(),
         }
@@ -1787,7 +1808,7 @@ impl ShellInput {
             #[cfg(windows)]
             Self::WindowsSandboxPty(pty) => pty.resize(cols, rows),
             #[cfg(unix)]
-            Self::UnixPty(master) => resize_pty(master, cols, rows),
+            Self::UnixPty { master, .. } => resize_pty(master, cols, rows),
             #[cfg(windows)]
             Self::WindowsPty(pty) => pty.resize(cols, rows),
         }
@@ -2135,6 +2156,33 @@ fn configure_pty_stdio(
 }
 
 #[cfg(unix)]
+fn send_pty_eof(master: &mut File) -> io::Result<()> {
+    // The reader holds another copy of the master. Keep it open for output
+    // and use the terminal's EOF character, which the program can change.
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: the master is open and tcgetattr fills the termios on success.
+    if unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: tcgetattr succeeded above.
+    let settings = unsafe { settings.assume_init() };
+    if settings.c_lflag & libc::ICANON == 0 {
+        // In raw mode the application interprets Ctrl+D itself.
+        return master.write_all(b"\x04");
+    }
+    let eof = settings.c_cc[libc::VEOF];
+    if eof == libc::_POSIX_VDISABLE {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY EOF character is disabled",
+        ));
+    }
+    // With a partial line the first EOF delivers the buffered bytes. The
+    // next read must still return zero for a reader such as cat to finish.
+    master.write_all(&[eof, eof])
+}
+
+#[cfg(unix)]
 fn resize_pty(master: &File, cols: u16, rows: u16) -> io::Result<()> {
     #[repr(C)]
     struct Winsize {
@@ -2200,7 +2248,14 @@ impl ShellStdio {
                 let _ = child.process_mut();
                 set_nonblocking(&master)?;
                 let reader = master.try_clone()?;
-                Ok((ShellInput::UnixPty(master), Box::new(reader), None))
+                Ok((
+                    ShellInput::UnixPty {
+                        master,
+                        closed: false,
+                    },
+                    Box::new(reader),
+                    None,
+                ))
             }
             #[cfg(windows)]
             Self::WindowsPty { .. } => unreachable!("ConPTY is finalized during spawn"),
