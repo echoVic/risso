@@ -306,6 +306,7 @@ mod tests {
     #[test]
     fn a_worktree_is_added_without_the_repository_s_hooks() {
         let repository = TrustedRepository {
+            program: PathBuf::from("/usr/bin/git"),
             git_dir: PathBuf::from("/repo/.git"),
             work_tree: PathBuf::from("/repo"),
         };

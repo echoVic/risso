@@ -1,9 +1,11 @@
 //! The git commands Risso runs outside the sandbox (creating and removing a
 //! subagent's worktree, where the sandbox cannot write the repository's
 //! `.git`), kept to repositories the session's commands could not have made
-//! or changed, with nothing the repository names to start on its own.
+//! or changed, with nothing the repository names to start on its own, and
+//! run by a git program those commands could not have put on the search
+//! path.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -60,10 +62,12 @@ pub struct GitTrust {
     pub writable_roots: Option<Vec<PathBuf>>,
 }
 
-/// A repository git may run in outside the sandbox: the folders git printed
-/// for it, which are passed back to git as they are.
+/// A repository git may run in outside the sandbox: the git program that
+/// runs for it, found where the session's commands cannot have put it, and
+/// the folders git printed for it, which are passed back to git as they are.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedRepository {
+    pub program: PathBuf,
     pub git_dir: PathBuf,
     pub work_tree: PathBuf,
 }
@@ -76,8 +80,18 @@ impl GitTrust {
     /// and every configuration file git reads for it is inside that folder
     /// or outside what the commands can write. Otherwise the commands could
     /// have made the repository, or changed what it runs.
+    ///
+    /// The git that runs is looked up once, by [`git_program_in`], outside
+    /// the folders the session's commands can write; the repository's
+    /// commands run it by its path.
     pub fn repository(&self, cwd: &Path) -> Result<TrustedRepository, String> {
-        let mut command = guarded_command(cwd);
+        self.repository_on(cwd, std::env::var_os("PATH").as_deref())
+    }
+
+    /// [`GitTrust::repository`] with git looked up on the search path `path`.
+    fn repository_on(&self, cwd: &Path, path: Option<&OsStr>) -> Result<TrustedRepository, String> {
+        let program = git_program_in(path, self.writable_roots.as_deref().unwrap_or_default())?;
+        let mut command = guarded_command(&program, cwd);
         command.args(["rev-parse", "--absolute-git-dir", "--show-toplevel"]);
         let output = run(command, cwd)?;
         let mut lines = output.lines().filter(|line| !line.is_empty());
@@ -88,6 +102,7 @@ impl GitTrust {
             ));
         };
         let repository = TrustedRepository {
+            program,
             git_dir: PathBuf::from(git_dir),
             work_tree: PathBuf::from(work_tree),
         };
@@ -116,10 +131,10 @@ impl GitTrust {
 }
 
 impl TrustedRepository {
-    /// `git` with [`GUARD_ARGS`], this repository's git folder and work tree
-    /// named explicitly, and `args`, run in the work tree.
+    /// This repository's git program with [`GUARD_ARGS`], its git folder and
+    /// work tree named explicitly, and `args`, run in the work tree.
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = guarded_command(&self.work_tree);
+        let mut command = guarded_command(&self.program, &self.work_tree);
         command
             .arg(prefixed("--git-dir=", &self.git_dir))
             .arg(prefixed("--work-tree=", &self.work_tree))
@@ -166,6 +181,28 @@ impl TrustedRepository {
     }
 }
 
+/// The name git has on the search path.
+const GIT_PROGRAM: &str = if cfg!(windows) { "git.exe" } else { "git" };
+
+/// The git to run outside the sandbox: the first on the search path `path`
+/// in an absolute folder that, resolved, is outside every one of `roots`,
+/// the folders the session's commands can write. A git those commands put
+/// on the search path, or link to from it, is passed over; with no git
+/// elsewhere, git is refused.
+pub fn git_program_in(path: Option<&OsStr>, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    orca_platform::shell::resolve_program_outside(GIT_PROGRAM, path, roots).ok_or_else(|| {
+        "refusing to run git outside the sandbox: found no git on the search path (PATH) outside the folders this session's commands can change".to_string()
+    })
+}
+
+/// The temporary folders a sandbox lets commands write unless its settings
+/// leave them out: `/tmp`, the system's temporary folder and `$TMPDIR`.
+pub fn temporary_roots() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/tmp"), std::env::temp_dir()];
+    roots.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
+    roots
+}
+
 /// The folder `root`'s own `.git` resolves to, as git finds it: the `.git`
 /// folder, or the folder a `.git` file names on its `gitdir:` line. `None`
 /// when there is none.
@@ -198,10 +235,10 @@ fn read_git_file(file: &Path) -> Option<PathBuf> {
     (!named.is_empty()).then(|| PathBuf::from(named))
 }
 
-/// `git` in `cwd` with [`GUARD_ARGS`], without the variables that would
-/// point it elsewhere, and without a terminal to ask on.
-fn guarded_command(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
+/// The git `program` in `cwd` with [`GUARD_ARGS`], without the variables
+/// that would point it elsewhere, and without a terminal to ask on.
+fn guarded_command(program: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(program);
     command
         .args(GUARD_ARGS)
         .current_dir(cwd)
@@ -284,7 +321,24 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{GitTrust, TrustedRepository, own_git_dir};
+    use super::{GitTrust, TrustedRepository, git_program_in, own_git_dir};
+
+    /// A program named as git is on this platform, in `folder`.
+    fn fake_git(folder: &Path) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let program = folder.join(if cfg!(windows) { "git.exe" } else { "git" });
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        program
+    }
+
+    fn search_path(folders: &[&Path]) -> std::ffi::OsString {
+        std::env::join_paths(folders).unwrap()
+    }
 
     fn git(cwd: &Path, args: &[&str]) {
         let status = Command::new("git")
@@ -407,15 +461,105 @@ mod tests {
         assert_eq!(own_git_dir(fixture.path()), None);
     }
 
+    /// git is never run from a folder the session's commands can write: a
+    /// git there is passed over for the next on the search path, and with
+    /// none elsewhere git is refused.
+    #[test]
+    fn git_is_not_run_from_a_folder_the_commands_can_write() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let writable = fixture.path().join("writable");
+        let elsewhere = fixture.path().join("elsewhere");
+        fake_git(&writable);
+        let expected = fake_git(&elsewhere);
+        let roots = [writable.clone()];
+
+        let found = git_program_in(Some(&search_path(&[&writable, &elsewhere])), &roots);
+        let refused = git_program_in(Some(&search_path(&[&writable])), &roots);
+
+        assert_eq!(found, Ok(expected));
+        let error = refused.expect_err("refused");
+        assert!(
+            error.contains("refusing to run git outside the sandbox"),
+            "{error}"
+        );
+    }
+
+    /// A folder on the search path that leads into a folder the commands
+    /// can write, or a git that links to one there, is passed over too.
+    #[cfg(unix)]
+    #[test]
+    fn git_reached_through_a_link_into_a_writable_folder_is_not_run() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let writable = fixture.path().join("writable");
+        let planted = fake_git(&writable);
+        let linked_folder = fixture.path().join("linked-folder");
+        crate::tests::symlink(&writable, &linked_folder).unwrap();
+        let linked_program = fixture.path().join("linked-program");
+        std::fs::create_dir(&linked_program).unwrap();
+        crate::tests::symlink(&planted, linked_program.join("git")).unwrap();
+
+        let found = git_program_in(
+            Some(&search_path(&[&linked_folder, &linked_program])),
+            &[writable],
+        );
+
+        assert!(found.is_err(), "{found:?}");
+    }
+
+    /// A relative folder on the search path names a folder relative to
+    /// wherever git is looked up, so git is not looked up there.
+    #[cfg(unix)]
+    #[test]
+    fn git_is_not_looked_up_in_a_relative_folder() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let folder = fixture.path().join("bin");
+        let expected = fake_git(&folder);
+        let current = std::env::current_dir().unwrap().canonicalize().unwrap();
+        // The same folder, named from the working folder.
+        let mut relative: PathBuf = current.components().skip(1).map(|_| "..").collect();
+        relative.extend(folder.components().skip(1));
+        assert!(relative.is_relative() && relative.join("git").is_file());
+
+        assert_eq!(
+            git_program_in(Some(&search_path(&[&folder])), &[]),
+            Ok(expected)
+        );
+        let found = git_program_in(Some(&search_path(&[&relative])), &[]);
+        assert!(found.is_err(), "{found:?}");
+    }
+
+    /// The git a repository's commands run is looked up outside the folders
+    /// the session's commands can write, and the commands run it by its
+    /// path.
+    #[test]
+    fn a_repository_runs_only_a_git_found_outside_the_writable_folders() {
+        let (fixture, repo) = repository();
+        let bin = fixture.path().join("bin");
+        fake_git(&bin);
+
+        let confined = confined(own_git_dir(&repo), &[&repo, &bin]);
+        let error = assert_refused(confined.repository_on(&repo, Some(&search_path(&[&bin]))));
+        assert!(error.contains("no git"), "{error}");
+
+        let found = GitTrust::default().repository(&repo).unwrap();
+        assert!(found.program.is_absolute(), "{:?}", found.program);
+        assert_eq!(
+            found.command(&["status"]).get_program(),
+            found.program.as_os_str()
+        );
+    }
+
     #[test]
     fn a_command_names_the_repository_and_runs_no_monitor() {
         let repository = TrustedRepository {
+            program: PathBuf::from("/usr/bin/git"),
             git_dir: PathBuf::from("/repo/.git"),
             work_tree: PathBuf::from("/repo"),
         };
 
         let command = repository.command(&["status", "--short"]);
 
+        assert_eq!(command.get_program(), "/usr/bin/git");
         let arguments: Vec<_> = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())

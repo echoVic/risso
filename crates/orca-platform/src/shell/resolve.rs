@@ -407,6 +407,32 @@ pub fn resolve_program_in(program: &str, workspace: Option<&Path>) -> Option<Pat
     }
 }
 
+/// Resolve the bare program name `program` on the absolute folders of
+/// `path`, passing over a candidate that resolves inside one of
+/// `guard_roots`, as [`resolve_program_in`] does for the working directory
+/// and the workspace; here the caller names every folder to pass over.
+/// Relative folders on `path` (`.`, an empty entry, `bin`) are skipped: they
+/// name a folder relative to wherever the program is looked up. On Unix the
+/// candidate must be executable, as the operating system's own search
+/// requires; on Windows `program` is looked up as written, so it names its
+/// extension (`git.exe`).
+pub fn resolve_program_outside(
+    program: &str,
+    path: Option<&OsStr>,
+    guard_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if program.contains('/') || program.contains('\\') {
+        return None;
+    }
+    let directories = path
+        .into_iter()
+        .flat_map(env::split_paths)
+        .filter(|directory| directory.is_absolute());
+    find_on_path(&[program], directories, guard_roots, |candidate| {
+        absolute_existing_path(candidate).filter(|candidate| is_executable(candidate))
+    })
+}
+
 #[cfg(all(test, windows))]
 fn plan_program(
     program: &str,

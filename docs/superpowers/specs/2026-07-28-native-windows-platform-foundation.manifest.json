@@ -855,6 +855,13 @@
       "windows-test-portability"
     ],
     [
+      "git-guard-program-fixture",
+      "crates/orca-tools/src/git_guard.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "edit-test-unix-links",
       "crates/orca-tools/src/edit.rs",
       "unix_std_api",

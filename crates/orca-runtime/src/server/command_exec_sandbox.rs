@@ -124,9 +124,7 @@ pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::g
             .map(|directory| directory.path.clone()),
     );
     roots.extend(config.runtime_workspace_roots.iter().flatten().cloned());
-    roots.push(PathBuf::from("/tmp"));
-    roots.push(std::env::temp_dir());
-    roots.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
+    roots.extend(orca_tools::git_guard::temporary_roots());
     if let Some(sandbox) = sandbox {
         roots.extend(sandbox.additional_writable_roots);
         roots.extend(sandbox.metadata_writable_roots);

@@ -1,5 +1,6 @@
+use std::ffi::OsStr;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -411,6 +412,31 @@ fn read_command(workspace: &Path, args: &[&str], index: Option<&Path>) -> io::Re
     Ok(command)
 }
 
+/// Names a git program for the TUI's own tests that stand in for git; read
+/// only in test builds.
+#[cfg(test)]
+const TEST_GIT_PROGRAM: &str = "ORCA_TEST_GIT_PROGRAM";
+
+/// The git the TUI runs for `workspace`, by its path. The TUI runs git
+/// outside every sandbox, so the git is looked up outside the folders a
+/// session's sandboxed commands can write whatever its settings:
+/// `workspace` and the temporary folders.
+fn git_program(workspace: &Path) -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(program) = std::env::var_os(TEST_GIT_PROGRAM) {
+        return Ok(PathBuf::from(program));
+    }
+    git_program_on(workspace, std::env::var_os("PATH").as_deref())
+}
+
+/// [`git_program`] on the search path `path`.
+fn git_program_on(workspace: &Path, path: Option<&OsStr>) -> io::Result<PathBuf> {
+    let mut roots = vec![workspace.to_path_buf()];
+    roots.extend(orca_tools::git_guard::temporary_roots());
+    orca_tools::git_guard::git_program_in(path, &roots)
+        .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))
+}
+
 fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
     #[cfg(windows)]
     let ordinary = workspace
@@ -422,9 +448,10 @@ fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
                 "The workspace path is too long or unusable by Git on Windows.",
             )
         })?;
+    let program = git_program(workspace)?;
     #[cfg(windows)]
     let workspace = Path::new(ordinary.as_ref());
-    let mut command = Command::new("git");
+    let mut command = Command::new(program);
     command
         .current_dir(workspace)
         .args(args)
@@ -912,6 +939,7 @@ mod tests {
             ])
             .env(CHILD, repo.path())
             .env("PATH", repo.path())
+            .env(TEST_GIT_PROGRAM, repo.path().join("git"))
             .env_remove("GIT_SSH")
             .env_remove("GIT_SSH_COMMAND")
             .output()
@@ -994,6 +1022,7 @@ mod tests {
                 ])
                 .env(CHILD, repo.path())
                 .env("PATH", repo.path())
+                .env(TEST_GIT_PROGRAM, repo.path().join("git"))
                 .env("ORCA_TEST_STDIN_MODE", mode)
                 .output()
                 .unwrap();
@@ -1001,6 +1030,44 @@ mod tests {
                 output.status.success(),
                 "{mode}: {}",
                 String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+
+    /// The TUI runs git outside every sandbox, so it never runs a git from
+    /// a folder a session's sandboxed commands can write, the workspace or
+    /// a temporary folder: one there is passed over for the system's, and
+    /// with none elsewhere git is refused.
+    #[cfg(unix)]
+    #[test]
+    fn git_is_not_run_from_a_folder_a_session_can_write() {
+        let workspace = tempfile::tempdir().unwrap();
+        let planted = workspace.path().join("bin");
+        std::fs::create_dir(&planted).unwrap();
+        make_test_program(&planted.join("git"), "#!/bin/sh\nexit 0\n");
+        let temporary = tempfile::tempdir().unwrap();
+        make_test_program(&temporary.path().join("git"), "#!/bin/sh\nexit 0\n");
+        let planted_only = std::env::join_paths([planted.as_path(), temporary.path()]).unwrap();
+
+        let refused = git_program_on(workspace.path(), Some(&planted_only))
+            .expect_err("no git outside the folders a session can write");
+
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound);
+        assert!(
+            refused.to_string().contains("refusing to run git"),
+            "{refused}"
+        );
+        let system = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(system_git) = git_program_on(workspace.path(), Some(&system)) {
+            let planted_first = std::env::join_paths(
+                [planted.clone(), temporary.path().to_path_buf()]
+                    .into_iter()
+                    .chain(std::env::split_paths(&system)),
+            )
+            .unwrap();
+            assert_eq!(
+                git_program_on(workspace.path(), Some(&planted_first)).unwrap(),
+                system_git
             );
         }
     }
