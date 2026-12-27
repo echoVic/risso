@@ -321,6 +321,19 @@ impl RuntimeShellSessionManager {
         self.output_store.clone()
     }
 
+    pub(crate) fn record_task_terminal(&self, output: &ShellSessionOutput) -> io::Result<()> {
+        Self::record_terminal_output(&self.tasks, output).map_err(|source| {
+            io::Error::other(ShellSessionFinishError {
+                session_id: output.id.clone(),
+                source,
+            })
+        })
+    }
+
+    pub(crate) fn fail_task(&self, task_id: &str, error: String) -> io::Result<()> {
+        self.tasks.fail(task_id, error).map_err(io::Error::other)
+    }
+
     pub fn capability_receipt(&self, id: &str) -> io::Result<CapabilityReceipt> {
         self.sessions
             .get(id)
@@ -776,7 +789,7 @@ impl RuntimeShellSessionManager {
     pub(crate) fn reap_completed_preserving_output(
         &mut self,
     ) -> io::Result<Vec<io::Result<ShellSessionOutput>>> {
-        self.reap_completed_where_with_output_policy(|_| true, false)
+        self.reap_completed_where_with_output_policy(|_| true, false, false)
     }
 
     pub fn reap_completed_except(
@@ -790,14 +803,14 @@ impl RuntimeShellSessionManager {
         &mut self,
         protected_ids: &HashSet<String>,
     ) -> io::Result<Vec<io::Result<ShellSessionOutput>>> {
-        self.reap_completed_where_with_output_policy(|id| !protected_ids.contains(id), true)
+        self.reap_completed_where_with_output_policy(|id| !protected_ids.contains(id), true, true)
     }
 
     fn reap_completed_where(
         &mut self,
         should_reap: impl Fn(&str) -> bool,
     ) -> io::Result<Vec<ShellSessionOutput>> {
-        self.reap_completed_where_with_output_policy(should_reap, true)?
+        self.reap_completed_where_with_output_policy(should_reap, true, true)?
             .into_iter()
             .collect()
     }
@@ -806,6 +819,7 @@ impl RuntimeShellSessionManager {
         &mut self,
         should_reap: impl Fn(&str) -> bool,
         remove_completed_output: bool,
+        record_task_state: bool,
     ) -> io::Result<Vec<io::Result<ShellSessionOutput>>> {
         // Processes discovered in the same pass share an observation time.
         let observed_at = Instant::now();
@@ -821,7 +835,7 @@ impl RuntimeShellSessionManager {
             .collect::<io::Result<Vec<_>>>()?;
         Ok(ids
             .into_iter()
-            .map(|id| self.finish_terminal_session(&id, remove_completed_output))
+            .map(|id| self.finish_terminal_session(&id, remove_completed_output, record_task_state))
             .collect())
     }
 
@@ -889,7 +903,7 @@ impl RuntimeShellSessionManager {
         loop {
             let session = self.session_mut(id)?;
             if session.exited_at.is_some() || session.try_wait()?.is_some() {
-                return self.finish_terminal_session(id, remove_completed_output);
+                return self.finish_terminal_session(id, remove_completed_output, true);
             }
             if session.output_size() > 0 || Instant::now() >= deadline {
                 return session.output(
@@ -897,6 +911,7 @@ impl RuntimeShellSessionManager {
                     TaskStatus::Running,
                     None,
                     ShellSessionTermination::Running,
+                    true,
                 );
             }
             thread::sleep(Duration::from_millis(10));
@@ -969,7 +984,7 @@ impl RuntimeShellSessionManager {
         let result = (|| {
             let status = session.finish_after_exit()?;
             self.emit_available_output(&task_id, output_offset, on_output)?;
-            Self::record_exited_session(&session, id, status, ShellSessionTermination::Exited)
+            Self::record_exited_session(&session, id, status, ShellSessionTermination::Exited, true)
         })();
         self.settle_finish(id, &task_id, result, true)
     }
@@ -1041,6 +1056,7 @@ impl RuntimeShellSessionManager {
                 } else {
                     ShellSessionTermination::Exited
                 },
+                true,
             );
         }
         session.terminate_child_tree();
@@ -1051,6 +1067,7 @@ impl RuntimeShellSessionManager {
             TaskStatus::Stopped,
             process_exit_code(status),
             termination,
+            true,
         )?;
         session
             .tasks
@@ -1086,10 +1103,17 @@ impl RuntimeShellSessionManager {
         &mut self,
         id: &str,
         remove_completed_output: bool,
+        record_task_state: bool,
     ) -> io::Result<ShellSessionOutput> {
         let mut session = self.take_session(id)?;
         let result = session.finish_after_exit().and_then(|status| {
-            Self::record_exited_session(&session, id, status, ShellSessionTermination::Exited)
+            Self::record_exited_session(
+                &session,
+                id,
+                status,
+                ShellSessionTermination::Exited,
+                record_task_state,
+            )
         });
         self.settle_finish(id, &session.task_id, result, remove_completed_output)
     }
@@ -1099,6 +1123,7 @@ impl RuntimeShellSessionManager {
         id: &str,
         status: ShellExitStatus,
         termination: ShellSessionTermination,
+        record_task_state: bool,
     ) -> io::Result<ShellSessionOutput> {
         let output = session.output(
             id,
@@ -1109,8 +1134,11 @@ impl RuntimeShellSessionManager {
             },
             process_exit_code(status),
             termination,
+            record_task_state,
         )?;
-        Self::record_terminal_output(&session.tasks, &output)?;
+        if record_task_state {
+            Self::record_terminal_output(&session.tasks, &output)?;
+        }
         Ok(output)
     }
 
@@ -1458,6 +1486,7 @@ impl ShellSession {
         status: TaskStatus,
         exit_code: Option<i32>,
         termination: ShellSessionTermination,
+        record_task_state: bool,
     ) -> io::Result<ShellSessionOutput> {
         let result = (|| {
             if termination != ShellSessionTermination::Running {
@@ -1475,10 +1504,12 @@ impl ShellSession {
             self.output_store.read_cached(&self.task_id)
         })();
         let output = result.map_err(|error| {
-            let _ = self.tasks.fail(
-                &self.task_id,
-                format!("shell output archive unavailable: {error}"),
-            );
+            if record_task_state {
+                let _ = self.tasks.fail(
+                    &self.task_id,
+                    format!("shell output archive unavailable: {error}"),
+                );
+            }
             error
         })?;
         let (stdout, stderr) = shell_output_text_with_omitted_prefix(
