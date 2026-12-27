@@ -48,11 +48,25 @@ impl ScriptedModel {
     /// Serves on a free port of 127.0.0.1; `replies` answer the requests in
     /// the order they arrive.
     pub fn start(replies: impl IntoIterator<Item = Reply>) -> ScriptedModel {
+        Self::listen(replies, None)
+    }
+
+    /// Records any number of requests and answers each with HTTP 503.
+    /// Used for search services when a test supplies no script for them.
+    pub fn unavailable() -> ScriptedModel {
+        Self::listen([], Some(503))
+    }
+
+    fn listen(
+        replies: impl IntoIterator<Item = Reply>,
+        fallback_status: Option<u16>,
+    ) -> ScriptedModel {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("scripted model: bind 127.0.0.1");
         let address = listener
             .local_addr()
             .expect("scripted model: read the bound address");
         let shared = Arc::new(Shared {
+            fallback_status,
             state: Mutex::new(State {
                 replies: (1..).zip(replies).collect(),
                 ..State::default()
@@ -593,6 +607,8 @@ pub fn calls(calls: &[(&str, &str, &str)]) -> Reply {
 }
 
 struct Shared {
+    /// Only the unscripted listener accepts requests beyond the script.
+    fallback_status: Option<u16>,
     state: Mutex<State>,
     /// Notified when the model starts stopping and when a connection's thread
     /// ends.
@@ -633,7 +649,8 @@ impl Shared {
 
     /// Records a fully read request and takes the next reply, under one lock,
     /// so requests pair with replies in arrival order. A request the script
-    /// has no reply for gets a 500 that names it.
+    /// has no reply for gets a 500 that names it. The unscripted listener
+    /// always returns its configured status.
     fn record(&self, incoming: Incoming) -> Reply {
         let mut state = self.state();
         let number = state.requests.len() + 1;
@@ -649,6 +666,9 @@ impl Shared {
                 .map_or(0, |since| since.as_millis()),
         });
         let Some((_, mut reply)) = state.replies.pop_front() else {
+            if let Some(status) = self.fallback_status {
+                return Reply::status(status).into();
+            }
             return state.problem_reply(500, format!("no reply for {request}"));
         };
         if !matches!(reply, Reply::FromRequest(_)) {

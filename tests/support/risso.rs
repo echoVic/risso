@@ -60,6 +60,8 @@ pub struct TestEnv {
     /// `dir`'s path, resolved on every platform and without the `\\?\`
     /// prefix on Windows; see `new`.
     root: PathBuf,
+    /// Catches Brave and Exa requests, including unexpected fallbacks.
+    pub(crate) search_refuser: ScriptedModel,
 }
 
 impl TestEnv {
@@ -88,7 +90,11 @@ impl TestEnv {
         } else {
             resolved
         };
-        let env = TestEnv { dir, root };
+        let env = TestEnv {
+            dir,
+            root,
+            search_refuser: ScriptedModel::unavailable(),
+        };
         for folder in [env.home(), env.account(), env.workspace()] {
             fs::create_dir(&folder)
                 .unwrap_or_else(|error| panic!("create {}: {error}", folder.display()));
@@ -188,6 +194,8 @@ impl TestEnv {
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("RISSO_API_KEY", TEST_KEY)
             .env("RISSO_PRICING_URL", "off")
+            .env("RISSO_TEST_BRAVE_ORIGIN", self.search_refuser.url())
+            .env("RISSO_TEST_EXA_ORIGIN", self.search_refuser.url())
             .current_dir(self.workspace());
         if cfg!(windows) {
             command.env("USERPROFILE", self.account());

@@ -2,7 +2,8 @@
 //! `TcpStream`, so these tests see the bytes on the wire, not the product.
 //! An isolated run is checked through the `Command` it builds, before
 //! anything starts, and the exec runner's failure paths through runs made by
-//! hand.
+//! hand. The web fakes are checked through `risso exec` so the tests cover
+//! the features compiled into the binary.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::risso::{ExecRun, TEST_KEY, TestEnv, is_scrubbed, parse_events};
 use crate::scripted_model::{
-    Reply, Request, ScriptedModel, Stream, answer, panic_message, saved_result_tokens,
+    Reply, Request, ScriptedModel, Stream, answer, calls, panic_message, saved_result_tokens,
 };
 
 /// How long one exchange, or `finish()`, may take before the test fails
@@ -373,6 +374,88 @@ fn harness_scripted_model_finish_releases_a_stalled_reply_and_a_paused_stream() 
 }
 
 #[test]
+fn harness_web_fetch_returns_a_local_http_page_to_the_model() {
+    let env = TestEnv::new();
+    let page = ScriptedModel::start([Reply::status(200)
+        .header("Content-Type", "text/plain")
+        .body("Text from the local page")
+        .into()]);
+    let args = json!({"url": format!("{}/page", page.url())});
+    let model = ScriptedModel::start([
+        calls(&[("c1", "web_fetch", &args.to_string())]),
+        answer("read"),
+    ]);
+
+    env.exec(&model)
+        .prompt("Read the page.")
+        .run()
+        .expect(0, "success");
+
+    let requests = model.finish();
+    let result = requests[1].last_tool_content().expect("web_fetch result");
+    assert!(result.contains("Text from the local page"), "{result}");
+    let fetched = page.finish();
+    assert_eq!(fetched[0].method, "GET");
+    assert_eq!(fetched[0].path, "/page");
+}
+
+#[test]
+fn harness_web_search_defaults_to_the_local_exa_refuser() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "web_search", r#"{"query":"local search"}"#)]),
+        answer("done"),
+    ]);
+
+    env.exec(&model)
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+
+    let searches = env.search_refuser.finish();
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].method, "POST");
+    assert_eq!(searches[0].path, "/mcp");
+    assert_eq!(
+        searches[0].json()["params"]["arguments"]["query"],
+        "local search"
+    );
+    let requests = model.finish();
+    let result = requests[1].last_tool_content().expect("web_search result");
+    assert!(result.contains("Exa search failed with 503"), "{result}");
+}
+
+#[test]
+fn harness_web_search_uses_the_scripted_deepseek_origin() {
+    let env = TestEnv::new();
+    let deepseek = ScriptedModel::start([Reply::status(200)
+        .body(
+            json!({"results": [{"title": "Local hit", "url": "http://127.0.0.1/result"}]})
+                .to_string(),
+        )
+        .into()]);
+    let model = ScriptedModel::start([
+        calls(&[("c1", "web_search", r#"{"query":"local search"}"#)]),
+        answer("done"),
+    ]);
+
+    env.exec(&model)
+        .env("RISSO_TEST_DEEPSEEK_WEB_ORIGIN", deepseek.url())
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+
+    let searches = deepseek.finish();
+    assert_eq!(searches[0].method, "POST");
+    assert_eq!(searches[0].path, "/v1/tools/search");
+    assert_eq!(searches[0].json()["query"], "local search");
+    assert!(env.search_refuser.finish().is_empty());
+    let requests = model.finish();
+    let result = requests[1].last_tool_content().expect("web_search result");
+    assert!(result.contains("Local hit"), "{result}");
+}
+
+#[test]
 fn harness_runs_ignore_the_callers_risso_environment() {
     let env = TestEnv::new();
     let command = env.command();
@@ -388,6 +471,8 @@ fn harness_runs_ignore_the_callers_risso_environment() {
         ("NO_PROXY", "127.0.0.1,localhost".into()),
         ("RISSO_API_KEY", TEST_KEY.into()),
         ("RISSO_PRICING_URL", "off".into()),
+        ("RISSO_TEST_BRAVE_ORIGIN", env.search_refuser.url().into()),
+        ("RISSO_TEST_EXA_ORIGIN", env.search_refuser.url().into()),
     ];
     if cfg!(windows) {
         harness_values.push(("USERPROFILE", env.account().into()));

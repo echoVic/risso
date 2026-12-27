@@ -89,7 +89,7 @@ orca-core = { path = "crates/orca-core", features = ["test-utils"] }
 orca-mcp = { path = "crates/orca-mcp", features = ["test-utils"] }
 orca-platform = { path = "crates/orca-platform" }
 orca-provider = { path = "crates/orca-provider" }
-orca-tools = { path = "crates/orca-tools" }
+orca-tools = { path = "crates/orca-tools", features = ["test-utils"] }
 tempfile = { workspace = true }
 base64 = { workspace = true }
 crossterm = { workspace = true }
