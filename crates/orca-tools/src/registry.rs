@@ -1291,9 +1291,9 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
     registry.register(BuiltinTool::new(
         safe_local_read_builtin_spec(
             "task_read_output",
-            "Read task output. An explicit cursor returns the same page on repeat without moving \
-             the read position. Without a cursor, reads resume at and advance a bash command's own \
-             position. For tasks outside the terminal service, omitting the cursor starts at 0.",
+            "Read task output. An explicit cursor returns the same page on repeat and moves nothing. \
+             Without a cursor, reads resume at and advance a bash command's own position. \
+             Other tasks, such as subagents, start at 0.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1304,7 +1304,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                     "cursor": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Byte offset for bash commands. Omit to resume where bash, task_send_input or the last read without a cursor stopped. Use next_cursor from the previous response to continue."
+                        "description": "Byte offset for bash commands, character offset into the result for other tasks. For bash, omit to resume where bash, task_send_input or the last cursorless read stopped. Use next_cursor from the previous response to continue."
                     },
                     "max_output_tokens": {
                         "type": "integer",
