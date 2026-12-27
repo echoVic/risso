@@ -24,28 +24,29 @@ fn file_e_001_write_file_does_not_follow_a_link_out_of_the_workspace() {
     use std::os::unix::fs::symlink;
 
     let env = TestEnv::new();
-    let outside = tempfile::TempDir::new().unwrap();
-    let victim = outside.path().join("victim.txt");
+    // A folder next to the workspace, which links reach as `../outside`.
+    let outside = env.root().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let victim = outside.join("victim.txt");
     fs::write(&victim, "keep").unwrap();
     let workspace = env.workspace();
     // Links a cloned repository can bring: to a file outside, to a file
-    // outside that does not exist yet, and to a folder outside.
-    symlink(&victim, workspace.join("link.txt")).unwrap();
-    symlink(
-        outside.path().join("planted.txt"),
-        workspace.join("dangling.txt"),
-    )
-    .unwrap();
-    symlink(outside.path(), workspace.join("linked")).unwrap();
+    // outside that does not exist yet, to a folder outside, and to a folder
+    // outside that does not exist yet.
+    symlink("../outside/victim.txt", workspace.join("link.txt")).unwrap();
+    symlink(outside.join("planted.txt"), workspace.join("dangling.txt")).unwrap();
+    symlink(&outside, workspace.join("linked")).unwrap();
+    symlink("../outside/missing", workspace.join("dangling-folder")).unwrap();
     // A link that stays inside the workspace.
     env.write("real.txt", "before");
-    symlink(workspace.join("real.txt"), workspace.join("alias.txt")).unwrap();
+    symlink("real.txt", workspace.join("alias.txt")).unwrap();
 
     let writes = [
         ("link.txt", "overwritten"),
         ("dangling.txt", "planted"),
         ("linked/new.txt", "planted"),
         ("linked/a/b/c.txt", "planted"),
+        ("dangling-folder/new.txt", "planted"),
     ];
     let mut replies = Vec::new();
     for (path, content) in writes {
@@ -80,7 +81,7 @@ fn file_e_001_write_file_does_not_follow_a_link_out_of_the_workspace() {
         );
     }
     assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
-    let mut left_outside: Vec<String> = fs::read_dir(outside.path())
+    let mut left_outside: Vec<String> = fs::read_dir(&outside)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();

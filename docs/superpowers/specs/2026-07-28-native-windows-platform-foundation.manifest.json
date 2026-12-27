@@ -837,21 +837,14 @@
       "tools-test-unix-fixture",
       "crates/orca-tools/src/lib.rs",
       "unix_std_api",
-      3,
-      "windows-test-portability"
-    ],
-    [
-      "tools-write-no-follow-flag",
-      "crates/orca-tools/src/lib.rs",
-      "unix_libc_process",
-      1,
+      2,
       "windows-test-portability"
     ],
     [
       "edit-test-unix-links",
       "crates/orca-tools/src/edit.rs",
       "unix_std_api",
-      2,
+      1,
       "windows-test-portability"
     ],
     [

@@ -1,15 +1,16 @@
-use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use orca_core::tool_types::{FileChangePreview, ToolRequest, ToolResult};
 
 use crate::edit::crlf_majority;
 use crate::file_admission::{
-    FileAdmissionError, MAX_DIFF_INPUT_BYTES, build_file_change_preview, open_regular_file,
-    read_text_file_with_limit,
+    FileAdmissionError, MAX_DIFF_INPUT_BYTES, build_file_change_preview, read_text_with_limit,
 };
-use crate::{admitted_write_target, resolve_workspace_write_path, write_without_following_links};
+use crate::workspace_write::{OpenFailure, replace_contents};
+use crate::{
+    WriteTarget, admitted_write_target, resolve_workspace_write_path, workspace_write_root,
+};
 
 const LINE_ENDING_SAMPLE_BYTES: usize = 64 * 1024;
 
@@ -30,17 +31,22 @@ pub fn execute(request: &ToolRequest, cwd: &Path) -> ToolResult {
             false,
         )
         .with_file_change_preview(plan.preview)
-        .with_touched_file(plan.path),
+        .with_touched_file(plan.target.path),
         Err(error) => ToolResult::failed(request, error, None),
     }
 }
 
+/// Writes the planned file through handles opened from the workspace root,
+/// creating it and its missing folders there, without following a link put
+/// in place of it or of a folder above it since the plan.
 fn write_planned(plan: &PlannedWrite) -> Result<(), String> {
-    if let Some(parent) = plan.path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create directories: {e}"))?;
-    }
-    write_without_following_links(&plan.path, plan.content.as_bytes())
-        .map_err(|e| format!("failed to write file: {e}"))
+    let mut file = plan.target.open(true).map_err(|failure| match failure {
+        OpenFailure::Link => format!("path escapes workspace via symlink: {}", plan.display_path),
+        OpenFailure::Folder(error) => format!("failed to create directories: {error}"),
+        OpenFailure::File(error) => format!("failed to write file: {error}"),
+    })?;
+    replace_contents(&mut file, plan.content.as_bytes())
+        .map_err(|error| format!("failed to write file: {error}"))
 }
 
 /// The diff this write would make, without writing it or creating its
@@ -50,7 +56,7 @@ pub fn preview(request: &ToolRequest, cwd: &Path) -> Option<FileChangePreview> {
 }
 
 struct PlannedWrite {
-    path: PathBuf,
+    target: WriteTarget,
     display_path: String,
     content: String,
     preview: FileChangePreview,
@@ -74,12 +80,17 @@ fn plan_write(
         .as_str()
         .ok_or_else(|| "missing required parameter: content".to_string())?;
     // The lexical check, then the file the write really lands on: links are
-    // followed only to a file that exists inside the workspace.
+    // followed only where they stay inside the workspace.
+    let root = workspace_write_root(cwd)?;
     let requested = resolve_workspace_write_path(cwd, path_str)?;
-    let normalized = admitted_write_target(cwd, &requested, path_str)?;
+    let target = admitted_write_target(&root, &requested, path_str)?;
 
-    let before = (content.len() <= MAX_DIFF_INPUT_BYTES)
-        .then(|| read_text_file_with_limit(&normalized, MAX_DIFF_INPUT_BYTES, || false));
+    let before = (content.len() <= MAX_DIFF_INPUT_BYTES).then(|| {
+        target
+            .open_to_read()
+            .map_err(FileAdmissionError::from)
+            .and_then(|file| read_text_with_limit(&file, MAX_DIFF_INPUT_BYTES, || false))
+    });
     let keep_crlf = content.contains('\n')
         && !content.contains("\r\n")
         && match before.as_ref() {
@@ -87,7 +98,7 @@ fn plan_write(
                 crlf_majority(&text.as_bytes()[..text.len().min(LINE_ENDING_SAMPLE_BYTES)])
             }
             None | Some(Err(FileAdmissionError::TooLarge { .. })) if !preview_only => {
-                file_starts_with_crlf_majority(&normalized)
+                file_starts_with_crlf_majority(&target)
             }
             _ => false,
         };
@@ -108,15 +119,15 @@ fn plan_write(
     };
 
     Ok(PlannedWrite {
-        path: normalized,
+        target,
         display_path: path_str.to_string(),
         content,
         preview,
     })
 }
 
-fn file_starts_with_crlf_majority(path: &Path) -> bool {
-    let Ok((file, _)) = open_regular_file(path) else {
+fn file_starts_with_crlf_majority(target: &WriteTarget) -> bool {
+    let Ok(file) = target.open_to_read() else {
         return false;
     };
     let mut sample = Vec::new();
@@ -131,6 +142,8 @@ mod tests {
     use super::*;
     use orca_core::approval_types::ActionKind;
     use orca_core::tool_types::{FileChangePreview, ToolName, ToolStatus};
+    use std::fs;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     #[test]
@@ -329,6 +342,224 @@ mod tests {
                     .is_some_and(|error| error.contains("escapes workspace"))
         }
 
+        fn refused_as_a_link(error: Option<&str>, path: &str) -> bool {
+            error == Some(format!("path escapes workspace via symlink: {path}").as_str())
+        }
+
+        /// A workspace `ws` and a folder `outside` next to it, for links such
+        /// as `../outside/victim.txt`.
+        fn workspace_and_outside() -> (TempDir, PathBuf, PathBuf) {
+            let fixture = TempDir::new().unwrap();
+            let workspace = fixture.path().join("ws");
+            let outside = fixture.path().join("outside");
+            fs::create_dir(&workspace).unwrap();
+            fs::create_dir(&outside).unwrap();
+            (fixture, workspace, outside)
+        }
+
+        fn names(folder: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        fn is_link(path: &Path) -> bool {
+            fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        }
+
+        #[test]
+        fn a_relative_link_to_a_file_outside_is_refused_and_the_file_is_kept() {
+            let (_fixture, workspace, outside) = workspace_and_outside();
+            fs::write(outside.join("victim.txt"), "keep").unwrap();
+            symlink("../outside/victim.txt", workspace.join("link.txt")).unwrap();
+
+            let result = execute(&make_request("link.txt", "overwritten"), &workspace);
+
+            assert!(
+                refused_as_a_link(result.error.as_deref(), "link.txt"),
+                "{result:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(outside.join("victim.txt")).unwrap(),
+                "keep"
+            );
+        }
+
+        #[test]
+        fn a_dangling_folder_link_outside_is_refused_and_nothing_is_created() {
+            let (_fixture, workspace, outside) = workspace_and_outside();
+            symlink("../outside/missing", workspace.join("dl")).unwrap();
+
+            for path in ["dl/x.txt", "dl/a/b.txt"] {
+                let result = execute(&make_request(path, "planted"), &workspace);
+
+                assert!(
+                    refused_as_a_link(result.error.as_deref(), path),
+                    "{result:?}"
+                );
+            }
+            assert!(names(&outside).is_empty(), "{:?}", names(&outside));
+        }
+
+        #[test]
+        fn a_parent_component_after_a_link_is_taken_out_before_the_link_is_followed() {
+            let (fixture, workspace, outside) = workspace_and_outside();
+            symlink("../outside", workspace.join("linked")).unwrap();
+
+            let result = execute(&make_request("linked/../x.txt", "inside"), &workspace);
+
+            assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+            assert_eq!(
+                fs::read_to_string(workspace.join("x.txt")).unwrap(),
+                "inside"
+            );
+            assert_eq!(names(fixture.path()), ["outside", "ws"]);
+            assert!(names(&outside).is_empty());
+        }
+
+        #[test]
+        fn a_parent_folder_swapped_for_a_link_after_planning_is_not_followed() {
+            let (_fixture, workspace, outside) = workspace_and_outside();
+            fs::create_dir(workspace.join("dir")).unwrap();
+            fs::write(workspace.join("dir/file.txt"), "before").unwrap();
+            fs::write(outside.join("file.txt"), "keep").unwrap();
+            let plans = ["dir/file.txt", "dir/new.txt", "dir/a/b.txt"].map(|path| {
+                plan_write(&make_request(path, "planted"), &workspace, false)
+                    .expect("an ordinary path plans")
+            });
+            fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();
+            symlink("../outside", workspace.join("dir")).unwrap();
+
+            for plan in &plans {
+                let written = write_planned(plan);
+
+                assert!(
+                    refused_as_a_link(
+                        written.as_ref().err().map(String::as_str),
+                        &plan.display_path
+                    ),
+                    "{}: {written:?}",
+                    plan.display_path
+                );
+            }
+            assert_eq!(
+                names(&outside),
+                ["file.txt"],
+                "a write created something outside"
+            );
+            assert_eq!(
+                fs::read_to_string(outside.join("file.txt")).unwrap(),
+                "keep"
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.join("moved/file.txt")).unwrap(),
+                "before"
+            );
+            assert!(is_link(&workspace.join("dir")));
+        }
+
+        #[test]
+        fn absolute_paths_in_either_spelling_of_a_linked_workspace_write_inside() {
+            let fixture = TempDir::new().unwrap();
+            let real = fixture.path().join("real");
+            fs::create_dir(&real).unwrap();
+            let linked = fixture.path().join("linked");
+            symlink("real", &linked).unwrap();
+            let resolved = real.canonicalize().unwrap();
+
+            for (path, content) in [
+                (linked.join("given.txt"), "given"),
+                (resolved.join("resolved.txt"), "resolved"),
+            ] {
+                let result = execute(&make_request(path.to_str().unwrap(), content), &linked);
+
+                assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+            }
+            assert_eq!(fs::read_to_string(real.join("given.txt")).unwrap(), "given");
+            assert_eq!(
+                fs::read_to_string(real.join("resolved.txt")).unwrap(),
+                "resolved"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn absolute_paths_in_either_spelling_of_a_macos_temporary_workspace_write_inside() {
+            // /var is a link to /private/var on macOS.
+            let workspace = tempfile::tempdir_in("/var/tmp").unwrap();
+            let given = workspace.path();
+            let resolved = given.canonicalize().unwrap();
+            assert!(given.starts_with("/var/") && resolved.starts_with("/private/var/"));
+
+            for (path, content) in [
+                (given.join("var.txt"), "var"),
+                (resolved.join("private.txt"), "private"),
+            ] {
+                let result = execute(&make_request(path.to_str().unwrap(), content), given);
+
+                assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+            }
+            assert_eq!(fs::read_to_string(resolved.join("var.txt")).unwrap(), "var");
+            assert_eq!(
+                fs::read_to_string(resolved.join("private.txt")).unwrap(),
+                "private"
+            );
+        }
+
+        #[test]
+        fn a_link_to_a_missing_file_inside_creates_that_file() {
+            let workspace = TempDir::new().unwrap();
+            symlink("AGENTS.md", workspace.path().join("CLAUDE.md")).unwrap();
+            symlink("notes", workspace.path().join("notes-link")).unwrap();
+
+            let file = execute(&make_request("CLAUDE.md", "# Agents\n"), workspace.path());
+            let folder = execute(&make_request("notes-link/a.md", "a\n"), workspace.path());
+
+            assert_eq!(file.status, ToolStatus::Completed, "{file:?}");
+            assert_eq!(folder.status, ToolStatus::Completed, "{folder:?}");
+            assert_eq!(
+                fs::read_to_string(workspace.path().join("AGENTS.md")).unwrap(),
+                "# Agents\n"
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.path().join("notes/a.md")).unwrap(),
+                "a\n"
+            );
+            assert!(is_link(&workspace.path().join("CLAUDE.md")));
+            assert!(is_link(&workspace.path().join("notes-link")));
+        }
+
+        #[test]
+        fn a_fifo_at_the_target_is_refused_without_waiting_for_a_reader() {
+            let workspace = TempDir::new().unwrap();
+            let fifo = workspace.path().join("pipe");
+            let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let cwd = workspace.path().to_path_buf();
+            std::thread::spawn(move || {
+                let _ = sender.send(execute(&make_request("pipe", "x"), &cwd));
+            });
+
+            let Ok(result) = receiver.recv_timeout(std::time::Duration::from_secs(10)) else {
+                // Open the reading end so the stuck write returns.
+                let _reader = fs::File::open(&fifo);
+                panic!("write_file waited for a reader of a FIFO");
+            };
+
+            assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("not a regular file")),
+                "{result:?}"
+            );
+        }
+
         #[test]
         fn a_link_to_a_file_outside_is_refused_and_the_file_is_kept() {
             let workspace = TempDir::new().unwrap();
@@ -434,6 +665,63 @@ mod tests {
                 "the write followed a link swapped in after planning"
             );
             assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+            assert!(is_link(&target), "the link was replaced");
+        }
+    }
+
+    /// Junctions, the folder links any Windows user can make: a write does
+    /// not follow one out of the workspace, nor one put in place of a folder
+    /// after the check.
+    #[cfg(windows)]
+    mod junctions {
+        use super::*;
+
+        /// A workspace `ws` and a folder `outside` next to it.
+        fn workspace_and_outside() -> (TempDir, PathBuf, PathBuf) {
+            let fixture = TempDir::new().unwrap();
+            let workspace = fixture.path().join("ws");
+            let outside = fixture.path().join("outside");
+            fs::create_dir(&workspace).unwrap();
+            fs::create_dir(&outside).unwrap();
+            (fixture, workspace, outside)
+        }
+
+        #[test]
+        fn a_junction_to_a_folder_outside_is_refused_and_nothing_is_created() {
+            let (_fixture, workspace, outside) = workspace_and_outside();
+            crate::junction(&workspace.join("linked"), &outside);
+
+            for path in ["linked/new.txt", "linked/a/b.txt"] {
+                let result = execute(&make_request(path, "planted"), &workspace);
+
+                assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+            }
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn a_parent_folder_swapped_for_a_junction_after_planning_is_not_followed() {
+            let (_fixture, workspace, outside) = workspace_and_outside();
+            fs::create_dir(workspace.join("dir")).unwrap();
+            fs::write(workspace.join("dir/file.txt"), "before").unwrap();
+            fs::write(outside.join("file.txt"), "keep").unwrap();
+            let plans = ["dir/file.txt", "dir/new.txt", "dir/a/b.txt"].map(|path| {
+                plan_write(&make_request(path, "planted"), &workspace, false)
+                    .expect("an ordinary path plans")
+            });
+            fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();
+            crate::junction(&workspace.join("dir"), &outside);
+
+            for plan in &plans {
+                let written = write_planned(plan);
+
+                assert!(written.is_err(), "{}: {written:?}", plan.display_path);
+            }
+            assert_eq!(
+                fs::read_to_string(outside.join("file.txt")).unwrap(),
+                "keep"
+            );
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
         }
     }
 }
