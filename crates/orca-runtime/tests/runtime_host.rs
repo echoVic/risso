@@ -2990,7 +2990,10 @@ mod alarm_firing {
                 .as_str()
                 .is_some_and(|s| s.contains("survey the crate: done"))
         }));
-        assert_eq!(wake.alarm_notices().len(), TEST_UNATTENDED_WAKE_LIMIT as usize);
+        assert_eq!(
+            wake.alarm_notices().len(),
+            TEST_UNATTENDED_WAKE_LIMIT as usize
+        );
         wake.call("held-in-turn", "alarm", json!({"action": "list"}));
         let boundary = provider.next();
         assert_eq!(
@@ -3608,9 +3611,9 @@ mod scheduled_runs {
             .unwrap()
             .kind()
         {
-            ShellKind::Posix | ShellKind::GitBash => "read -r release",
-            ShellKind::PowerShell(_) => "$null = [Console]::ReadLine()",
-            ShellKind::Cmd => "set /p release=",
+            ShellKind::Posix | ShellKind::GitBash => "sleep 300",
+            ShellKind::PowerShell(_) => "Start-Sleep -Seconds 300",
+            ShellKind::Cmd => "ping -n 301 127.0.0.1 >nul",
         }
     }
 
