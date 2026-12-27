@@ -1370,19 +1370,9 @@ impl TerminalServiceState {
             Err(error) => (Vec::new(), Some(error)),
         };
         let mut outputs = Vec::new();
-        for result in stopped {
+        for result in stopped.into_iter().chain(completed) {
             match result {
-                Ok(output) => outputs.push((output, false)),
-                Err(error) => {
-                    if !self.record_finish_failure(&error, None) {
-                        poll_error.get_or_insert(error);
-                    }
-                }
-            }
-        }
-        for result in completed {
-            match result {
-                Ok(output) => outputs.push((output, true)),
+                Ok(output) => outputs.push(output),
                 Err(error) => {
                     if !self.record_finish_failure(&error, None) {
                         poll_error.get_or_insert(error);
@@ -1391,23 +1381,12 @@ impl TerminalServiceState {
             }
         }
         let reaped_at = Instant::now();
-        outputs.sort_by(|(left, _), (right, _)| {
+        outputs.sort_by(|left, right| {
             (left.exited_at.unwrap_or(reaped_at), &left.task_id)
                 .cmp(&(right.exited_at.unwrap_or(reaped_at), &right.task_id))
         });
-        for (output, finish_task_after_notice) in outputs {
-            if finish_task_after_notice {
-                self.record_terminal_state_from_output(&output, false);
-                match self.manager.record_task_terminal(&output) {
-                    Ok(()) => self.report_end(&output.id),
-                    Err(error) => {
-                        self.record_finish_failure(&error, None);
-                        poll_error.get_or_insert(error);
-                    }
-                }
-            } else {
-                self.record_terminal(&output);
-            }
+        for output in outputs {
+            self.record_terminal(&output);
         }
         poll_error.map_or(Ok(()), Err)
     }
@@ -1420,29 +1399,16 @@ impl TerminalServiceState {
         let Some(failure) = ShellSessionFinishError::from_io(error) else {
             return false;
         };
-        let task_id = if let Some(session) = self.sessions.get_mut(&failure.session_id) {
+        if let Some(session) = self.sessions.get_mut(&failure.session_id) {
             session.finish_error = Some(error.to_string());
-            let task_id = session.task_id.clone();
-            session.terminal = None;
-            session.completed_at = None;
-            session.completion_queued = false;
-            session.end_reported = false;
-            Some(task_id)
-        } else {
-            None
-        };
-        self.completions
-            .retain(|completion| completion.session_id != failure.session_id);
-        let terminal = TerminalState {
-            exit_code: None,
-            status: TaskStatus::Failed,
-            termination: "finish_failed",
-            deadline_reached: deadline_source.is_some(),
-            deadline_source,
-        };
-        self.record_terminal_state(&failure.session_id, terminal, Instant::now(), true);
-        if let Some(task_id) = task_id {
-            let _ = self.manager.fail_task(&task_id, error.to_string());
+            let terminal = TerminalState {
+                exit_code: None,
+                status: TaskStatus::Failed,
+                termination: "finish_failed",
+                deadline_reached: deadline_source.is_some(),
+                deadline_source,
+            };
+            self.record_terminal_state(&failure.session_id, terminal, Instant::now());
         }
         true
     }
@@ -1473,16 +1439,6 @@ impl TerminalServiceState {
             &output.id,
             terminal,
             output.exited_at.unwrap_or_else(Instant::now),
-            true,
-        );
-    }
-
-    fn record_terminal_state_from_output(&mut self, output: &ShellSessionOutput, report_end: bool) {
-        self.record_terminal_state(
-            &output.id,
-            TerminalState::from_output(output),
-            output.exited_at.unwrap_or_else(Instant::now),
-            report_end,
         );
     }
 
@@ -1491,7 +1447,6 @@ impl TerminalServiceState {
         session_id: &str,
         terminal: TerminalState,
         exited_at: Instant,
-        report_end: bool,
     ) {
         if let Some(session) = self.sessions.get_mut(session_id)
             && session.terminal.is_none()
@@ -1505,9 +1460,7 @@ impl TerminalServiceState {
             session.network_proxy.take();
         }
         self.queue_completion(session_id);
-        if report_end {
-            self.report_end(session_id);
-        }
+        self.report_end(session_id);
     }
 
     /// Leaves the end of a command that outlived its call in the end sink,
@@ -2948,50 +2901,6 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    #[test]
-    fn a_background_end_is_queued_before_its_task_becomes_terminal() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let registry = test_registry(temp.path());
-        let mut state = TerminalServiceState::new(registry.clone(), None);
-        let handle = start_gated_command(&mut state, temp.path());
-        state.mark_background(&handle.id);
-        assert_eq!(
-            registry.get(&handle.task_id).expect("running task").status,
-            TaskStatus::Running
-        );
-
-        state.manager.write_stdin(&handle.id, "finish\n").unwrap();
-        wait_for_process_exits(&mut state, 1);
-        let output = state
-            .manager
-            .reap_completed_preserving_output()
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            registry
-                .get(&handle.task_id)
-                .expect("still running task")
-                .status,
-            TaskStatus::Running
-        );
-
-        state.record_terminal(&output);
-        assert_eq!(state.completions.len(), 1, "completion was queued first");
-        assert_eq!(
-            registry.get(&handle.task_id).expect("running task").status,
-            TaskStatus::Running
-        );
-
-        state.manager.record_task_terminal(&output).unwrap();
-        assert_eq!(
-            registry.get(&handle.task_id).expect("finished task").status,
-            TaskStatus::Completed
-        );
     }
 
     #[test]
