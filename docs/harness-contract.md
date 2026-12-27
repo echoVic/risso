@@ -211,6 +211,7 @@ share operation cancellation and deadline controls.
 - `approval.requested`
 - `approval.resolved`
 - `tool.call.requested`
+- `tool.output.delta`
 - `tool.call.completed`
 - `subagent.started`
 - `subagent.completed`
@@ -532,7 +533,7 @@ To decide whether an outside Git directory belongs to the workspace, Risso reads
 
 The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.risso/workflows` or legacy `.orca/workflows`, or your user workflows directory. Saved-name lookup checks `.risso/workflows` before `.orca/workflows` in each project directory it checks. You can still pass a path directly to `risso workflow run`. Draft IDs must be a single component. Risso reads drafts and resume artifacts from the verified session directory. The host receives the prepared script bytes directly.
 
-Tools are registered through a canonical registry. Each tool spec declares its capability set, renderer hint, exposure, aliases, and concurrent-safety flag. Runtime approval derives from the resolved tool spec instead of a separate hard-coded name list. Tool arguments are validated before execution with common JSON Schema object keywords, enums, arrays, and `oneOf` / `anyOf` composition.
+Tools are registered through a canonical registry. Each tool spec declares its capability set, renderer hint, exposure, aliases, and concurrent-safety flag. Runtime approval derives from the resolved tool spec instead of a separate hard-coded name list. Tool arguments are validated before execution with common JSON Schema object keywords, enums, arrays, and `oneOf` / `anyOf` composition. Numeric `minimum` and `maximum` bounds are applied by the tools after this validation. In the file, command, task, and web tools, a number above its documented maximum uses that maximum. For `read_file` and `read_document`, `offset: 0` counts as 1. `bash` refuses `timeout_ms: 0`.
 
 `ask_user_question` accepts `questions` with 1-4 entries. Each entry requires a
 `header` of at most 12 characters, a non-empty `question`, and 2-4 distinct
@@ -576,6 +577,7 @@ chooses to leave unanswered are omitted from the array.
 
 Tool events:
 - `tool.call.requested` — emitted before execution, contains `name`, `action`, `target`
+- `tool.output.delta` — emitted while a tool produces output, such as a running `bash` command. It contains `id` (the call's id) and `chunk` (the next piece of output). A call's chunks, joined in order, are the output it produced during the call, and they all come before its `tool.call.completed`. Text output prints each chunk as it arrives.
 - `tool.call.completed` — emitted after execution, contains `name`, `status` (completed/failed/denied), `output`, `truncated`
 
 Requested-tool metadata uses the executing session or turn's tool definitions,

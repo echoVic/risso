@@ -57,6 +57,14 @@ path, otherwise name or draft id. Inline
 workflow code uses `<inline workflow>` and does not match pattern-based
 permission rules; whole-tool rules still apply.
 
+## Tool output
+
+`tool.output.delta` is emitted while a tool produces output, such as a running
+`bash` command. It contains `id` (the call's id) and `chunk` (the next
+piece of output). A call's chunks, joined in order, are the output it produced
+during that call, and they all come before its `tool.call.completed`. Text
+output prints each chunk as it arrives.
+
 ## History behavior
 
 A JSONL run writes its event stream to stdout but does not record local history
