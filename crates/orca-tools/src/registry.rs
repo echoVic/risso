@@ -1305,7 +1305,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                     "cursor": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Byte offset to read from. Omit to read from the cursor this task last reported to you. Use next_cursor from the previous response to continue."
+                        "description": "The byte offset to read from. Omit it to continue from this task's own read position (where the bash call or the last read without a cursor stopped), and reads with an explicit cursor do not move that position."
                     },
                     "max_output_tokens": {
                         "type": "integer",
