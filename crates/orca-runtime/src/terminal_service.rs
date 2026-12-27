@@ -4255,6 +4255,26 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_quiet_full_pipe_page_waits_for_the_yield() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (service, handle) = service_with_output(cwd.path(), "page");
+        let wait = Duration::from_millis(300);
+        let started = Instant::now();
+        let output = service
+            .poll_until(&handle.id, wait, 4, false, || false)
+            .expect("poll the quiet pipe");
+        let elapsed = started.elapsed();
+
+        assert!(elapsed >= wait, "yielded after {elapsed:?}: {output:?}");
+        assert_eq!(output.status, "running", "{output:?}");
+        assert_eq!(output.output, "page");
+        assert_eq!(output.next_output_offset, 4);
+        assert!(!output.truncated, "{output:?}");
+        assert!(!output.eof, "{output:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_full_page_waits_for_exit_or_more_output_without_consuming_the_next_byte() {
         let cwd = tempfile::tempdir().unwrap();
         let mut state = TerminalServiceState::new(test_registry(cwd.path()), None);

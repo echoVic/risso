@@ -2,7 +2,7 @@
 
 ## Fixes
 
-- On Windows, `bash` could report `running` and `eof: false` when a command filled exactly one page and exited within `yield_time_ms`. Risso now waits for the command to exit, produce more output, or reach the end of the wait.
+- On Windows, `bash` could report `running` and `eof: false` when a pipe command filled exactly one page and exited within `yield_time_ms`. Risso now waits for the command to exit, produce more output, or reach the end of the wait.
 - On Windows, lines the model sends to an interactive command with `task_send_input` now end with Enter, even when CR and LF arrive in separate calls.
 - A pipe command the model started with `bash` could hang until its deadline while reading stdin. It now receives EOF immediately. Previously `task_send_input` could send input to that program. Risso now refuses the write and tells the model to use `terminal: "pty"` for interactive input.
 - On Unix, a PTY command waiting for input used to keep waiting after `task_send_input` sent `eof: true`. It now receives EOF, and Risso refuses further input.
