@@ -608,6 +608,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
             emitter: Arc::clone(&activity),
         }),
     );
+    let worktree_repository = worktree.as_ref().map(|worktree| worktree.repo_root.clone());
     let child = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut child_runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
             cwd: &child_cwd,
@@ -632,6 +633,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
                     >,
             ),
             turn_id: Some(child_turn_id),
+            worktree_repository: worktree_repository.as_deref(),
             executor: child_executor,
         });
         crate::agent_child::run_child_agent(&config, &child_request, &mut child_runtime)

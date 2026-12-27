@@ -36,21 +36,49 @@ impl WorktreeGuard {
     /// could not have made or changed (see
     /// [`crate::server::git_trust_for_cwd`]), with the repository named
     /// explicitly, and with no hook and no file system monitor.
+    ///
+    /// The worktree is made in the repository's `.risso/worktrees` (or the
+    /// legacy `.orca/worktrees`), never through a link: a project folder or
+    /// `worktrees` folder that is a link is refused, and a worktree that
+    /// still resolves outside the repository once made (a link swapped in
+    /// meanwhile) is removed again and refused.
     pub fn create(cwd: &Path, config: &RunConfig) -> io::Result<Self> {
         Self::create_with_trust(cwd, &crate::server::git_trust_for_cwd(config, cwd), config)
     }
 
     fn create_with_trust(cwd: &Path, trust: &GitTrust, config: &RunConfig) -> io::Result<Self> {
+        Self::create_in(cwd, trust, config, |_| {})
+    }
+
+    /// [`WorktreeGuard::create_with_trust`], with `before_add` run on the
+    /// checked `worktrees` folder just before git adds the worktree.
+    fn create_in(
+        cwd: &Path,
+        trust: &GitTrust,
+        config: &RunConfig,
+        before_add: impl FnOnce(&Path),
+    ) -> io::Result<Self> {
         let repository = trust.repository(cwd).map_err(io::Error::other)?;
         let repo_root = repository.work_tree.clone();
-        let base = orca_core::project_dirs::project_state_dir(&repo_root).join("worktrees");
-        fs::create_dir_all(&base)?;
+        let base = worktree_folder(&repo_root)?;
+        before_add(&base);
         let path = base.join(format!("subagent-{}", uuid::Uuid::new_v4()));
         let path_text = path.display().to_string();
         run_checked(
             repository.command(&add_worktree_args(&path_text)),
             &repo_root,
         )?;
+        let pinned = config.tools.workspace_read_root.as_deref();
+        if let Err(error) = worktree_inside_repository(&path, &repo_root, pinned) {
+            // git removes only a worktree it added, wherever it is; it may
+            // know the worktree by the path given or by where it resolves.
+            if remove_worktree(&repository, &path).is_err()
+                && let Ok(resolved) = path.canonicalize()
+            {
+                let _ = remove_worktree(&repository, &orca_tools::git_guard::for_git(&resolved));
+            }
+            return Err(error);
+        }
         Ok(Self {
             repo_root,
             path,
@@ -91,6 +119,82 @@ impl WorktreeGuard {
             .map_err(io::Error::other)?;
         finish_in(&repository, path, config)
     }
+}
+
+/// The folder subagent worktrees of the repository at `repo_root` go in,
+/// `.risso/worktrees` (or `.orca/worktrees` where only `.orca` exists),
+/// made when missing. Each folder is looked at without following links:
+/// one that is a link (on Windows also a junction) is refused, so the
+/// folder is the repository's own.
+fn worktree_folder(repo_root: &Path) -> io::Result<PathBuf> {
+    let project = orca_core::project_dirs::project_state_dir(repo_root);
+    let worktrees = project.join("worktrees");
+    for folder in [&project, &worktrees] {
+        match fs::symlink_metadata(folder) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to make a subagent worktree: {} is a link",
+                        folder.display()
+                    ),
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!(
+                        "refusing to make a subagent worktree: {} is not a folder",
+                        folder.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            // `create_dir` makes the folder itself and does not follow a
+            // link put in its place meanwhile.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(folder)?,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(worktrees)
+}
+
+/// The worktree at `path`, resolved, when it lies inside the repository at
+/// `repo_root`, resolved, and that repository holds the workspace the
+/// session pinned (`pinned`, when it has one): where Risso makes a
+/// subagent's worktree. A link swapped in on the way to either would
+/// otherwise put the worktree, and the subagent's workspace, elsewhere.
+pub(crate) fn worktree_inside_repository(
+    path: &Path,
+    repo_root: &Path,
+    pinned: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let repository = repo_root.canonicalize()?;
+    if let Some(pinned) = pinned
+        && !pinned.starts_with(&repository)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing the subagent worktree: the repository at {} no longer holds the workspace the session accepted, {}",
+                repository.display(),
+                pinned.display()
+            ),
+        ));
+    }
+    let worktree = path.canonicalize()?;
+    if worktree == repository || !worktree.starts_with(&repository) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing the subagent worktree at {}: it resolves to {}, outside the repository at {}",
+                path.display(),
+                worktree.display(),
+                repository.display()
+            ),
+        ));
+    }
+    Ok(worktree)
 }
 
 /// Keeps the worktree at `path` when it has changes and removes it from
@@ -299,6 +403,89 @@ mod tests {
             .expect("unconfined");
         assert!(!finished.preserved);
         assert!(!path.exists());
+    }
+
+    fn unconfined_config() -> RunConfig {
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        config
+    }
+
+    /// Worktrees are made only inside the repository: a project folder
+    /// (`.risso`, or `.orca` where only it exists) or its `worktrees`
+    /// folder that is a link is refused, and nothing is made where it
+    /// leads.
+    #[test]
+    fn no_worktree_is_made_through_a_linked_project_folder() {
+        let _home = crate::history::isolated_test_orca_home();
+        let config = unconfined_config();
+        for linked in [".risso", ".orca", ".risso/worktrees"] {
+            let repo = committed_repository();
+            let outside = tempfile::tempdir().unwrap();
+            if linked == ".risso/worktrees" {
+                fs::create_dir(repo.path().join(".risso")).unwrap();
+            }
+            crate::runtime_normal_tool::link_folder_for_test(
+                &repo.path().join(linked),
+                outside.path(),
+            );
+
+            let error =
+                WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &config)
+                    .expect_err(linked);
+
+            assert!(error.to_string().contains("is a link"), "{linked}: {error}");
+            assert_eq!(
+                fs::read_dir(outside.path()).unwrap().count(),
+                0,
+                "{linked}: nothing is made outside"
+            );
+        }
+    }
+
+    /// A `worktrees` folder swapped for a link after it was checked, before
+    /// git makes the worktree, is caught once the worktree exists: one that
+    /// resolves outside the repository is removed again and refused.
+    #[test]
+    fn a_worktree_made_outside_the_repository_is_removed_and_refused() {
+        let _home = crate::history::isolated_test_orca_home();
+        let repo = committed_repository();
+        let outside = tempfile::tempdir().unwrap();
+
+        let error = WorktreeGuard::create_in(
+            repo.path(),
+            &GitTrust::default(),
+            &unconfined_config(),
+            |base| {
+                fs::remove_dir(base).unwrap();
+                crate::runtime_normal_tool::link_folder_for_test(base, outside.path());
+            },
+        )
+        .expect_err("refused");
+
+        assert!(
+            error.to_string().contains("outside the repository"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "the worktree made outside is removed"
+        );
+        let listed = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        assert_eq!(
+            listed
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{listed}"
+        );
     }
 
     /// `git worktree add` names the repository and runs none of its hooks

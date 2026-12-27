@@ -2493,6 +2493,9 @@ impl WorkflowRunner {
         let mut lifecycle =
             RuntimeSessionLifecycle::new(format!("workflow-child-{}", call.call_id));
         lifecycle.start_task(RuntimeTaskKind::Subagent);
+        let worktree_repository = worktree_execution
+            .binding()
+            .map(|binding| PathBuf::from(binding.repo_root));
         let child = panic::catch_unwind(AssertUnwindSafe(|| {
             let retry_ingress =
                 self.provider_retries
@@ -2517,6 +2520,7 @@ impl WorkflowRunner {
                 checkpoint_observer: Some(&checkpoint_observer),
                 permission_handler: None,
                 turn_id: None,
+                worktree_repository: worktree_repository.as_deref(),
                 executor: self.child_executor,
             });
             runtime.provider_response_ingress = retry_ingress

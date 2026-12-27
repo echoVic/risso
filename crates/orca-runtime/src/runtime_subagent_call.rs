@@ -2531,6 +2531,9 @@ fn execute_acquired_sync_subagent(
         Arc::clone(&shared_revision),
         Some(child_cancel.clone()),
     );
+    let worktree_repository = worktree_execution
+        .binding()
+        .map(|binding| PathBuf::from(binding.repo_root));
     let child = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
             cwd: &child_cwd,
@@ -2548,6 +2551,7 @@ fn execute_acquired_sync_subagent(
             checkpoint_observer: Some(&checkpoint_observer),
             permission_handler: child_permission_handler,
             turn_id: Some(child_turn_id),
+            worktree_repository: worktree_repository.as_deref(),
             executor: child_executor,
         });
         run_child_agent(&child_config, &child_request, &mut runtime)

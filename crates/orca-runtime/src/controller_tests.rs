@@ -3000,6 +3000,7 @@ fn an_in_band_child_cannot_call_alarm_from_the_parent_config() {
         checkpoint_observer: None,
         permission_handler: None,
         turn_id: None,
+        worktree_repository: None,
         executor: execute_child_agent_loop,
     });
     let child =
