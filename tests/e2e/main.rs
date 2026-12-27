@@ -16,6 +16,7 @@ mod scripted_model;
 mod server_test_client;
 
 mod commands;
+mod files;
 mod model;
 mod turn;
 

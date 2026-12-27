@@ -1,13 +1,15 @@
 use std::borrow::Cow;
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use orca_core::tool_types::{FileChangePreview, ToolRequest, ToolResult};
 
-use crate::file_admission::{
-    MAX_EDIT_FILE_BYTES, build_file_change_preview, read_text_file_with_limit,
+use crate::file_admission::{MAX_EDIT_FILE_BYTES, build_file_change_preview, read_text_with_limit};
+use crate::workspace_write::{OpenFailure, replace_contents};
+use crate::{
+    WriteTarget, admitted_write_target, resolve_workspace_write_path, workspace_write_root,
 };
-use crate::resolve_workspace_write_path;
 
 pub fn execute(request: &ToolRequest, cwd: &Path) -> ToolResult {
     execute_or_cancel(request, cwd, || false)
@@ -18,25 +20,19 @@ pub fn execute_or_cancel(
     cwd: &Path,
     should_cancel: impl Fn() -> bool,
 ) -> ToolResult {
-    let plan = match plan_edit(request, cwd, &should_cancel) {
+    let plan = match plan_edit(request, cwd) {
         Ok(plan) => plan,
         Err(error) => return ToolResult::failed(request, error, None),
     };
-    if should_cancel() {
-        return ToolResult::failed(request, "file edit cancelled", None);
-    }
+    let edited = match write_planned_edit(&plan, &should_cancel) {
+        Ok(edited) => edited,
+        Err(error) => return ToolResult::failed(request, error, None),
+    };
     let preview = build_file_change_preview(
         &plan.relative_path,
-        Some(&plan.contents),
-        Some(&plan.updated),
+        Some(&edited.contents),
+        Some(&edited.updated),
     );
-    if let Err(error) = fs::write(&plan.path, &plan.updated) {
-        return ToolResult::failed(
-            request,
-            format!("failed to write {}: {error}", plan.path.display()),
-            None,
-        );
-    }
 
     ToolResult::completed(request, format!("edited {}", plan.relative_path), false)
         .with_file_change_preview(preview)
@@ -46,17 +42,67 @@ pub fn execute_or_cancel(
 /// The diff this edit would make, without writing it, for an approval to
 /// show. `None` when the edit could not apply.
 pub fn preview(request: &ToolRequest, cwd: &Path) -> Option<FileChangePreview> {
-    let plan = plan_edit(request, cwd, &|| false).ok()?;
+    let plan = plan_edit(request, cwd).ok()?;
+    let file = plan.target.open_to_read().ok()?;
+    let contents = read_text_with_limit(&file, MAX_EDIT_FILE_BYTES, || false).ok()?;
+    let updated = edited_text(&contents, &plan.old, &plan.new).ok()?;
     Some(build_file_change_preview(
         &plan.relative_path,
-        Some(&plan.contents),
-        Some(&plan.updated),
+        Some(&contents),
+        Some(&updated),
     ))
 }
 
+/// Reads the file the edit was planned on and writes the edit to it, on one
+/// handle opened from the workspace root: a link put in place of the file,
+/// or of a folder above it, since the plan is not followed.
+fn write_planned_edit(
+    plan: &PlannedEdit,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Edited, String> {
+    let path = plan.path.display();
+    let mut file = plan.target.open(false).map_err(|failure| match failure {
+        OpenFailure::Link => format!("path escapes workspace via symlink: {}", plan.requested),
+        // The file is opened to read and write it: a refusal to let it be
+        // written, such as for a read-only file, is a failed write.
+        OpenFailure::File(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            format!("failed to write {path}: {error}")
+        }
+        OpenFailure::Folder(error) | OpenFailure::File(error) => {
+            format!("failed to read {path}: {error}")
+        }
+    })?;
+    let contents = read_text_with_limit(&file, MAX_EDIT_FILE_BYTES, should_cancel)
+        .map_err(|error| format!("failed to read {path}: {error}"))?;
+    let updated = edited_text(&contents, &plan.old, &plan.new)?;
+    if should_cancel() {
+        return Err("file edit cancelled".to_string());
+    }
+    replace_contents(&mut file, updated.as_bytes())
+        .map_err(|error| format!("failed to write {path}: {error}"))?;
+    Ok(Edited { contents, updated })
+}
+
 struct PlannedEdit {
-    path: std::path::PathBuf,
+    /// The file as named, resolved inside the workspace.
+    path: PathBuf,
+    /// The file the edit lands on: `path`, or the file a link at `path`
+    /// leads to inside the workspace.
+    target: WriteTarget,
+    /// The path as the call wrote it.
+    requested: String,
     relative_path: String,
+    old: String,
+    new: String,
+}
+
+/// The file before and after an edit.
+struct Edited {
     contents: String,
     updated: String,
 }
@@ -90,25 +136,41 @@ fn restored_len(text: &str, crlf: bool) -> usize {
     text.len() + if crlf { text.matches('\n').count() } else { 0 }
 }
 
-fn plan_edit(
-    request: &ToolRequest,
-    cwd: &Path,
-    should_cancel: &dyn Fn() -> bool,
-) -> Result<PlannedEdit, String> {
+/// Checks the edit's target, without reading it: the path the call wrote,
+/// inside the workspace, and the file a write to it lands on.
+fn plan_edit(request: &ToolRequest, cwd: &Path) -> Result<PlannedEdit, String> {
     let (path_str, old, new) = parse_edit_args(request)?;
+    let root = workspace_write_root(cwd)?;
     let path = resolve_workspace_write_path(cwd, &path_str)?;
     if !is_inside_workspace(cwd, &path) {
         return Err("edit target is outside the workspace".to_string());
     }
+    let target = admitted_write_target(&root, &path, &path_str)?;
     if old.is_empty() {
         return Err("edit old text cannot be empty".to_string());
     }
-    let contents = read_text_file_with_limit(&path, MAX_EDIT_FILE_BYTES, should_cancel)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    let relative_path = path
+        .strip_prefix(cwd)
+        .unwrap_or(&path)
+        .display()
+        .to_string();
+    Ok(PlannedEdit {
+        path,
+        target,
+        requested: path_str,
+        relative_path,
+        old,
+        new,
+    })
+}
+
+/// `contents` with the one place that matches `old` replaced by `new`. A
+/// file with mostly CRLF line endings is matched as LF text and keeps CRLF.
+fn edited_text(contents: &str, old: &str, new: &str) -> Result<String, String> {
     let crlf = crlf_majority(contents.as_bytes());
-    let matching_contents = normalize_for_edit(&contents, crlf);
-    let old = normalize_for_edit(&old, crlf);
-    let new = normalize_for_edit(&new, crlf);
+    let matching_contents = normalize_for_edit(contents, crlf);
+    let old = normalize_for_edit(old, crlf);
+    let new = normalize_for_edit(new, crlf);
     let matches = matching_contents.matches(old.as_ref()).take(2).count();
     if matches == 0 {
         return Err("edit old text was not found".to_string());
@@ -128,17 +190,7 @@ fn plan_edit(
     if crlf {
         updated = updated.replace('\n', "\r\n");
     }
-    let relative_path = path
-        .strip_prefix(cwd)
-        .unwrap_or(&path)
-        .display()
-        .to_string();
-    Ok(PlannedEdit {
-        path,
-        relative_path,
-        contents,
-        updated,
-    })
+    Ok(updated)
 }
 
 fn parse_edit_args(request: &ToolRequest) -> Result<(String, String, String), String> {
@@ -484,5 +536,234 @@ mod tests {
         assert!(!*truncated);
         assert!(text.contains("-old"));
         assert!(text.contains("+new"));
+    }
+
+    /// Links inside the workspace: an edit never follows one out of it, nor
+    /// one put in place of the file or a folder above it after the check.
+    #[cfg(unix)]
+    mod links {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        fn edit_request(path: &str, old: &str, new: &str) -> ToolRequest {
+            let raw = serde_json::json!({ "path": path, "old_text": old, "new_text": new });
+            make_request(None, Some(&raw.to_string()))
+        }
+
+        fn refused_as_a_link(result: &ToolResult, path: &str) -> bool {
+            result.status == ToolStatus::Failed
+                && result.error.as_deref()
+                    == Some(format!("path escapes workspace via symlink: {path}").as_str())
+        }
+
+        /// A workspace `ws` and a folder `outside` next to it, for links such
+        /// as `../outside/victim.txt`.
+        fn workspace_and_outside() -> (tempfile::TempDir, PathBuf, PathBuf) {
+            let fixture = tempfile::tempdir().unwrap();
+            let workspace = fixture.path().join("ws");
+            let outside = fixture.path().join("outside");
+            fs::create_dir(&workspace).unwrap();
+            fs::create_dir(&outside).unwrap();
+            (fixture, workspace, outside)
+        }
+
+        fn names(folder: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        fn is_link(path: &Path) -> bool {
+            fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        }
+
+        #[test]
+        fn an_edit_through_a_relative_link_outside_is_refused() {
+            let (_fixture, workspace, outside) = workspace_and_outside();
+            fs::write(outside.join("victim.txt"), "foo outside\n").unwrap();
+            symlink("../outside/victim.txt", workspace.join("link.txt")).unwrap();
+
+            let result = execute(&edit_request("link.txt", "foo", "qux"), &workspace);
+
+            assert!(refused_as_a_link(&result, "link.txt"), "{result:?}");
+            assert_eq!(
+                fs::read_to_string(outside.join("victim.txt")).unwrap(),
+                "foo outside\n"
+            );
+        }
+
+        #[test]
+        fn an_edit_through_a_link_outside_or_a_dangling_link_is_refused() {
+            let (_fixture, workspace, outside) = workspace_and_outside();
+            fs::write(outside.join("victim.txt"), "foo outside\n").unwrap();
+            symlink(outside.join("victim.txt"), workspace.join("link.txt")).unwrap();
+            symlink(outside.join("missing.txt"), workspace.join("dangling.txt")).unwrap();
+
+            for path in ["link.txt", "dangling.txt"] {
+                let result = execute(&edit_request(path, "foo", "qux"), &workspace);
+
+                assert!(refused_as_a_link(&result, path), "{result:?}");
+            }
+            assert_eq!(names(&outside), ["victim.txt"]);
+            assert_eq!(
+                fs::read_to_string(outside.join("victim.txt")).unwrap(),
+                "foo outside\n"
+            );
+        }
+
+        #[test]
+        fn a_parent_folder_swapped_for_a_link_after_planning_is_not_followed() {
+            let (_fixture, workspace, outside) = workspace_and_outside();
+            fs::create_dir(workspace.join("dir")).unwrap();
+            fs::write(workspace.join("dir/note.txt"), "foo inside\n").unwrap();
+            fs::write(outside.join("note.txt"), "foo outside\n").unwrap();
+            let plan = plan_edit(&edit_request("dir/note.txt", "foo", "qux"), &workspace)
+                .expect("an ordinary edit plans");
+            fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();
+            symlink("../outside", workspace.join("dir")).unwrap();
+
+            let written = write_planned_edit(&plan, &|| false);
+
+            assert_eq!(
+                written.err().as_deref(),
+                Some("path escapes workspace via symlink: dir/note.txt"),
+                "the edit followed a folder link swapped in after planning"
+            );
+            assert_eq!(
+                fs::read_to_string(outside.join("note.txt")).unwrap(),
+                "foo outside\n"
+            );
+            assert_eq!(names(&outside), ["note.txt"]);
+            assert_eq!(
+                fs::read_to_string(workspace.join("moved/note.txt")).unwrap(),
+                "foo inside\n"
+            );
+            assert!(is_link(&workspace.join("dir")));
+        }
+
+        #[test]
+        fn an_edit_does_not_follow_a_link_swapped_in_after_planning() {
+            let dir = temp_dir("swap");
+            let outside = temp_dir("swap-outside");
+            let victim = outside.join("victim.txt");
+            fs::write(&victim, "foo outside\n").unwrap();
+            let target = dir.join("note.txt");
+            fs::write(&target, "foo bar\n").unwrap();
+            let plan = plan_edit(&make_request(Some("note.txt :: foo => qux"), None), &dir)
+                .expect("an ordinary edit plans");
+            fs::remove_file(&target).unwrap();
+            symlink(&victim, &target).unwrap();
+
+            let written = write_planned_edit(&plan, &|| false);
+
+            assert_eq!(
+                written.err().as_deref(),
+                Some("path escapes workspace via symlink: note.txt"),
+                "the edit followed a link swapped in after planning"
+            );
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "foo outside\n");
+            assert!(is_link(&target), "the link was replaced");
+        }
+
+        #[test]
+        fn an_edit_through_a_link_inside_the_workspace_still_works() {
+            let dir = temp_dir("inside-link");
+            let real = dir.join("real.txt");
+            fs::write(&real, "foo bar\n").unwrap();
+            symlink(&real, dir.join("alias.txt")).unwrap();
+
+            let result = execute(&make_request(Some("alias.txt :: foo => qux"), None), &dir);
+
+            assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+            assert_eq!(fs::read_to_string(&real).unwrap(), "qux bar\n");
+            assert!(
+                is_link(&dir.join("alias.txt")),
+                "the link itself was replaced"
+            );
+        }
+
+        #[test]
+        fn a_fifo_at_the_target_is_refused_without_waiting_for_a_writer() {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("pipe");
+            let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let cwd = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let _ = sender.send(execute(&edit_request("pipe", "foo", "qux"), &cwd));
+            });
+
+            let Ok(result) = receiver.recv_timeout(std::time::Duration::from_secs(10)) else {
+                // Open the writing end so the stuck read returns.
+                let _writer = fs::OpenOptions::new().write(true).open(&fifo);
+                panic!("edit waited for a writer of a FIFO");
+            };
+
+            assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("not a regular file")),
+                "{result:?}"
+            );
+        }
+
+        #[test]
+        fn absolute_paths_in_either_spelling_of_a_linked_workspace_are_edited() {
+            let fixture = tempfile::tempdir().unwrap();
+            let real = fixture.path().join("real");
+            fs::create_dir(&real).unwrap();
+            fs::write(real.join("given.txt"), "foo\n").unwrap();
+            fs::write(real.join("resolved.txt"), "foo\n").unwrap();
+            let linked = fixture.path().join("linked");
+            symlink("real", &linked).unwrap();
+            let resolved = real.canonicalize().unwrap();
+
+            for path in [linked.join("given.txt"), resolved.join("resolved.txt")] {
+                let result = execute(&edit_request(path.to_str().unwrap(), "foo", "qux"), &linked);
+
+                assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+            }
+            assert_eq!(fs::read_to_string(real.join("given.txt")).unwrap(), "qux\n");
+            assert_eq!(
+                fs::read_to_string(real.join("resolved.txt")).unwrap(),
+                "qux\n"
+            );
+        }
+    }
+
+    /// A junction, the folder link any Windows user can make, put in place
+    /// of a folder after the check: the edit does not follow it.
+    #[cfg(windows)]
+    #[test]
+    fn a_parent_folder_swapped_for_a_junction_after_planning_is_not_followed() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("ws");
+        let outside = fixture.path().join("outside");
+        fs::create_dir_all(workspace.join("dir")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(workspace.join("dir/note.txt"), "foo inside\n").unwrap();
+        fs::write(outside.join("note.txt"), "foo outside\n").unwrap();
+        let raw = serde_json::json!({"path": "dir/note.txt", "old_text": "foo", "new_text": "qux"});
+        let plan = plan_edit(&make_request(None, Some(&raw.to_string())), &workspace)
+            .expect("an ordinary edit plans");
+        fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();
+        crate::junction(&workspace.join("dir"), &outside);
+
+        let written = write_planned_edit(&plan, &|| false);
+
+        assert!(
+            written.is_err(),
+            "the edit followed a junction swapped in after planning"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("note.txt")).unwrap(),
+            "foo outside\n"
+        );
     }
 }

@@ -841,6 +841,20 @@
       "windows-test-portability"
     ],
     [
+      "edit-test-unix-links",
+      "crates/orca-tools/src/edit.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "write-file-test-unix-links",
+      "crates/orca-tools/src/write_file.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "tools-registry-spill-test-unix-fixture",
       "crates/orca-tools/src/registry_tests.rs",
       "unix_std_api",
@@ -999,6 +1013,13 @@
       "tests/support/pty.rs",
       "unix_libc_process",
       3,
+      "windows-test-portability"
+    ],
+    [
+      "e2e-files-unix-links",
+      "tests/e2e/files.rs",
+      "unix_std_api",
+      1,
       "windows-test-portability"
     ],
     [

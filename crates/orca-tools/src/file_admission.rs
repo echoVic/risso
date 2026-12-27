@@ -108,7 +108,18 @@ pub fn read_text_file_with_limit(
     max_bytes: usize,
     should_cancel: impl Fn() -> bool,
 ) -> Result<String, FileAdmissionError> {
-    let (file, declared_bytes) = open_regular_file(path)?;
+    let (file, _) = open_regular_file(path)?;
+    read_text_with_limit(&file, max_bytes, should_cancel)
+}
+
+/// Reads the regular file `file`, already open, as UTF-8 text of at most
+/// `max_bytes`, from where its cursor is.
+pub(crate) fn read_text_with_limit(
+    file: &File,
+    max_bytes: usize,
+    should_cancel: impl Fn() -> bool,
+) -> Result<String, FileAdmissionError> {
+    let declared_bytes = file.metadata()?.len();
     let max_bytes = max_bytes as u64;
     if declared_bytes > max_bytes {
         return Err(FileAdmissionError::TooLarge {

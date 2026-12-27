@@ -45,11 +45,13 @@ pub mod web_fetch;
 pub mod web_search;
 mod workspace_ignore;
 mod workspace_read;
+mod workspace_write;
 pub mod write_file;
 
 pub use workspace_read::{
     open_relative_file, open_root as open_workspace_root, open_workspace_file, read_relative_link,
 };
+pub(crate) use workspace_write::WriteTarget;
 
 pub use registry::{Tool, ToolContext, ToolRegistry, validate_tool_request};
 
@@ -505,6 +507,78 @@ pub(crate) fn resolve_workspace_read_path(
     resolve_workspace_path_inner(cwd, target, false)
 }
 
+/// The resolved workspace that a `write_file` or `edit` call in `cwd` checks
+/// its target against and writes below.
+pub(crate) fn workspace_write_root(cwd: &Path) -> Result<PathBuf, String> {
+    cwd.canonicalize()
+        .map_err(|error| format!("cannot resolve cwd: {error}"))
+}
+
+/// The file a write to `path` lands on, after `path` passed
+/// [`resolve_workspace_write_path`]: `path` with each link followed, a link
+/// whose target does not exist yet included (writing through it creates that
+/// target), and the folders and file still missing added as written. It must
+/// be inside `root`, the resolved workspace: a link that leads out of it,
+/// as the file or as a folder above it, is refused.
+pub(crate) fn admitted_write_target(
+    root: &Path,
+    path: &Path,
+    requested: &str,
+) -> Result<WriteTarget, String> {
+    let escape = || format!("path escapes workspace via symlink: {requested}");
+    let reached = match canonical_through_missing(path) {
+        Ok(reached) => reached,
+        Err(Unresolved::DanglingLink) => reached_path(path, 0).ok_or_else(escape)?,
+        Err(Unresolved::Io(error)) => {
+            return Err(format!("cannot resolve path {requested}: {error}"));
+        }
+    };
+    if reached.starts_with(root) {
+        Ok(WriteTarget {
+            root: root.to_path_buf(),
+            path: reached,
+        })
+    } else {
+        Err(escape())
+    }
+}
+
+/// Why [`canonical_through_missing`] gave no path.
+enum Unresolved {
+    /// The path, or a folder above it, is a link whose target does not exist.
+    DanglingLink,
+    Io(std::io::Error),
+}
+
+/// `path` canonical or, when it does not exist, its deepest existing folder
+/// canonical with the missing parts after it as written. It stops at a link
+/// whose target does not exist, which [`reached_path`] follows.
+fn canonical_through_missing(path: &Path) -> Result<PathBuf, Unresolved> {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match existing.canonicalize() {
+            Ok(mut canonical) => {
+                canonical.extend(missing.iter().rev());
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(existing)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err(Unresolved::DanglingLink);
+                }
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(Unresolved::Io(error));
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(error) => return Err(Unresolved::Io(error)),
+        }
+    }
+}
+
 /// Resolve a write target using the lexical path shown in edit and patch previews.
 pub fn resolve_workspace_write_path(cwd: &Path, target: &str) -> Result<PathBuf, String> {
     resolve_workspace_path_inner(cwd, Some(target), true).map(|resolved| resolved.path)
@@ -531,6 +605,17 @@ fn resolve_workspace_path_inner(
     };
     // Check the lexical target before resolving any components on disk.
     let (normalized, has_parent_component) = normalize_requested_path(cwd, &candidate);
+    // An absolute path to write may name the workspace as it resolves, such
+    // as `/private/tmp/x/a.txt` for `/tmp/x` on macOS or a path from `pwd -P`:
+    // it is the same place below `cwd`. The resolved path is checked below.
+    let normalized = match normalized.strip_prefix(&root) {
+        Ok(relative) if !normalized.starts_with(cwd) => {
+            let mut rebased = cwd.to_path_buf();
+            rebased.extend(relative);
+            rebased
+        }
+        _ => normalized,
+    };
     #[cfg(windows)]
     let normalized = if cwd.is_absolute() {
         windows_path_in_workspace(cwd, &normalized, target)?
@@ -730,6 +815,23 @@ pub(crate) fn workspace_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
 }
 
+/// Makes `link` a junction to the folder `target`, a link to a folder that
+/// any Windows user can make.
+#[cfg(all(test, windows))]
+pub(crate) fn junction(link: &Path, target: &Path) {
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/D", "/S", "/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,21 +1011,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[cfg(windows)]
-    fn junction(link: &Path, target: &Path) {
-        let output = std::process::Command::new("cmd.exe")
-            .args(["/D", "/S", "/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     #[cfg(windows)]

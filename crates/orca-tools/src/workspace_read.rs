@@ -7,22 +7,31 @@ use orca_platform::fs::{FileAccess, VerifiedDirectory};
 
 /// Open the canonical path selected when the runtime accepted this workspace.
 pub fn open_root(root: &Path) -> io::Result<VerifiedDirectory> {
-    VerifiedDirectory::open_for_read(root).map_err(|error| {
-        if matches!(error.kind(), io::ErrorKind::NotADirectory)
-            || cfg!(unix) && error.raw_os_error() == Some(libc::ELOOP)
-            || cfg!(windows) && matches!(error.raw_os_error(), Some(681 | 4395))
-        {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "workspace path changed while Risso was running: {}",
-                    root.display()
-                ),
-            )
-        } else {
-            error
-        }
-    })
+    VerifiedDirectory::open_for_read(root).map_err(|error| root_changed(root, error))
+}
+
+/// Open the canonical workspace path to write below it.
+pub(crate) fn open_root_for_write(root: &Path) -> io::Result<VerifiedDirectory> {
+    VerifiedDirectory::open(root).map_err(|error| root_changed(root, error))
+}
+
+/// `error` from opening `root`, or that `root` changed when a link or
+/// junction now takes the place of one of its folders.
+fn root_changed(root: &Path, error: io::Error) -> io::Error {
+    if matches!(error.kind(), io::ErrorKind::NotADirectory)
+        || cfg!(unix) && error.raw_os_error() == Some(libc::ELOOP)
+        || cfg!(windows) && matches!(error.raw_os_error(), Some(681 | 4395))
+    {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "workspace path changed while Risso was running: {}",
+                root.display()
+            ),
+        )
+    } else {
+        error
+    }
 }
 
 pub(crate) fn canonical_read_path(root: &Path, path: &Path) -> io::Result<PathBuf> {
