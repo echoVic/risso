@@ -26,6 +26,24 @@ const CANCEL_POLL: Duration = Duration::from_millis(10);
 /// How much of DeepSeek's own error message an error carries.
 const ERROR_MESSAGE_CHARS: usize = 200;
 
+#[cfg(feature = "test-utils")]
+pub(crate) const TEST_DEEPSEEK_ORIGIN: &str = "RISSO_TEST_DEEPSEEK_WEB_ORIGIN";
+
+// Binary tests serve DeepSeek, Brave and Exa on local HTTP listeners. Release
+// builds omit these overrides. A bad setting must fail instead of sending a
+// request (and possibly a key) to the real service or an arbitrary host.
+#[cfg(feature = "test-utils")]
+pub(crate) fn test_origin(name: &str) -> Option<String> {
+    let value = std::env::var_os(name)?;
+    let port = value
+        .to_str()
+        .and_then(|origin| origin.strip_prefix("http://127.0.0.1:"))
+        .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|port| port.parse::<std::num::NonZeroU16>().ok())
+        .unwrap_or_else(|| panic!("{name} must be http://127.0.0.1:<port> with port 1..=65535"));
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
 /// Permission for the web tools and `read_document` to call DeepSeek's web
 /// and OCR APIs with the session's API key.
 #[derive(Clone)]
@@ -50,6 +68,13 @@ impl DeepSeekWebAccess {
             return None;
         }
         let api_key = api_key.map(str::trim).filter(|key| !key.is_empty())?;
+        #[cfg(feature = "test-utils")]
+        if let Some(origin) = test_origin(TEST_DEEPSEEK_ORIGIN) {
+            return Some(Self {
+                origin,
+                api_key: api_key.to_string(),
+            });
+        }
         if base_url.is_some_and(|base_url| !is_official_endpoint(base_url)) {
             return None;
         }
@@ -511,7 +536,7 @@ async fn post(
     let builder = orca_mcp::http::client_builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let builder = builder.no_proxy();
     let client = builder.build().map_err(|error| {
         DeepSeekWebError::Failed(format!(

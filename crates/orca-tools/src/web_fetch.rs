@@ -321,6 +321,14 @@ fn is_public_host(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
+    // A local page can exercise the unreadable-page fallback only when
+    // DeepSeek's Fetch API is itself a local fake.
+    #[cfg(feature = "test-utils")]
+    if parsed.host().is_some_and(is_loopback)
+        && deepseek_web::test_origin(deepseek_web::TEST_DEEPSEEK_ORIGIN).is_some()
+    {
+        return true;
+    }
     match parsed.host() {
         Some(url::Host::Ipv4(ip)) => is_public_ipv4(ip),
         Some(url::Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {

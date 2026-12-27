@@ -59,7 +59,7 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EXA_ENDPOINT: &str = "https://mcp.exa.ai/mcp";
 
 /// An endpoint on this machine that answers the searches of this process as
-/// Exa does, set by a test. Without it searches go to Exa.
+/// Exa does, set by an in-process test.
 #[cfg(feature = "test-utils")]
 static TEST_SEARCH_ENDPOINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -81,8 +81,21 @@ fn exa_endpoint() -> String {
     {
         return endpoint;
     }
+    #[cfg(feature = "test-utils")]
+    if let Some(endpoint) = test_search_endpoint("RISSO_TEST_EXA_ORIGIN", EXA_ENDPOINT) {
+        return endpoint;
+    }
     EXA_ENDPOINT.to_string()
 }
+
+// Keep the service's real path so the fake sees the same request as production.
+#[cfg(feature = "test-utils")]
+fn test_search_endpoint(name: &str, endpoint: &str) -> Option<String> {
+    let origin = deepseek_web::test_origin(name)?;
+    let url = url::Url::parse(endpoint).expect("valid search endpoint");
+    Some(format!("{origin}{}", url.path()))
+}
+
 /// DeepSeek rejects longer queries; the limit counts the operators too.
 const DEEPSEEK_QUERY_CHARS: usize = 128;
 /// DeepSeek summaries run to several thousand characters; this keeps five
@@ -342,9 +355,13 @@ async fn search_brave_or_cancel(
     let count = args.count.clamp(1, 10);
     let query_params = brave_query_params(args, count, today);
     let client = search_client()?;
+    let endpoint = "https://api.search.brave.com/res/v1/web/search";
+    #[cfg(feature = "test-utils")]
+    let endpoint = test_search_endpoint("RISSO_TEST_BRAVE_ORIGIN", endpoint)
+        .unwrap_or_else(|| endpoint.to_owned());
     let response = await_or_cancel(
         client
-            .get("https://api.search.brave.com/res/v1/web/search")
+            .get(endpoint)
             .header("X-Subscription-Token", api_key)
             .query(&query_params)
             .send(),
@@ -467,6 +484,9 @@ fn search_client() -> Result<reqwest::Client, SearchError> {
     let builder = orca_mcp::http::client_builder().timeout(SEARCH_TIMEOUT);
     #[cfg(any(test, feature = "test-utils"))]
     let builder = builder.no_proxy();
+    // A scripted response must not redirect a search off the local listener.
+    #[cfg(feature = "test-utils")]
+    let builder = builder.redirect(reqwest::redirect::Policy::none());
     builder.build().map_err(|error| {
         SearchError::Failed(format!(
             "failed to build web search client: {}",
