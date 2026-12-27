@@ -594,14 +594,17 @@ fn cmd_e_012_exact_byte_pages_resume_at_the_cursor_and_respect_both_limits() {
     );
 
     let exact = result(&requests[1]);
-    assert_eq!(output(&exact), "0".repeat(8000));
-    assert_eq!(exact["eof"], true);
+    assert_eq!(output(&exact), "0".repeat(8000), "{exact}");
+    assert_eq!(exact["state"], "completed", "{exact}");
+    assert_eq!(exact["eof"], true, "{exact}");
     let over_page = truncated_page(&requests[2]);
-    assert_eq!(output(&over_page), "0".repeat(8000));
-    assert_eq!(over_page["next_cursor"], 8000);
-    assert_eq!(over_page["eof"], false);
-    assert_eq!(output(&result(&requests[3])), "Z");
-    assert_eq!(output(&truncated_page(&requests[4])).len(), 400);
+    assert_eq!(output(&over_page), "0".repeat(8000), "{over_page}");
+    assert_eq!(over_page["next_cursor"], 8000, "{over_page}");
+    assert_eq!(over_page["eof"], false, "{over_page}");
+    let last = result(&requests[3]);
+    assert_eq!(output(&last), "Z", "{last}");
+    let small_page = truncated_page(&requests[4]);
+    assert_eq!(output(&small_page).len(), 400, "{small_page}");
 
     env.write_user_config("[tools]\noutput_truncation = { mode = \"bytes\", limit = 1000 }\n");
     let capped = run(
@@ -629,8 +632,8 @@ fn stop(id: &'static str, command: &'static str, key: &'static str) -> Reply {
     })
 }
 
-fn assert_stopped(start: &Request, stop: &Request, wait: &Request) {
-    let started = result(start);
+fn assert_stopped(command: &str, stop: &Request, wait: &Request) {
+    let started = command_result(stop, command);
     assert_eq!(started["state"], "running");
     assert_eq!(output(&started), "live");
     let id = task_id(&started);
@@ -654,12 +657,13 @@ fn cmd_e_013_stop_cancels_once_and_accepts_the_legacy_shell_id() {
     let env = TestEnv::new();
     #[cfg(unix)]
     let workspace = env.workspace();
-    // Fill the four-byte page only after the shell has written its PID.
+    // Write the PID before the four-byte page. PowerShell writes a fifth
+    // byte so the call can report truncation while the process stays alive.
     let start = |id: &str| {
         let command = platform_command(
             &format!("echo $$ > {id}.pid; printf live; sleep 30; printf late > late.txt"),
             &format!(
-                "Set-Content {id}.pid $PID; [Console]::Write('live'); Start-Sleep -Seconds 30; Set-Content late.txt late"
+                "Set-Content {id}.pid $PID; [Console]::Write('live!'); Start-Sleep -Seconds 30; Set-Content late.txt late"
             ),
         );
         call(
@@ -700,13 +704,13 @@ fn cmd_e_013_stop_cancels_once_and_accepts_the_legacy_shell_id() {
         ],
     );
 
-    assert_stopped(&requests[1], &requests[2], &requests[3]);
+    assert_stopped("first", &requests[2], &requests[3]);
     let again = error(&requests[4]);
     assert!(
         again.contains("already stopped") && again.contains("cannot be stopped"),
         "{again}"
     );
-    assert_stopped(&requests[5], &requests[6], &requests[7]);
+    assert_stopped("second", &requests[6], &requests[7]);
     #[cfg(windows)]
     assert_eq!(result(&requests[8])["exit_code"], 0);
     assert!(!env.exists("late.txt"));

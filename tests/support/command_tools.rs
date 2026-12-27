@@ -64,8 +64,9 @@ pub fn truncated_page(request: &Request) -> Value {
     let content = request.last_tool_content().expect("command result");
     let json = content
         .strip_suffix("\n[output truncated]")
-        .expect("model-visible truncation marker");
-    serde_json::from_str(json).expect("command page before truncation marker")
+        .unwrap_or_else(|| panic!("missing truncation marker in {content}"));
+    serde_json::from_str(json)
+        .unwrap_or_else(|error| panic!("invalid command page ({error}): {json}"))
 }
 
 /// A bash result in the history, even after other tools have returned.

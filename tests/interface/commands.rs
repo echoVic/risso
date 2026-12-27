@@ -322,7 +322,7 @@ fn read_page(id: &'static str, command: &'static str, cursor: Option<usize>) -> 
 #[test]
 fn cmd_i_006_explicit_pages_replay_without_moving_the_commands_own_cursor() {
     let env = TestEnv::new();
-    // Filling each call's page returns control as soon as the bytes arrive.
+    // Write past the page on Windows so both calls yield on truncation.
     // Both commands stay alive through all three reads.
     let main = platform_command(
         "printf '%08000dX%01999d' 0 1; until test -f go; do sleep 0.02; done",
@@ -330,7 +330,7 @@ fn cmd_i_006_explicit_pages_replay_without_moving_the_commands_own_cursor() {
     );
     let other = platform_command(
         "printf SIDE; until test -f go; do sleep 0.02; done",
-        "[Console]::Write('SIDE'); while (!(Test-Path go)) { Start-Sleep -Milliseconds 20 }",
+        "[Console]::Write('SIDE!'); while (!(Test-Path go)) { Start-Sleep -Milliseconds 20 }",
     );
     let requests = run(
         &env,
@@ -385,7 +385,7 @@ fn cmd_i_006_explicit_pages_replay_without_moving_the_commands_own_cursor() {
     assert_eq!(first["state"], "running");
     assert_eq!(first["next_cursor"], 8000);
     assert_eq!(output(&first), "0".repeat(8000));
-    let side = result(&requests[2]);
+    let side = command_result(&requests[2], "other");
     assert_eq!(side["state"], "running");
     assert_eq!(output(&side), "SIDE");
     assert_ne!(task_id(&first), task_id(&side));

@@ -757,6 +757,12 @@ impl TerminalService {
             let observed_output = output.output.len();
             let status = output.status;
             let network_blocked = output.network_block.is_some();
+            // PowerShell can flush its last page before the process handle
+            // signals exit. At that boundary keep polling with a zero-byte
+            // budget until exit, another byte, or the original yield deadline.
+            let waiting_for_pipe_exit = cfg!(windows)
+                && output.effective_terminal == "pipe"
+                && output.next_output_offset == output.output_bytes_total;
             if observed_output > 0 {
                 on_output(&output.output);
             }
@@ -772,7 +778,7 @@ impl TerminalService {
                     .task_id
                     .clone();
                 let _ = self.stop_task(&task_id)?;
-                let terminal = self.poll_once(session_id, remaining_output_bytes.max(1), None)?;
+                let terminal = self.poll_once(session_id, remaining_output_bytes, None)?;
                 merge_terminal_output(&mut aggregate, terminal);
                 if let Some(output) = aggregate.as_mut() {
                     output.network_block = None;
@@ -784,7 +790,7 @@ impl TerminalService {
                     && aggregate
                         .as_ref()
                         .is_some_and(|output| !output.output.is_empty()))
-                || remaining_output_bytes == 0
+                || (remaining_output_bytes == 0 && !waiting_for_pipe_exit)
                 || Instant::now() >= deadline
             {
                 return Ok(aggregate.expect("terminal poll always produces output metadata"));
@@ -1096,16 +1102,25 @@ impl TerminalServiceState {
                 )
             };
         let cursor = output_offset.unwrap_or(cursor);
-        let output =
-            self.manager
-                .output_store()
-                .read_delta(&task_id, cursor, max_output_bytes.max(1))?;
+        let store = self.manager.output_store();
+        let output = if cfg!(windows)
+            && !effective_terminal.is_pty()
+            && observe_completion
+            && max_output_bytes == 0
+        {
+            // A full-page poll only observes the total. Even if earlier
+            // output was evicted, leave the gap for the next actual read.
+            let mut metadata = store.read_delta(&task_id, cursor, 0)?;
+            metadata.next_offset = cursor;
+            metadata.omitted_prefix_bytes = 0;
+            metadata
+        } else {
+            store.read_delta(&task_id, cursor, max_output_bytes.max(1))?
+        };
         let terminal = terminal.unwrap_or_else(TerminalState::running);
         if output_offset.is_none() {
             if output.next_offset != cursor {
-                self.manager
-                    .output_store()
-                    .set_cursor(session_id, output.next_offset)?;
+                store.set_cursor(session_id, output.next_offset)?;
             }
             if let Some(session) = self.sessions.get_mut(session_id) {
                 session.cursor = output.next_offset;
@@ -4156,6 +4171,70 @@ mod tests {
         assert_eq!(last.text, "");
         assert_eq!(last.status, TaskStatus::Completed);
         assert_eq!(last.exit_code, Some(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_full_page_waits_for_exit_or_more_output_without_consuming_the_next_byte() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut state = TerminalServiceState::new(test_registry(cwd.path()), None);
+        let handle = start_gated_command(&mut state, cwd.path());
+        let store = state.manager.output_store();
+        store.append_stdout(&handle.task_id, "page").unwrap();
+        let service = service_around(state);
+
+        // The next byte arrives only after the first page was delivered.
+        let first = service
+            .poll_until_with_output(
+                &handle.id,
+                COMMAND_FINISH_TIMEOUT,
+                4,
+                false,
+                || false,
+                &mut |chunk| {
+                    assert_eq!(chunk, "page");
+                    store.append_stdout(&handle.task_id, "!").unwrap();
+                },
+            )
+            .unwrap();
+        assert_eq!(first.output, "page");
+        assert_eq!(first.status, "running", "{first:?}");
+        assert_eq!(first.next_output_offset, 4);
+        assert!(first.truncated && !first.eof, "{first:?}");
+
+        // The last byte exactly fills the next page. Release the command
+        // only once that byte has reached the caller.
+        let output = service
+            .poll_until_with_output(
+                &handle.id,
+                SHELL_START_TIMEOUT,
+                1,
+                false,
+                || false,
+                &mut |chunk| {
+                    assert_eq!(chunk, "!");
+                    let (response, written) = mpsc::sync_channel(1);
+                    service
+                        .send(TerminalCommand::Write {
+                            session_id: handle.id.clone(),
+                            chars: "finish\r\n".into(),
+                            response,
+                        })
+                        .unwrap();
+                    written
+                        .recv_timeout(COMMAND_FINISH_TIMEOUT)
+                        .unwrap()
+                        .unwrap();
+                },
+            )
+            .expect("run exact-page command");
+
+        assert_eq!(output.status, "completed", "{output:?}");
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        assert_eq!(output.output, "!");
+        assert_eq!(output.next_output_offset, 5);
+        assert!(!output.truncated, "{output:?}");
+        assert!(output.eof, "{output:?}");
     }
 
     #[test]
