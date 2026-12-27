@@ -8,22 +8,25 @@ use orca_core::tool_types::{FileChangePreview, ToolRequest, ToolResult};
 use crate::file_admission::{MAX_EDIT_FILE_BYTES, build_file_change_preview, read_text_with_limit};
 use crate::workspace_write::{OpenFailure, replace_contents};
 use crate::{
-    WriteTarget, admitted_write_target, resolve_workspace_write_path, workspace_write_root,
+    ProtectedMetadata, WriteTarget, admitted_write_target, resolve_workspace_write_path,
+    workspace_write_root,
 };
 
 pub fn execute(request: &ToolRequest, cwd: &Path) -> ToolResult {
-    execute_or_cancel(request, cwd, None, || false)
+    execute_or_cancel(request, cwd, None, &ProtectedMetadata::default(), || false)
 }
 
 /// [`execute`] in a session that accepted `workspace`, the resolved workspace
-/// the edit is anchored at, until `should_cancel` says to stop.
+/// the edit is anchored at, keeping the folders `protected` names read-only,
+/// until `should_cancel` says to stop.
 pub fn execute_or_cancel(
     request: &ToolRequest,
     cwd: &Path,
     workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
     should_cancel: impl Fn() -> bool,
 ) -> ToolResult {
-    let plan = match plan_edit(request, cwd, workspace) {
+    let plan = match plan_edit(request, cwd, workspace, protected) {
         Ok(plan) => plan,
         Err(error) => return ToolResult::failed(request, error, None),
     };
@@ -45,16 +48,18 @@ pub fn execute_or_cancel(
 /// The diff this edit would make, without writing it, for an approval to
 /// show. `None` when the edit could not apply.
 pub fn preview(request: &ToolRequest, cwd: &Path) -> Option<FileChangePreview> {
-    preview_in_workspace(request, cwd, None)
+    preview_in_workspace(request, cwd, None, &ProtectedMetadata::default())
 }
 
-/// [`preview`] in a session that accepted `workspace`.
+/// [`preview`] in a session that accepted `workspace`, keeping the folders
+/// `protected` names read-only.
 pub fn preview_in_workspace(
     request: &ToolRequest,
     cwd: &Path,
     workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
 ) -> Option<FileChangePreview> {
-    let plan = plan_edit(request, cwd, workspace).ok()?;
+    let plan = plan_edit(request, cwd, workspace, protected).ok()?;
     let file = plan.target.open_to_read().ok()?;
     let contents = read_text_with_limit(&file, MAX_EDIT_FILE_BYTES, || false).ok()?;
     let updated = edited_text(&contents, &plan.old, &plan.new).ok()?;
@@ -149,11 +154,13 @@ fn restored_len(text: &str, crlf: bool) -> usize {
 }
 
 /// Checks the edit's target, without reading it: the path the call wrote,
-/// inside the workspace, and the file a write to it lands on.
+/// inside the workspace, and the file a write to it lands on, outside the
+/// folders `protected` names.
 fn plan_edit(
     request: &ToolRequest,
     cwd: &Path,
     workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
 ) -> Result<PlannedEdit, String> {
     let (path_str, old, new) = parse_edit_args(request)?;
     let root = workspace_write_root(cwd, workspace)?;
@@ -161,7 +168,7 @@ fn plan_edit(
     if !is_inside_workspace(cwd, &path) {
         return Err("edit target is outside the workspace".to_string());
     }
-    let target = admitted_write_target(&root, &path, &path_str)?;
+    let target = admitted_write_target(cwd, &root, &path, &path_str, protected)?;
     if old.is_empty() {
         return Err("edit old text cannot be empty".to_string());
     }
@@ -640,6 +647,7 @@ mod tests {
                 &edit_request("dir/note.txt", "foo", "qux"),
                 &workspace,
                 None,
+                &ProtectedMetadata::default(),
             )
             .expect("an ordinary edit plans");
             fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();
@@ -676,6 +684,7 @@ mod tests {
                 &make_request(Some("note.txt :: foo => qux"), None),
                 &dir,
                 None,
+                &ProtectedMetadata::default(),
             )
             .expect("an ordinary edit plans");
             fs::remove_file(&target).unwrap();
@@ -778,6 +787,7 @@ mod tests {
             &make_request(None, Some(&raw.to_string())),
             &workspace,
             None,
+            &ProtectedMetadata::default(),
         )
         .expect("an ordinary edit plans");
         fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();

@@ -449,6 +449,13 @@
       "windows-test-portability"
     ],
     [
+      "tools-protected-metadata-link-fixture",
+      "crates/orca-tools/src/protected_metadata.rs",
+      "unix_std_api",
+      3,
+      "windows-test-portability"
+    ],
+    [
       "computer-use-live-macos-process-cleanup",
       "crates/orca-computer-use/tests/live_macos.rs",
       "unix_libc_process",
@@ -1012,7 +1019,7 @@
       "e2e-files-unix-links",
       "tests/e2e/files.rs",
       "unix_std_api",
-      1,
+      2,
       "windows-test-portability"
     ],
     [

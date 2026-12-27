@@ -307,13 +307,14 @@ fn file_change_preview_text(
     request: &tool_types::ToolRequest,
     cwd: &Path,
     workspace: Option<&Path>,
+    protected: &orca_tools::ProtectedMetadata,
 ) -> Option<String> {
     let preview = match request.name {
         tool_types::ToolName::Edit => {
-            orca_tools::edit::preview_in_workspace(request, cwd, workspace)
+            orca_tools::edit::preview_in_workspace(request, cwd, workspace, protected)
         }
         tool_types::ToolName::WriteFile => {
-            orca_tools::write_file::preview_in_workspace(request, cwd, workspace)
+            orca_tools::write_file::preview_in_workspace(request, cwd, workspace, protected)
         }
         _ => None,
     }?;
@@ -1175,6 +1176,11 @@ impl ToolExecutionActor {
                         &invocation.effective,
                         cwd,
                         config.tools.workspace_read_root.as_deref(),
+                        &crate::server::protected_metadata_for_writes(
+                            config,
+                            cwd,
+                            permission_overlay.metadata_writable_directories(),
+                        ),
                         || cancel.is_cancelled(),
                     )
                     .map_err(|error| format!("patch preflight failed: {error}"))?;
@@ -1761,6 +1767,11 @@ impl ToolExecutionActor {
                             &invocation.effective,
                             cwd,
                             config.tools.workspace_read_root.as_deref(),
+                            &crate::server::protected_metadata_for_writes(
+                                config,
+                                cwd,
+                                permission_overlay.metadata_writable_directories(),
+                            ),
                         );
                     }
                     // A git write is approved together with the `.git` it
@@ -4776,6 +4787,53 @@ mod tests {
             std::fs::read_to_string(dir.path().join("private/a")).unwrap(),
             "old\n"
         );
+    }
+
+    /// `apply_patch` keeps `.git`, `.agents` and `.codex` read-only where the
+    /// session's commands run in the sandbox, and writes them in
+    /// `full-auto`, where commands run without it.
+    #[test]
+    fn apply_patch_keeps_protected_folders_read_only_where_the_sandbox_does() {
+        let _home = crate::history::isolated_test_orca_home();
+        let body = "*** Update File: .git/config\n@@\n-original\n+planted\n\
+                    *** Add File: .codex/new\n+planted";
+        for (mode, applied) in [
+            (ApprovalMode::Suggest, false),
+            (ApprovalMode::AutoEdit, false),
+            (ApprovalMode::FullAuto, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+            std::fs::create_dir_all(dir.path().join(".codex")).unwrap();
+            std::fs::write(dir.path().join(".git/config"), "original\n").unwrap();
+            let mut config = config_with_permission_rules(PermissionRules::default());
+            config.tools.apply_patch = true;
+            config.approval_mode = mode;
+
+            let completion = execute_patch_test(dir.path(), &config, body, None, None);
+
+            let config_text = std::fs::read_to_string(dir.path().join(".git/config")).unwrap();
+            if applied {
+                assert_eq!(
+                    completion.result.status,
+                    orca_core::tool_types::ToolStatus::Completed,
+                    "{mode:?}: {:?}",
+                    completion.result
+                );
+                assert_eq!(config_text, "planted\n");
+                assert!(dir.path().join(".codex/new").exists());
+            } else {
+                assert!(
+                    completion.result.error.as_deref().is_some_and(
+                        |error| error.contains("path is inside protected folder .git")
+                    ),
+                    "{mode:?}: {:?}",
+                    completion.result
+                );
+                assert_eq!(config_text, "original\n", "{mode:?}");
+                assert!(!dir.path().join(".codex/new").exists(), "{mode:?}");
+            }
+        }
     }
 
     #[test]

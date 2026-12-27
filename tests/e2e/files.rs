@@ -94,3 +94,92 @@ fn file_e_001_write_file_does_not_follow_a_link_out_of_the_workspace() {
     assert_eq!(env.read("real.txt"), "after");
     assert_eq!(through_inside_link.completed()["writes_applied"], true);
 }
+
+#[test]
+fn file_e_028_write_tools_keep_repository_and_agent_settings_read_only() {
+    let env = TestEnv::new();
+    // What the shell sandbox keeps read-only: repository metadata, including
+    // a nested repository's, and agent configuration.
+    let protected = [
+        ".git/config",
+        ".git/hooks/pre-commit",
+        ".agents/x",
+        ".codex/x",
+        "sub/.git/config",
+    ];
+    for file in protected {
+        env.write(file, "original\n");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".git/config", env.workspace().join("link.txt")).unwrap();
+    let mut refused: Vec<(String, &str, String)> = protected
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            let args = json!({ "path": file, "content": "planted\n" }).to_string();
+            (format!("w{index}"), "write_file", args)
+        })
+        .collect();
+    let edit = json!({ "path": ".git/config", "old_text": "original", "new_text": "planted" });
+    refused.push(("e1".into(), "edit", edit.to_string()));
+    #[cfg(unix)]
+    refused.push((
+        "l1".into(),
+        "write_file",
+        json!({ "path": "link.txt", "content": "planted\n" }).to_string(),
+    ));
+    // Names that only look like them.
+    let ordinary = [".gitignore", ".github/workflows/ci.yml", "docs/.gitkeep"];
+    let written: Vec<(String, &str, String)> = ordinary
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            let args = json!({ "path": file, "content": "written\n" }).to_string();
+            (format!("o{index}"), "write_file", args)
+        })
+        .collect();
+    let as_calls = |calls: &[(String, &str, String)]| {
+        let calls: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, name, args)| (id.as_str(), *name, args.as_str()))
+            .collect();
+        crate::scripted_model::calls(&calls)
+    };
+    let model = ScriptedModel::start([
+        as_calls(&refused),
+        answer("done"),
+        as_calls(&written),
+        answer("done"),
+    ]);
+
+    // The default mode, where commands run in the sandbox.
+    let protected_run = env
+        .exec(&model)
+        .without_full_auto()
+        .prompt("Change the repository settings.")
+        .run();
+    let ordinary_run = env
+        .exec(&model)
+        .without_full_auto()
+        .prompt("Write the project files.")
+        .run();
+
+    protected_run.expect(0, "success");
+    ordinary_run.expect(0, "success");
+    let requests = model.finish();
+    for (id, _, args) in &refused {
+        let result = tool_result(&requests[1], id);
+        assert!(
+            result.contains("path is inside protected folder"),
+            "the model was not told {args} is in a protected folder: {result}"
+        );
+    }
+    for file in protected {
+        assert_eq!(env.read(file), "original\n", "{file} changed");
+    }
+    assert_eq!(protected_run.completed()["writes_applied"], false);
+    for file in ordinary {
+        assert_eq!(env.read(file), "written\n", "{file} was not written");
+    }
+    assert_eq!(ordinary_run.completed()["writes_applied"], true);
+}

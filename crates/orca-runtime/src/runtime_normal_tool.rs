@@ -114,8 +114,19 @@ pub(crate) fn execute_runtime_normal_tool(
     }
 
     let cancelled = || context.cancel.is_cancelled();
+    // The write tools keep `.git`, `.agents` and `.codex` read-only where the
+    // session's commands run in the sandbox; only they need the decision.
+    let protected_metadata = match invocation.request.name {
+        ToolName::WriteFile | ToolName::Edit => crate::server::protected_metadata_for_writes(
+            &invocation.config,
+            &invocation.cwd,
+            context.permission_overlay.metadata_writable_directories(),
+        ),
+        _ => orca_tools::ProtectedMetadata::default(),
+    };
     let ctx = orca_tools::ToolContext::new(&invocation.cwd)
         .with_workspace_read_root(invocation.config.tools.workspace_read_root.as_deref())
+        .with_protected_metadata(protected_metadata)
         .with_output_truncation(invocation.output_truncation)
         .with_shell_timeout(Some(Duration::from_secs(
             invocation.effective_shell_timeout_secs(),
@@ -1386,6 +1397,161 @@ pub(crate) mod pinned_workspace_tests {
 
         assert!(workspace.join("child.txt").exists());
         assert!(other.join("child.txt").exists());
+    }
+}
+
+/// `write_file` and `edit` keep `.git`, `.agents` and `.codex` read-only
+/// where the session's commands run in the sandbox, which keeps them
+/// read-only, and write them where commands run without it.
+#[cfg(test)]
+mod protected_metadata_tests {
+    use std::path::{Path, PathBuf};
+
+    use orca_core::approval_types::{ActionKind, ApprovalMode};
+    use orca_core::capability::ExecutionProfile;
+    use orca_core::config::RunConfig;
+    use orca_core::tool_types::{
+        InterruptSemantics, ToolName, ToolRequest, ToolResult, ToolStatus,
+    };
+
+    use crate::protocol::{RequestFileSystemPermissions, RequestPermissionProfile};
+    use crate::runtime_permission::TurnPermissionOverlay;
+
+    /// A session in `mode` whose accepted workspace has `.git/config`,
+    /// `.agents/x` and `notes.txt`, each holding `original`.
+    fn session(mode: ApprovalMode) -> (tempfile::TempDir, PathBuf, RunConfig) {
+        let (fixture, workspace, mut config) = super::pinned_workspace_tests::accepted_workspace();
+        for file in [".git/config", ".agents/x", "notes.txt"] {
+            let path = workspace.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "original\n").unwrap();
+        }
+        config.approval_mode = mode;
+        config.execution_profile = ExecutionProfile::for_approval_mode(mode);
+        (fixture, workspace, config)
+    }
+
+    fn call(
+        config: &RunConfig,
+        workspace: &Path,
+        overlay: &TurnPermissionOverlay,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> ToolResult {
+        let mut invocation = crate::runtime_tool_call::tests::normal_invocation(
+            "write",
+            InterruptSemantics::WaitForTerminal,
+        );
+        invocation.config = config.clone();
+        invocation.cwd = workspace.to_path_buf();
+        invocation.permission_overlay = overlay.clone();
+        let request = ToolRequest {
+            id: "write".into(),
+            name: ToolName::plain(name),
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        };
+        super::execute_runtime_normal_tool_for_test(&invocation, &request)
+    }
+
+    fn write_file(path: &str) -> serde_json::Value {
+        serde_json::json!({"path": path, "content": "planted\n"})
+    }
+
+    fn edit(path: &str) -> serde_json::Value {
+        serde_json::json!({"path": path, "old_text": "original", "new_text": "planted"})
+    }
+
+    fn assert_refused(result: &ToolResult, folder: &str) {
+        assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+        assert!(
+            result.error.as_deref().is_some_and(
+                |error| error.contains(&format!("path is inside protected folder {folder}"))
+            ),
+            "{result:?}"
+        );
+    }
+
+    fn read(workspace: &Path, file: &str) -> String {
+        std::fs::read_to_string(workspace.join(file)).unwrap()
+    }
+
+    #[test]
+    fn protected_folders_stay_read_only_where_commands_run_in_the_sandbox() {
+        let _home = crate::history::isolated_test_orca_home();
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::Plan,
+        ] {
+            let (_fixture, workspace, config) = session(mode);
+            let overlay = TurnPermissionOverlay::default();
+
+            for (name, arguments, folder) in [
+                ("write_file", write_file(".git/config"), ".git"),
+                ("edit", edit(".git/config"), ".git"),
+                ("write_file", write_file(".git/hooks/pre-commit"), ".git"),
+                ("edit", edit(".agents/x"), ".agents"),
+            ] {
+                let result = call(&config, &workspace, &overlay, name, arguments);
+
+                assert_refused(&result, folder);
+            }
+            assert_eq!(read(&workspace, ".git/config"), "original\n", "{mode:?}");
+            assert_eq!(read(&workspace, ".agents/x"), "original\n", "{mode:?}");
+            assert!(
+                !workspace.join(".git/hooks/pre-commit").exists(),
+                "{mode:?}"
+            );
+            let ordinary = call(&config, &workspace, &overlay, "edit", edit("notes.txt"));
+            assert_eq!(
+                ordinary.status,
+                ToolStatus::Completed,
+                "{mode:?}: {ordinary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_folders_are_written_where_commands_run_without_the_sandbox() {
+        let (_fixture, workspace, config) = session(ApprovalMode::FullAuto);
+        let overlay = TurnPermissionOverlay::default();
+
+        for (name, arguments) in [
+            ("write_file", write_file(".git/hooks/pre-commit")),
+            ("edit", edit(".git/config")),
+        ] {
+            let result = call(&config, &workspace, &overlay, name, arguments);
+
+            assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        }
+        assert_eq!(read(&workspace, ".git/config"), "planted\n");
+        assert_eq!(read(&workspace, ".git/hooks/pre-commit"), "planted\n");
+    }
+
+    /// The grant `request_permissions` gives commands for the turn opens the
+    /// folder for the write tools too; the other folders stay closed.
+    #[test]
+    fn a_turn_grant_opens_a_protected_folder_for_the_write_tools() {
+        let _home = crate::history::isolated_test_orca_home();
+        let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit);
+        let mut overlay = TurnPermissionOverlay::default();
+        overlay.merge_permissions(&RequestPermissionProfile {
+            file_system: Some(RequestFileSystemPermissions {
+                write: Some(vec![workspace.join(".agents")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let granted = call(&config, &workspace, &overlay, "edit", edit(".agents/x"));
+        let refused = call(&config, &workspace, &overlay, "edit", edit(".git/config"));
+
+        assert_eq!(granted.status, ToolStatus::Completed, "{granted:?}");
+        assert_eq!(read(&workspace, ".agents/x"), "planted\n");
+        assert_refused(&refused, ".git");
+        assert_eq!(read(&workspace, ".git/config"), "original\n");
     }
 }
 

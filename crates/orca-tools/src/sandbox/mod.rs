@@ -108,6 +108,37 @@ pub fn is_protected_metadata_root(path: &Path) -> bool {
         .is_some_and(|name| PROTECTED_METADATA_DIRS.contains(&name))
 }
 
+/// The protected metadata folder `name` names, in any ASCII case: a
+/// case-insensitive file system, the default on macOS and Windows, finds
+/// `.git` as `.GIT` too.
+pub fn protected_metadata_name(name: &std::ffi::OsStr) -> Option<&'static str> {
+    let name = name.to_str()?;
+    PROTECTED_METADATA_DIRS
+        .into_iter()
+        .find(|protected| protected.eq_ignore_ascii_case(name))
+}
+
+/// The first protected metadata folder among the parts of `path`: the
+/// sandbox keeps them read-only at any depth.
+pub fn protected_metadata_in(path: &Path) -> Option<&'static str> {
+    path.components().find_map(|component| match component {
+        std::path::Component::Normal(name) => protected_metadata_name(name),
+        _ => None,
+    })
+}
+
+/// The protected metadata folder of `workspace` that `path`, a resolved path,
+/// is inside as that folder resolves: when the workspace's `.git`, `.agents`
+/// or `.codex` is a link, the sandbox keeps the folder it leads to read-only.
+pub fn workspace_metadata_containing(workspace: &Path, path: &Path) -> Option<&'static str> {
+    PROTECTED_METADATA_DIRS.into_iter().find(|name| {
+        workspace
+            .join(name)
+            .canonicalize()
+            .is_ok_and(|resolved| path.starts_with(resolved))
+    })
+}
+
 pub fn is_safe_metadata_writable_root(path: &Path) -> bool {
     if !is_protected_metadata_root(path) {
         return false;

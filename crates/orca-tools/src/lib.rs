@@ -20,6 +20,7 @@ pub mod grep;
 pub mod list_files;
 mod ocr_disk_cache;
 pub mod process;
+mod protected_metadata;
 pub mod read_document;
 pub mod read_file;
 pub mod registry;
@@ -39,6 +40,7 @@ mod workspace_read;
 mod workspace_write;
 pub mod write_file;
 
+pub use protected_metadata::ProtectedMetadata;
 pub use workspace_read::{
     open_relative_file, open_root as open_workspace_root, open_workspace_file, read_relative_link,
 };
@@ -529,15 +531,18 @@ pub fn workspace_moved(pinned: &Path) -> String {
 }
 
 /// The file a write to `path` lands on, after `path` passed
-/// [`resolve_workspace_write_path`]: `path` with each link followed, a link
-/// whose target does not exist yet included (writing through it creates that
-/// target), and the folders and file still missing added as written. It must
-/// be inside `root`, the resolved workspace: a link that leads out of it,
-/// as the file or as a folder above it, is refused.
+/// [`resolve_workspace_write_path`] in `cwd`: `path` with each link followed,
+/// a link whose target does not exist yet included (writing through it
+/// creates that target), and the folders and file still missing added as
+/// written. It must be inside `root`, the resolved workspace: a link that
+/// leads out of it, as the file or as a folder above it, is refused. So is a
+/// file in a folder `protected` keeps read-only, through a link too.
 pub(crate) fn admitted_write_target(
+    cwd: &Path,
     root: &Path,
     path: &Path,
     requested: &str,
+    protected: &ProtectedMetadata,
 ) -> Result<WriteTarget, String> {
     let escape = || format!("path escapes workspace via symlink: {requested}");
     let reached = match canonical_through_missing(path) {
@@ -547,14 +552,14 @@ pub(crate) fn admitted_write_target(
             return Err(format!("cannot resolve path {requested}: {error}"));
         }
     };
-    if reached.starts_with(root) {
-        Ok(WriteTarget {
-            root: root.to_path_buf(),
-            path: reached,
-        })
-    } else {
-        Err(escape())
+    if !reached.starts_with(root) {
+        return Err(escape());
     }
+    protected.check(cwd, root, path, &reached, requested)?;
+    Ok(WriteTarget {
+        root: root.to_path_buf(),
+        path: reached,
+    })
 }
 
 /// Why [`canonical_through_missing`] gave no path.

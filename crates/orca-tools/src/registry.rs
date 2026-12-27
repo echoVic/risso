@@ -188,6 +188,10 @@ pub struct ToolContext<'a> {
     pub mcp_elicitation_handler: Option<&'a dyn McpElicitationHandler>,
     pub should_cancel: Option<&'a dyn Fn() -> bool>,
     pub execution_profile: orca_core::capability::ExecutionProfile,
+    /// Whether `write_file`, `edit` and `apply_patch` may write in `.git`,
+    /// `.agents` and `.codex`: read-only unless the runtime says the
+    /// session's commands may write there too.
+    pub protected_metadata: crate::ProtectedMetadata,
     /// DeepSeek API access for `web_search`, `web_fetch` and `read_document`;
     /// `None` keeps the web tools on Brave/Exa and local fetching, and
     /// `read_document` explains what it needs.
@@ -207,12 +211,18 @@ impl<'a> ToolContext<'a> {
             mcp_elicitation_handler: None,
             should_cancel: None,
             execution_profile: orca_core::capability::ExecutionProfile::Workspace,
+            protected_metadata: crate::ProtectedMetadata::default(),
             deepseek_web: None,
         }
     }
 
     pub fn with_workspace_read_root(mut self, root: Option<&'a Path>) -> Self {
         self.workspace_read_root = root;
+        self
+    }
+
+    pub fn with_protected_metadata(mut self, protected: crate::ProtectedMetadata) -> Self {
+        self.protected_metadata = protected;
         self
     }
 
@@ -2469,16 +2479,28 @@ impl Tool for BuiltinTool {
                 "subagent_message must be executed by the runtime",
                 None,
             ),
-            // Writes are anchored at the workspace the session accepted.
-            BuiltinExecutor::Edit => {
-                edit::execute_or_cancel(request, ctx.cwd, workspace, || ctx.is_cancelled())
-            }
-            BuiltinExecutor::ApplyPatch => {
-                crate::apply_patch::execute(request, ctx.cwd, workspace, || ctx.is_cancelled())
-            }
-            BuiltinExecutor::WriteFile => {
-                write_file::execute_in_workspace(request, ctx.cwd, workspace)
-            }
+            // Writes are anchored at the workspace the session accepted and
+            // keep the protected folders read-only as the sandbox does.
+            BuiltinExecutor::Edit => edit::execute_or_cancel(
+                request,
+                ctx.cwd,
+                workspace,
+                &ctx.protected_metadata,
+                || ctx.is_cancelled(),
+            ),
+            BuiltinExecutor::ApplyPatch => crate::apply_patch::execute(
+                request,
+                ctx.cwd,
+                workspace,
+                &ctx.protected_metadata,
+                || ctx.is_cancelled(),
+            ),
+            BuiltinExecutor::WriteFile => write_file::execute_in_workspace(
+                request,
+                ctx.cwd,
+                workspace,
+                &ctx.protected_metadata,
+            ),
             BuiltinExecutor::GitStatus => {
                 git::status_or_cancel(request, ctx.cwd, ctx.max_output_bytes(), || {
                     ctx.is_cancelled()

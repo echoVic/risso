@@ -68,6 +68,34 @@ pub fn bash_sandbox_for_cwd(
     )
 }
 
+/// Whether `write_file`, `edit` and `apply_patch` in `cwd` may write in
+/// `.git`, `.agents` and `.codex`: exactly where the sandbox a bash command
+/// there gets lets it. Commands without the sandbox (`full-auto`) may; in
+/// every sandbox the folders are read-only except those granted for writing
+/// by the permission profile or, for the turn, by `request_permissions`
+/// (`turn_grants`). A sandbox that cannot be decided keeps them read-only.
+pub(crate) fn protected_metadata_for_writes(
+    config: &RunConfig,
+    cwd: &Path,
+    turn_grants: &[PathBuf],
+) -> orca_tools::ProtectedMetadata {
+    match bash_sandbox_for_cwd(config, cwd) {
+        Ok(sandbox) if sandbox.mode == ShellSandboxMode::DangerFullAccess => {
+            orca_tools::ProtectedMetadata::Writable
+        }
+        Ok(sandbox) => {
+            let mut granted = sandbox.metadata_writable_roots;
+            for folder in turn_grants {
+                if !granted.contains(folder) {
+                    granted.push(folder.clone());
+                }
+            }
+            orca_tools::ProtectedMetadata::ReadOnly { granted }
+        }
+        Err(_) => orca_tools::ProtectedMetadata::default(),
+    }
+}
+
 pub(crate) fn command_exec_sandbox_mode(
     config: &RunConfig,
     options: &protocol::CommandExecOptions,
@@ -807,5 +835,102 @@ mod folder_trust_tests {
         )
         .expect_err("external sandbox must not degrade to host execution");
         assert!(error.contains("external sandbox policy"));
+    }
+}
+
+/// The write tools keep `.git`, `.agents` and `.codex` read-only exactly
+/// where a bash command in the same folder gets a sandbox.
+#[cfg(test)]
+mod write_tool_tests {
+    use orca_core::config::ActivePermissionProfile;
+    use orca_tools::ProtectedMetadata;
+
+    use super::*;
+
+    fn config(mode: ApprovalMode, profile: Option<&str>) -> RunConfig {
+        let mut config = crate::command::config::assemble_run_config(
+            crate::command::config::RunConfigRequest::new(
+                "0.0.0-test",
+                std::env::current_dir().expect("cwd"),
+            ),
+            orca_core::config::file::FileConfig::default(),
+        )
+        .expect("test config");
+        config.approval_mode = mode;
+        config.active_permission_profile = profile.map(|id| ActivePermissionProfile {
+            id: id.to_string(),
+            extends: None,
+        });
+        config
+    }
+
+    #[test]
+    fn protected_folders_follow_the_sandbox_a_command_gets() {
+        let _home = crate::history::isolated_test_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let read_only = ProtectedMetadata::ReadOnly {
+            granted: Vec::new(),
+        };
+
+        for (mode, profile, expected) in [
+            (ApprovalMode::Suggest, None, read_only.clone()),
+            (ApprovalMode::AutoEdit, None, read_only.clone()),
+            (ApprovalMode::Plan, None, read_only.clone()),
+            (ApprovalMode::FullAuto, None, ProtectedMetadata::Writable),
+            // A permission profile decides the sandbox, whatever the mode.
+            (
+                ApprovalMode::FullAuto,
+                Some(":workspace"),
+                read_only.clone(),
+            ),
+            (
+                ApprovalMode::FullAuto,
+                Some(":read-only"),
+                read_only.clone(),
+            ),
+            (
+                ApprovalMode::AutoEdit,
+                Some(":danger-full-access"),
+                ProtectedMetadata::Writable,
+            ),
+            // A sandbox that cannot be decided keeps them read-only.
+            (
+                ApprovalMode::FullAuto,
+                Some("no-such-profile"),
+                read_only.clone(),
+            ),
+        ] {
+            assert_eq!(
+                protected_metadata_for_writes(&config(mode, profile), cwd.path(), &[]),
+                expected,
+                "{mode:?} with {profile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_turn_grants_open_protected_folders_inside_the_sandbox() {
+        let _home = crate::history::isolated_test_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let grants = [cwd.path().join(".agents")];
+
+        assert_eq!(
+            protected_metadata_for_writes(
+                &config(ApprovalMode::AutoEdit, None),
+                cwd.path(),
+                &grants
+            ),
+            ProtectedMetadata::ReadOnly {
+                granted: grants.to_vec()
+            }
+        );
+        assert_eq!(
+            protected_metadata_for_writes(
+                &config(ApprovalMode::FullAuto, None),
+                cwd.path(),
+                &grants
+            ),
+            ProtectedMetadata::Writable
+        );
     }
 }

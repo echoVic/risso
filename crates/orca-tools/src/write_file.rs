@@ -9,23 +9,25 @@ use crate::file_admission::{
 };
 use crate::workspace_write::{OpenFailure, replace_contents};
 use crate::{
-    WriteTarget, admitted_write_target, resolve_workspace_write_path, workspace_write_root,
+    ProtectedMetadata, WriteTarget, admitted_write_target, resolve_workspace_write_path,
+    workspace_write_root,
 };
 
 const LINE_ENDING_SAMPLE_BYTES: usize = 64 * 1024;
 
 pub fn execute(request: &ToolRequest, cwd: &Path) -> ToolResult {
-    execute_in_workspace(request, cwd, None)
+    execute_in_workspace(request, cwd, None, &ProtectedMetadata::default())
 }
 
 /// [`execute`] in a session that accepted `workspace`, the resolved workspace
-/// the write is anchored at.
+/// the write is anchored at, keeping the folders `protected` names read-only.
 pub fn execute_in_workspace(
     request: &ToolRequest,
     cwd: &Path,
     workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
 ) -> ToolResult {
-    let plan = match plan_write(request, cwd, workspace, false) {
+    let plan = match plan_write(request, cwd, workspace, protected, false) {
         Ok(plan) => plan,
         Err(error) => return ToolResult::failed(request, error, None),
     };
@@ -62,16 +64,18 @@ fn write_planned(plan: &PlannedWrite) -> Result<(), String> {
 /// The diff this write would make, without writing it or creating its
 /// directory, for an approval to show. `None` when the write could not apply.
 pub fn preview(request: &ToolRequest, cwd: &Path) -> Option<FileChangePreview> {
-    preview_in_workspace(request, cwd, None)
+    preview_in_workspace(request, cwd, None, &ProtectedMetadata::default())
 }
 
-/// [`preview`] in a session that accepted `workspace`.
+/// [`preview`] in a session that accepted `workspace`, keeping the folders
+/// `protected` names read-only.
 pub fn preview_in_workspace(
     request: &ToolRequest,
     cwd: &Path,
     workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
 ) -> Option<FileChangePreview> {
-    plan_write(request, cwd, workspace, true)
+    plan_write(request, cwd, workspace, protected, true)
         .ok()
         .map(|plan| plan.preview)
 }
@@ -87,6 +91,7 @@ fn plan_write(
     request: &ToolRequest,
     cwd: &Path,
     workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
     preview_only: bool,
 ) -> Result<PlannedWrite, String> {
     let raw = request
@@ -102,10 +107,11 @@ fn plan_write(
         .as_str()
         .ok_or_else(|| "missing required parameter: content".to_string())?;
     // The lexical check, then the file the write really lands on: links are
-    // followed only where they stay inside the workspace.
+    // followed only where they stay inside the workspace and out of the
+    // protected folders.
     let root = workspace_write_root(cwd, workspace)?;
     let requested = resolve_workspace_write_path(cwd, path_str)?;
-    let target = admitted_write_target(&root, &requested, path_str)?;
+    let target = admitted_write_target(cwd, &root, &requested, path_str, protected)?;
 
     let before = (content.len() <= MAX_DIFF_INPUT_BYTES).then(|| {
         target
@@ -449,8 +455,14 @@ mod tests {
             fs::write(workspace.join("dir/file.txt"), "before").unwrap();
             fs::write(outside.join("file.txt"), "keep").unwrap();
             let plans = ["dir/file.txt", "dir/new.txt", "dir/a/b.txt"].map(|path| {
-                plan_write(&make_request(path, "planted"), &workspace, None, false)
-                    .expect("an ordinary path plans")
+                plan_write(
+                    &make_request(path, "planted"),
+                    &workspace,
+                    None,
+                    &ProtectedMetadata::default(),
+                    false,
+                )
+                .expect("an ordinary path plans")
             });
             fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();
             symlink("../outside", workspace.join("dir")).unwrap();
@@ -679,6 +691,7 @@ mod tests {
                 &make_request("file.txt", "after"),
                 workspace.path(),
                 None,
+                &ProtectedMetadata::default(),
                 false,
             )
             .expect("an ordinary file plans");
@@ -733,8 +746,14 @@ mod tests {
             fs::write(workspace.join("dir/file.txt"), "before").unwrap();
             fs::write(outside.join("file.txt"), "keep").unwrap();
             let plans = ["dir/file.txt", "dir/new.txt", "dir/a/b.txt"].map(|path| {
-                plan_write(&make_request(path, "planted"), &workspace, None, false)
-                    .expect("an ordinary path plans")
+                plan_write(
+                    &make_request(path, "planted"),
+                    &workspace,
+                    None,
+                    &ProtectedMetadata::default(),
+                    false,
+                )
+                .expect("an ordinary path plans")
             });
             fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();
             crate::junction(&workspace.join("dir"), &outside);
