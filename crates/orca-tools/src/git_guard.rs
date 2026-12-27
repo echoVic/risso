@@ -223,7 +223,7 @@ fn run(command: Command, cwd: &Path) -> Result<String, String> {
                 child,
                 process_job,
                 GUARD_TIMEOUT,
-                &|| false,
+                || false,
                 GUARD_OUTPUT_BYTES,
             )
         })

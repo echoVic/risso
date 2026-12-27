@@ -299,7 +299,7 @@ mod tests {
         if trusted {
             set_trust_with_config_dir(
                 &workspace,
-                &crate::history::isolated_test_orca_home(),
+                crate::history::isolated_test_orca_home(),
                 TrustLevel::Trusted,
             )
             .unwrap();
@@ -421,7 +421,7 @@ mod tests {
         git(&workspace, &["init", "--bare", "-q", "."]);
         set_trust_with_config_dir(
             &workspace,
-            &crate::history::isolated_test_orca_home(),
+            crate::history::isolated_test_orca_home(),
             TrustLevel::Trusted,
         )
         .unwrap();
