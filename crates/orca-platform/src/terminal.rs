@@ -104,6 +104,23 @@ mod windows {
         closed: bool,
     }
 
+    /// ConPTY treats LF as Ctrl+Enter. Send one Enter (CR) per LF or CRLF.
+    pub fn normalize_pty_input(input: &[u8]) -> Vec<u8> {
+        let mut normalized = Vec::with_capacity(input.len());
+        let mut bytes = input.iter().copied().peekable();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'\r' if bytes.peek() == Some(&b'\n') => {
+                    normalized.push(b'\r');
+                    bytes.next();
+                }
+                b'\n' => normalized.push(b'\r'),
+                _ => normalized.push(byte),
+            }
+        }
+        normalized
+    }
+
     impl WindowsPtyInput {
         pub fn write_all(&mut self, input: &[u8]) -> io::Result<()> {
             if self.closed {
@@ -115,7 +132,7 @@ mod windows {
             let writer = self.writer.as_mut().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::BrokenPipe, "ConPTY input is closed")
             })?;
-            writer.write_all(input)?;
+            writer.write_all(&normalize_pty_input(input))?;
             writer.flush()
         }
 
@@ -543,6 +560,14 @@ mod windows {
         }
 
         #[test]
+        fn pty_input_maps_lf_and_crlf_to_enter_and_keeps_other_bytes() {
+            assert_eq!(
+                normalize_pty_input(b"one\ntwo\r\nthree\rfour\n\n\x1a"),
+                b"one\rtwo\rthree\rfour\r\r\x1a"
+            );
+        }
+
+        #[test]
         fn command_line_leaves_a_cmd_script_as_written() {
             let script = r#"echo x > "a b.txt""#;
             let spec = crate::shell::CommandSpec {
@@ -582,8 +607,8 @@ pub(crate) use windows::{command_line, environment_block};
 
 #[cfg(windows)]
 pub use windows::{
-    PtyExitStatus, SpawnedWindowsPty, WindowsPtyChild, WindowsPtyInput, spawn_windows_pty,
-    spawn_windows_pty_detached, spawn_windows_pty_named, windows_pty_supported,
+    PtyExitStatus, SpawnedWindowsPty, WindowsPtyChild, WindowsPtyInput, normalize_pty_input,
+    spawn_windows_pty, spawn_windows_pty_detached, spawn_windows_pty_named, windows_pty_supported,
 };
 
 /// Keeps the console's output code page at UTF-8 for as long as it lives.
