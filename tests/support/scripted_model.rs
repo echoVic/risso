@@ -5,10 +5,11 @@
 //! A test gives it the replies to play, in order: SSE streams in DeepSeek's
 //! wire format, statuses, redirects and dropped or held connections. Each
 //! connection has its own thread, so a paused stream or a stalled body never
-//! holds up the next request. It records every request. `finish()`,
-//! or dropping the model, fails the test when a reply was never played, a
-//! request found no reply or a connection ended without a whole request.
+//! holds up the next request. It records every request. `finish()` or dropping
+//! the model fails the test when a reply was never played, a computed reply
+//! panicked, a request found no reply or a connection ended mid-request.
 
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -84,9 +85,9 @@ impl ScriptedModel {
         self.shared.state().requests.clone()
     }
 
-    /// Stops the server and returns every request it received. Panics when a
-    /// reply was never played, a request found no reply or a connection
-    /// ended without a whole request.
+    /// Stops the server and returns every request it received. Panics on an
+    /// unplayed reply, an unanswered request, an incomplete request or a
+    /// panic while computing a reply.
     pub fn finish(mut self) -> Vec<Request> {
         self.stop();
         self.checked = true;
@@ -245,19 +246,29 @@ impl Request {
         serde_json::from_str(self.last_tool_content()?).ok()
     }
 
-    /// The path in the latest tool message with a saved-result notice.
+    /// The newest tool message with the saved-result marker determines the
+    /// path. A malformed notice there invalidates any earlier path.
     pub fn saved_result_path(&self) -> Option<&str> {
-        self.tool_messages().find_map(|message| {
-            let content = message["content"].as_str()?;
-            let (_, notice) = content.rsplit_once("The full result is saved at ")?;
-            let (path, _) = notice.split_once(';')?;
-            (!path.is_empty()).then_some(path)
-        })
+        // Delimiters from orca_core::tool_types::tool_output_spill_notice.
+        const PREFIX: &str = " bytes omitted. The full result is saved at ";
+        const SUFFIX: &str =
+            "; read it with read_file using unit=bytes, offset and limit, or search it with grep.]";
+        let content = self
+            .tool_messages()
+            .filter_map(|message| message["content"].as_str())
+            .find(|content| content.contains("The full result is saved at"))?;
+        let (before, notice) = content.rsplit_once(PREFIX)?;
+        let (_, omitted) = before.rsplit_once('[')?;
+        omitted.parse::<usize>().ok()?;
+        let (path, _) = notice.split_once(SUFFIX)?;
+        (!path.is_empty()).then_some(path)
     }
 }
 
-/// Count ordinary tokens as the spill preview does. Pass the rendered text
-/// after redaction and before adding external-data markers.
+/// Count ordinary tokens in the text the tool returns, e.g. web_fetch's
+/// rendered output before external-data markers. For text with nothing to
+/// redact this gives the exact count for the spill threshold. Saving requires
+/// more than 12,500 tokens both before and after redaction.
 pub fn saved_result_tokens(text: &str) -> usize {
     tiktoken_rs::cl100k_base_singleton()
         .encode_ordinary(text)
@@ -294,6 +305,9 @@ impl From<StatusReply> for Reply {
 
 impl Reply {
     /// Runs on the connection thread once the model has recorded this request.
+    /// If the callback panics, the server consumes this entry and sends HTTP
+    /// 400 to prevent a retry. Stopping the model with `finish()` or drop
+    /// reports the request number and panic message once.
     pub fn from_request(build: impl FnOnce(&Request) -> Reply + Send + 'static) -> Self {
         Self::FromRequest(Box::new(build))
     }
@@ -591,8 +605,7 @@ struct State {
     /// Replies not played yet, with their place in the script (from 1).
     replies: VecDeque<(usize, Reply)>,
     requests: Vec<Request>,
-    /// What went wrong on the wire, in the order it happened: requests that
-    /// found no reply, connections that ended without a whole request.
+    /// Wire errors and computed reply panics in the order they were recorded.
     problems: Vec<String>,
     /// Connections accepted so far, which numbers them from 1.
     accepted: usize,
@@ -600,6 +613,17 @@ struct State {
     /// can release it and see when every thread has ended.
     open: HashMap<usize, TcpStream>,
     connections: Vec<(usize, JoinHandle<()>)>,
+}
+
+impl State {
+    /// Report the same problem to the client now and to the test at shutdown.
+    fn problem_reply(&mut self, status: u16, problem: String) -> Reply {
+        let reply = Reply::status(status)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(format!("scripted model: {problem}"));
+        self.problems.push(problem);
+        reply.into()
+    }
 }
 
 impl Shared {
@@ -625,19 +649,25 @@ impl Shared {
                 .map_or(0, |since| since.as_millis()),
         });
         let Some((_, mut reply)) = state.replies.pop_front() else {
-            let problem = format!("no reply for {request}");
-            let reply = own_reply(500, &problem);
-            state.problems.push(problem);
-            return reply;
+            return state.problem_reply(500, format!("no reply for {request}"));
         };
-        if matches!(reply, Reply::FromRequest(_)) {
-            // Only computed replies need a snapshot. Run the script outside
-            // the lock so other connections and stop() can make progress.
-            let request = state.requests[number - 1].clone();
-            drop(state);
-            while let Reply::FromRequest(build) = reply {
-                reply = build(&request);
-            }
+        if !matches!(reply, Reply::FromRequest(_)) {
+            return reply;
+        }
+        // Only computed replies need a snapshot. Run the script outside
+        // the lock so other connections and stop() can make progress.
+        let request = state.requests[number - 1].clone();
+        drop(state);
+        while let Reply::FromRequest(build) = reply {
+            reply = match panic::catch_unwind(AssertUnwindSafe(|| build(&request))) {
+                Ok(reply) => reply,
+                Err(payload) => {
+                    let message = panic_message(payload);
+                    let problem =
+                        format!("the reply computed for request #{number} panicked: {message}");
+                    return self.state().problem_reply(400, problem);
+                }
+            };
         }
         reply
     }
@@ -651,9 +681,7 @@ impl Shared {
         } else {
             format!("connection #{number} {problem}")
         };
-        let reply = own_reply(400, &problem);
-        state.problems.push(problem);
-        reply
+        state.problem_reply(400, problem)
     }
 
     /// Waits `duration`, or less if the model stops; true when it stopped.
@@ -674,12 +702,16 @@ impl Shared {
     }
 }
 
-/// A plain-text reply from the scripted model itself.
-fn own_reply(status: u16, problem: &str) -> Reply {
-    Reply::status(status)
-        .header("Content-Type", "text/plain; charset=utf-8")
-        .body(format!("scripted model: {problem}"))
-        .into()
+/// The text of a panic from a script or a harness self-test.
+pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => payload
+            .downcast_ref::<&str>()
+            .copied()
+            .unwrap_or("non-string panic payload")
+            .to_owned(),
+    }
 }
 
 fn accept_connections(listener: &TcpListener, shared: &Arc<Shared>) {
@@ -710,7 +742,7 @@ fn accept_connections(listener: &TcpListener, shared: &Arc<Shared>) {
             .spawn({
                 let shared = Arc::clone(shared);
                 move || {
-                    // Release the second socket handle even if a script assertion fails.
+                    // Release the second socket handle even if the server thread panics.
                     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
                         serve(number, connection, &shared);
                     }));

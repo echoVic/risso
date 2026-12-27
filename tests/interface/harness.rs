@@ -4,7 +4,6 @@
 //! anything starts, and the exec runner's failure paths through runs made by
 //! hand.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
@@ -18,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::risso::{ExecRun, TEST_KEY, TestEnv, is_scrubbed, parse_events};
-use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, saved_result_tokens};
+use crate::scripted_model::{
+    Reply, Request, ScriptedModel, Stream, answer, panic_message, saved_result_tokens,
+};
 
 /// How long one exchange, or `finish()`, may take before the test fails
 /// instead of hanging.
@@ -124,15 +125,28 @@ fn harness_scripted_model_computes_the_reply_from_the_current_request() {
 
 #[test]
 fn harness_scripted_model_reports_a_panicking_reply() {
-    let model = ScriptedModel::start([Reply::from_request(|_| panic!("script failed"))]);
-    assert!(post(&model, &json!({"messages": []})).is_empty());
+    let model = ScriptedModel::start([
+        answer("ready"),
+        Reply::from_request(|_| panic!("script failed")),
+        answer("next"),
+    ]);
+    let body = json!({"messages": []});
+    let first = Response::parse(&post(&model, &body));
+    assert_eq!(streamed_text(&first.body), "ready");
+
+    let problem = "the reply computed for request #2 panicked: script failed";
+    let failed = Response::parse(&post(&model, &body));
+    assert_eq!(failed.status, 400, "{}", failed.body);
+    assert_eq!(failed.body, format!("scripted model: {problem}"));
+    let next = Response::parse(&post(&model, &body));
+    assert_eq!(streamed_text(&next.body), "next");
 
     let outcome = panic::catch_unwind(AssertUnwindSafe(move || model.finish()));
     let message = panic_message(outcome.expect_err("finish() must report the panic"));
-    assert!(
-        message.contains("1 scripted model thread(s) panicked"),
-        "{message}"
-    );
+    assert_eq!(message.matches(problem).count(), 1, "{message}");
+    assert!(!message.contains("was never played"), "{message}");
+    assert!(!message.contains("no reply for"), "{message}");
+    assert!(!message.contains("thread(s) panicked"), "{message}");
 }
 
 #[test]
@@ -145,24 +159,37 @@ fn harness_request_reads_the_latest_tool_result_and_saved_path() {
         received: Instant::now(),
         received_unix_ms: 0,
     };
+    let notice = "preview\n\n[42 bytes omitted. The full result is saved at /a folder/one;two.txt; \
+                  read it with read_file using unit=bytes, offset and limit, or search it with grep.]";
     let envelope = json!({"task_id": "task-2", "next_cursor": 8000});
     let bash = request(json!([
         {"role": "tool", "content": r#"{"task_id":"task-1"}"#},
         {"role": "tool", "content": envelope.to_string()},
-        {"role": "user", "content": "The full result is saved at /wrong;"}
+        {"role": "user", "content": notice}
     ]));
     assert_eq!(bash.last_tool_json(), Some(envelope));
     assert_eq!(bash.saved_result_path(), None);
 
     let saved = request(json!([
         {"role": "tool", "content": r#"{"task_id":"task-1"}"#},
-        {"role": "tool", "content": "preview\n\n[42 bytes omitted. The full result is saved at /a folder/call.txt; read it with read_file.]"},
+        {"role": "tool", "content": notice},
         {"role": "tool", "content": "page one"},
         {"role": "assistant", "content": "The full result is saved at /wrong;"}
     ]));
     assert_eq!(saved.last_tool_content(), Some("page one"));
     assert_eq!(saved.last_tool_json(), None);
-    assert_eq!(saved.saved_result_path(), Some("/a folder/call.txt"));
+    assert_eq!(saved.saved_result_path(), Some("/a folder/one;two.txt"));
+
+    for malformed in [
+        "[12 bytes omitted. The full result is saved at /broken; read it with read_file.]",
+        "[12 bytes omitted. The full result is saved at /cut-off",
+    ] {
+        let newer = request(json!([
+            {"role": "tool", "content": notice},
+            {"role": "tool", "content": malformed}
+        ]));
+        assert_eq!(newer.saved_result_path(), None, "{malformed}");
+    }
 }
 
 #[test]
@@ -890,13 +917,4 @@ fn streamed_text(body: &str) -> String {
                 .map(str::to_owned)
         })
         .collect()
-}
-
-fn panic_message(payload: Box<dyn Any + Send>) -> String {
-    match payload.downcast::<String>() {
-        Ok(message) => *message,
-        Err(payload) => payload
-            .downcast_ref::<&str>()
-            .map_or_else(String::new, |message| (*message).to_owned()),
-    }
 }
