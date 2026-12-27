@@ -1,80 +1,27 @@
-//! Running commands through risso exec. Each scripted reply makes one call,
-//! so the next request carries exactly the result the model can act on.
+//! Running foreground and background commands through risso exec.
 
 use std::fs;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::command_tools::{
+    assert_waited, call, command_id, command_result, error, failed_command, listed_status, output,
+    result, run, task_id, truncated_page,
+};
 use crate::inspect::messages;
 use crate::risso::{TEST_KEY, TestEnv, platform_command};
 use crate::scripted_model::{Reply, Request, ScriptedModel, answer, calls};
 
-fn call(id: &str, name: &str, args: Value) -> Reply {
-    calls(&[(id, name, &args.to_string())])
-}
-
-fn run(env: &TestEnv, replies: impl IntoIterator<Item = Reply>) -> Vec<Request> {
-    let model = ScriptedModel::start(replies);
-    let result = env.exec(&model).prompt("Run the commands.").run();
-    let requests = model.finish();
-    result.expect(0, "success");
-    requests
-}
-
-fn result(request: &Request) -> Value {
-    request.last_tool_json().unwrap_or_else(|| {
-        panic!(
-            "expected a JSON tool result, got {:?}",
-            request.last_tool_content()
-        )
-    })
-}
-
-fn output(envelope: &Value) -> &str {
-    envelope["output"].as_str().expect("command output")
-}
-
-fn error(request: &Request) -> &str {
-    let content = request.last_tool_content().expect("tool result");
-    content
-        .strip_prefix("ERROR:")
-        .unwrap_or_else(|| panic!("expected an error, got {content}"))
-}
-
-fn failed_command(request: &Request) -> Value {
-    serde_json::from_str(error(request)).expect("failed command envelope after ERROR:")
-}
-
-fn task_id(envelope: &Value) -> &str {
-    envelope["task_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .expect("command task_id")
-}
-
-// Refer back to the command, even when the last result is from another tool.
-fn wait_for(id: &'static str, command_id: &'static str) -> Reply {
+fn wait_for(id: &'static str, command: &'static str) -> Reply {
     Reply::from_request(move |request| {
-        let command = messages(request)
-            .iter()
-            .find(|message| message["role"] == "tool" && message["tool_call_id"] == command_id)
-            .expect("earlier bash result");
-        let envelope: Value = serde_json::from_str(command["content"].as_str().unwrap()).unwrap();
         call(
             id,
             "task_wait",
-            json!({"task_ids": [task_id(&envelope)], "wait_ms": 60_000}),
+            json!({"task_ids": [command_id(request, command)], "wait_ms": 30_000}),
         )
     })
-}
-
-fn assert_waited(before: &Request, after: &Request, millis: u64) {
-    let elapsed = after.received.duration_since(before.received);
-    assert!(
-        elapsed >= Duration::from_millis(millis),
-        "returned after {elapsed:?}, expected at least {millis} ms"
-    );
 }
 
 #[test]
@@ -291,26 +238,27 @@ fn cmd_e_005_the_earlier_deadline_stops_the_command_and_keeps_partial_output() {
         {
             assert_waited(&requests[0], &requests[1], millis);
             assert_eq!(output(&timed_out).trim(), "before");
-            assert_process_gone(&env, "shell.pid");
+            assert_process_gone(&env.workspace(), "shell.pid");
             assert!(!env.exists("late.txt"));
         }
     }
 }
 
 #[cfg(unix)]
-fn assert_process_gone(env: &TestEnv, file: &str) {
+fn assert_process_gone(workspace: &std::path::Path, file: &str) {
     use std::time::Instant;
 
-    let pid = env.read(file).trim().parse::<libc::pid_t>().unwrap();
+    let pid = fs::read_to_string(workspace.join(file))
+        .unwrap()
+        .trim()
+        .parse::<libc::pid_t>()
+        .unwrap();
     assert!(pid > 0);
     let deadline = Instant::now() + Duration::from_secs(10);
     // A stopped child may still be waiting for its new parent to reap it.
     // SAFETY: signal zero checks for a process without sending a signal.
     while unsafe { libc::kill(pid, 0) } == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "{file} ({pid}) survived the timeout"
-        );
+        assert!(Instant::now() < deadline, "{file} ({pid}) is still present");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(
@@ -342,8 +290,8 @@ fn cmd_e_006_timeout_removes_the_parent_and_its_term_ignoring_child() {
     let timed_out = failed_command(&requests[1]);
     assert_eq!(timed_out["termination_reason"], "timed_out");
     assert_eq!(timed_out["return_reason"], "deadline_exceeded");
-    assert_process_gone(&env, "parent.pid");
-    assert_process_gone(&env, "child.pid");
+    assert_process_gone(&env.workspace(), "parent.pid");
+    assert_process_gone(&env.workspace(), "child.pid");
 }
 
 #[cfg(unix)]
@@ -615,15 +563,6 @@ fn cmd_e_011_pty_accepts_lines_and_eof_while_pipe_stdin_is_closed() {
     assert!(reason.contains(r#"terminal: "pty""#), "{reason}");
 }
 
-// The truncation notice follows the JSON in the model's tool message.
-fn truncated_page(request: &Request) -> Value {
-    let content = request.last_tool_content().expect("command result");
-    let json = content
-        .strip_suffix("\n[output truncated]")
-        .expect("model-visible truncation marker");
-    serde_json::from_str(json).expect("command page before truncation marker")
-}
-
 #[test]
 fn cmd_e_012_exact_byte_pages_resume_at_the_cursor_and_respect_both_limits() {
     let env = TestEnv::new();
@@ -678,4 +617,288 @@ fn cmd_e_012_exact_byte_pages_resume_at_the_cursor_and_respect_both_limits() {
     );
     let page = truncated_page(&capped[1]);
     assert!((1..=1000).contains(&output(&page).len()), "{page}");
+}
+
+fn stop(id: &'static str, command: &'static str, key: &'static str) -> Reply {
+    Reply::from_request(move |request| {
+        call(
+            id,
+            "task_stop",
+            json!({(key): command_id(request, command)}),
+        )
+    })
+}
+
+fn assert_stopped(start: &Request, stop: &Request, wait: &Request) {
+    let started = result(start);
+    assert_eq!(started["state"], "running");
+    assert_eq!(output(&started), "live");
+    let id = task_id(&started);
+    let stopped = result(stop);
+    assert_eq!(stopped["task_id"], id);
+    assert!(
+        matches!(
+            stopped["message"].as_str(),
+            Some("Task stopped" | "Task stop requested")
+        ),
+        "{stopped}"
+    );
+    let waited = &result(wait)["tasks"][0];
+    assert_eq!(waited["task_id"], id);
+    assert_eq!(waited["status"], "stopped");
+    assert_eq!(waited["termination"], "cancelled", "{waited}");
+}
+
+#[test]
+fn cmd_e_013_stop_cancels_once_and_accepts_the_legacy_shell_id() {
+    let env = TestEnv::new();
+    #[cfg(unix)]
+    let workspace = env.workspace();
+    // Fill the four-byte page only after the shell has written its PID.
+    let start = |id: &str| {
+        let command = platform_command(
+            &format!("echo $$ > {id}.pid; printf live; sleep 30; printf late > late.txt"),
+            &format!(
+                "Set-Content {id}.pid $PID; [Console]::Write('live'); Start-Sleep -Seconds 30; Set-Content late.txt late"
+            ),
+        );
+        call(
+            id,
+            "bash",
+            json!({"command": command, "max_output_tokens": 1}),
+        )
+    };
+    let requests = run(
+        &env,
+        [
+            start("first"),
+            stop("cancel", "first", "task_id"),
+            wait_for("wait", "first"),
+            stop("again", "first", "task_id"),
+            start("second"),
+            stop("legacy", "second", "shell_id"),
+            wait_for("legacy-wait", "second"),
+            // Verify the stops before exec teardown could do the cleanup.
+            #[cfg(unix)]
+            Reply::from_request(move |_| {
+                assert_process_gone(&workspace, "first.pid");
+                assert_process_gone(&workspace, "second.pid");
+                answer("done")
+            }),
+            #[cfg(windows)]
+            call(
+                "check",
+                "bash",
+                json!({"command": r#"
+                $ids = Get-Content -Path first.pid,second.pid -ErrorAction Stop
+                if ($ids.Count -ne 2) { exit 2 }
+                if (Get-Process -Id $ids -ErrorAction SilentlyContinue) { exit 1 }
+                exit 0"#}),
+            ),
+            #[cfg(windows)]
+            answer("done"),
+        ],
+    );
+
+    assert_stopped(&requests[1], &requests[2], &requests[3]);
+    let again = error(&requests[4]);
+    assert!(
+        again.contains("already stopped") && again.contains("cannot be stopped"),
+        "{again}"
+    );
+    assert_stopped(&requests[5], &requests[6], &requests[7]);
+    #[cfg(windows)]
+    assert_eq!(result(&requests[8])["exit_code"], 0);
+    assert!(!env.exists("late.txt"));
+}
+
+#[test]
+fn cmd_e_014_only_unobserved_background_exits_are_announced_after_tool_results() {
+    let env = TestEnv::new();
+    let a = platform_command(
+        "until test -f go; do sleep 0.02; done; printf 'A%08191d' 3; exit 3",
+        "while (!(Test-Path go)) { Start-Sleep -Milliseconds 20 }; [Console]::Write('A' + ('0' * 8190) + '3'); exit 3",
+    );
+    let b = platform_command(
+        "until test -f go; do sleep 0.02; done; printf 'XB%08191d' 0",
+        "while (!(Test-Path go)) { Start-Sleep -Milliseconds 20 }; [Console]::Write('XB' + ('0' * 8191))",
+    );
+    let c = platform_command(
+        "until test -f finish-c; do sleep 0.02; done; printf observed",
+        "while (!(Test-Path finish-c)) { Start-Sleep -Milliseconds 20 }; [Console]::Write('observed')",
+    );
+    let d = platform_command("sleep 30", "Start-Sleep -Seconds 30");
+    let e = platform_command(
+        "printf ready > go; printf foreground",
+        "Set-Content go ready; [Console]::Write('foreground')",
+    );
+    let finish_c = env.workspace().join("finish-c");
+    let requests = run(
+        &env,
+        [
+            call("a", "bash", json!({"command": a, "yield_time_ms": 0})),
+            call("b", "bash", json!({"command": b, "yield_time_ms": 0})),
+            call("c", "bash", json!({"command": c, "yield_time_ms": 0})),
+            call("d", "bash", json!({"command": d, "yield_time_ms": 0})),
+            stop("stop-d", "d", "task_id"),
+            // C can finish only once the model is about to wait for it.
+            Reply::from_request(move |_| {
+                fs::write(finish_c, "go").unwrap();
+                wait_for("wait-c", "c")
+            }),
+            // E releases A and B during a batch. Its results must stay together.
+            calls(&[
+                ("e", "bash", &json!({"command": e}).to_string()),
+                ("read", "read_file", r#"{"path":"README.md"}"#),
+            ]),
+            Reply::poll_until(
+                100,
+                |request, attempt| {
+                    // task_wait on A or B would consume the notice we want to check.
+                    if attempt > 1 {
+                        let list = result(request);
+                        if ["a", "b"]
+                            .iter()
+                            .all(|id| listed_status(&list, &command_id(request, id)) != "running")
+                        {
+                            return None;
+                        }
+                    }
+                    Some(call(&format!("list-{attempt}"), "task_list", json!({})))
+                },
+                answer("done"),
+            ),
+        ],
+    );
+
+    for request in &requests[1..=4] {
+        assert_eq!(result(request)["state"], "running");
+    }
+    let last = requests.last().unwrap();
+    let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|id| command_id(last, id));
+    assert_eq!(result(&requests[5])["task_id"], d);
+    let waited = &result(&requests[6])["tasks"][0];
+    assert_eq!(waited["task_id"], c);
+    assert_eq!(waited["status"], "completed");
+    assert_eq!(waited["exit_code"], 0);
+    assert_eq!(output(waited), "observed");
+
+    let list = result(last);
+    for (id, status) in [
+        (&a, "failed"),
+        (&b, "completed"),
+        (&c, "completed"),
+        (&d, "stopped"),
+        (&e, "completed"),
+    ] {
+        assert_eq!(listed_status(&list, id), status, "{id}");
+    }
+    let history = messages(last);
+    let read = history
+        .iter()
+        .position(|message| message["tool_call_id"] == "read")
+        .unwrap();
+    let foreground = command_result(last, "e");
+    assert_eq!(foreground["task_id"], e);
+    assert_eq!(foreground["state"], "completed");
+    assert_eq!(foreground["exit_code"], 0);
+
+    let mut notices = Vec::new();
+    let mut pending = Vec::new();
+    for (index, message) in history.iter().enumerate() {
+        if let Some(calls) = message["tool_calls"].as_array() {
+            pending.extend(calls.iter().map(|call| &call["id"]));
+        }
+        if message["role"] == "tool" {
+            pending.retain(|id| **id != message["tool_call_id"]);
+        }
+        let text = message["content"].as_str().unwrap_or_default();
+        if text.starts_with("<task-notification>") {
+            assert!(
+                index > read && pending.is_empty(),
+                "notice before all results at {index}"
+            );
+            notices.push(text);
+        }
+    }
+    assert_eq!(
+        notices.len(),
+        2,
+        "expected one notice each for A and B only"
+    );
+    let failed = format!(
+        "<task-notification>Terminal task {a} finished with status failed and exit code 3.\nA{:08191}\nInspect the output before continuing.</task-notification>",
+        3
+    );
+    let completed = format!(
+        "<task-notification>Terminal task {b} finished with status completed and exit code 0.\nB{:08191}\n[1 earlier bytes not shown; read them with task_read_output using task_id {b} and cursor 0]</task-notification>",
+        0
+    );
+    assert!(
+        notices.contains(&failed.as_str()),
+        "missing exact 8 KiB failure notice for {a}"
+    );
+    assert!(
+        notices.contains(&completed.as_str()),
+        "missing 8 KiB tail and continuation for {b}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cmd_e_015_only_the_workspace_command_keeps_ticking_after_exec_exits() {
+    use std::time::Instant;
+
+    let env = TestEnv::new();
+    // The temporary file is the stop switch. Its drop also releases any
+    // surviving shell on an assertion failure, without signalling a reused PID.
+    let keep_running = tempfile::NamedTempFile::new_in(env.workspace()).unwrap();
+    let switch = keep_running.path().file_name().unwrap().to_str().unwrap();
+    let ticker = |name: &str| {
+        format!(
+            "echo $$ > {name}.pid; while test -f '{switch}'; do printf . >> {name}.ticks || exit; sleep 0.03; done"
+        )
+    };
+    let workspace = env.workspace();
+    let requests = run(
+        &env,
+        [
+            call(
+                "service",
+                "bash",
+                json!({"command": ticker("service"), "lifetime": "workspace", "yield_time_ms": 0}),
+            ),
+            call(
+                "default",
+                "bash",
+                json!({"command": ticker("default"), "yield_time_ms": 0}),
+            ),
+            Reply::from_request(move |_| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                for name in ["service", "default"] {
+                    while !fs::metadata(workspace.join(format!("{name}.ticks")))
+                        .is_ok_and(|file| file.len() > 0)
+                    {
+                        assert!(Instant::now() < deadline, "{name} never started ticking");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                answer("done")
+            }),
+        ],
+    );
+    assert_eq!(result(&requests[1])["state"], "running");
+    assert_eq!(result(&requests[2])["state"], "running");
+    assert_process_gone(&env.workspace(), "default.pid");
+    let before = env.read("service.ticks");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while env.read("service.ticks").len() <= before.len() {
+        assert!(
+            Instant::now() < deadline,
+            "workspace command stopped ticking after exec"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(keep_running);
+    assert_process_gone(&env.workspace(), "service.pid");
 }

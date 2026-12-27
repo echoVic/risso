@@ -159,7 +159,7 @@ impl TestEnv {
         let mut command = self.command();
         command.args(["trust", "add", "--cwd"]).arg(folder);
         let description = describe(&command);
-        let finished = run_to_end(command, &description, None, RUN_LIMIT);
+        let finished = run_to_end(command, &description, None, RUN_LIMIT, None);
         assert_eq!(
             finished.code,
             Some(0),
@@ -324,6 +324,12 @@ impl Exec {
     /// 60 s, after stopping it, and when a line of its JSONL output is not
     /// an event.
     pub fn run(self) -> ExecRun {
+        self.run_streaming(None)
+    }
+
+    /// Also send stdout as it arrives, so a test can release a command
+    /// after its first output has reached the client.
+    pub fn run_streaming(self, stdout_tx: Option<Sender<Vec<u8>>>) -> ExecRun {
         let Exec {
             mut command,
             base_url,
@@ -350,7 +356,7 @@ impl Exec {
             command.arg(prompt);
         }
         let description = describe(&command);
-        let finished = run_to_end(command, &description, stdin, limit);
+        let finished = run_to_end(command, &description, stdin, limit, stdout_tx);
         let stderr = String::from_utf8_lossy(&finished.stderr).into_owned();
         let stdout = String::from_utf8(finished.stdout).unwrap_or_else(|error| {
             panic!(
@@ -615,6 +621,7 @@ fn run_to_end(
     description: &str,
     stdin: Option<Vec<u8>>,
     limit: Duration,
+    stdout_tx: Option<Sender<Vec<u8>>>,
 ) -> Finished {
     command
         .stdin(if stdin.is_some() {
@@ -629,8 +636,16 @@ fn run_to_end(
         .spawn()
         .unwrap_or_else(|error| panic!("start {description}: {error}"));
     let (report, watch) = mpsc::channel();
-    let stdout = capture(child.stdout.take().expect("piped stdout"), report.clone());
-    let stderr = capture(child.stderr.take().expect("piped stderr"), report.clone());
+    let stdout = capture(
+        child.stdout.take().expect("piped stdout"),
+        report.clone(),
+        stdout_tx,
+    );
+    let stderr = capture(
+        child.stderr.take().expect("piped stderr"),
+        report.clone(),
+        None,
+    );
     if let Some(bytes) = stdin {
         let mut pipe = child.stdin.take().expect("piped stdin");
         // Dropping the pipe after the write ends the process's input. A
@@ -684,7 +699,11 @@ fn run_to_end(
 /// Reads `pipe` to its end on a thread of its own, so a full pipe never
 /// blocks the process, and reports `Closed` then. The buffer holds what was
 /// read so far at any time, for a failure message.
-fn capture(mut pipe: impl Read + Send + 'static, report: Sender<Watch>) -> Arc<Mutex<Vec<u8>>> {
+fn capture(
+    mut pipe: impl Read + Send + 'static,
+    report: Sender<Watch>,
+    stream: Option<Sender<Vec<u8>>>,
+) -> Arc<Mutex<Vec<u8>>> {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     thread::spawn({
         let buffer = Arc::clone(&buffer);
@@ -693,7 +712,12 @@ fn capture(mut pipe: impl Read + Send + 'static, report: Sender<Watch>) -> Arc<M
             loop {
                 match pipe.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(read) => lock(&buffer).extend_from_slice(&chunk[..read]),
+                    Ok(read) => {
+                        lock(&buffer).extend_from_slice(&chunk[..read]);
+                        if let Some(stream) = &stream {
+                            let _ = stream.send(chunk[..read].to_vec());
+                        }
+                    }
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
                     // A pipe that fails to read has no more to give.
                     Err(_) => break,

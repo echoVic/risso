@@ -289,10 +289,14 @@ pub fn saved_result_tokens(text: &str) -> usize {
         .len()
 }
 
+/// A computed answer can schedule another reply for the next request, e.g.
+/// when the model needs another turn to see a command finish.
+type ComputedReply = Box<dyn FnOnce(&Request) -> (Reply, Option<Reply>) + Send>;
+
 /// The answer to one request.
 pub enum Reply {
     /// Builds one reply from the request that consumed this script entry.
-    FromRequest(Box<dyn FnOnce(&Request) -> Reply + Send>),
+    FromRequest(ComputedReply),
     /// A `200` SSE stream.
     Stream(Stream),
     /// A status with headers and a body.
@@ -323,7 +327,39 @@ impl Reply {
     /// 400 to prevent a retry. Stopping the model with `finish()` or drop
     /// reports the request number and panic message once.
     pub fn from_request(build: impl FnOnce(&Request) -> Reply + Send + 'static) -> Self {
-        Self::FromRequest(Box::new(build))
+        Self::FromRequest(Box::new(move |request| (build(request), None)))
+    }
+
+    /// Poll one condition for at most `limit` requests. Returning `Some`
+    /// asks for another observation. `None` plays the final answer.
+    pub fn poll_until(
+        limit: usize,
+        mut poll: impl FnMut(&Request, usize) -> Option<Reply> + Send + 'static,
+        done: Reply,
+    ) -> Self {
+        let mut attempt = 0;
+        Self::poll_next(
+            move |request| {
+                attempt += 1;
+                let reply = poll(request, attempt);
+                assert!(
+                    reply.is_none() || attempt < limit,
+                    "still polling after {attempt} requests"
+                );
+                reply
+            },
+            done,
+        )
+    }
+
+    fn poll_next(
+        mut poll: impl FnMut(&Request) -> Option<Reply> + Send + 'static,
+        done: Reply,
+    ) -> Self {
+        Self::FromRequest(Box::new(move |request| match poll(request) {
+            Some(reply) => (reply, Some(Self::poll_next(poll, done))),
+            None => (done, None),
+        }))
     }
 
     /// A reply with this status and an empty body, sent as
@@ -665,7 +701,7 @@ impl Shared {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis()),
         });
-        let Some((_, mut reply)) = state.replies.pop_front() else {
+        let Some((entry, mut reply)) = state.replies.pop_front() else {
             if let Some(status) = self.fallback_status {
                 return Reply::status(status).into();
             }
@@ -680,7 +716,12 @@ impl Shared {
         drop(state);
         while let Reply::FromRequest(build) = reply {
             reply = match panic::catch_unwind(AssertUnwindSafe(|| build(&request))) {
-                Ok(reply) => reply,
+                Ok((reply, next)) => {
+                    if let Some(next) = next {
+                        self.state().replies.push_front((entry, next));
+                    }
+                    reply
+                }
                 Err(payload) => {
                     let message = panic_message(payload);
                     let problem =
