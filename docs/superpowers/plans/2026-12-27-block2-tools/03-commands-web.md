@@ -77,7 +77,7 @@
 | CMD-I-003 | 参数超出说明里写的范围：read_file 的 `offset: 0`；用户把输出上限设成 200,000 字节，bash 用 `max_output_tokens: 20001` 跑一个输出 100,000 字节的命令；bash 用 `yield_time_ms: 30001` 跑一个很快结束的命令；task_wait 用 `wait_ms: 60001` 等一个很快结束的后台命令 | 都不报参数错误，照常执行，超出的值按最近的边界处理：`offset: 0` 从第 1 行读起；`max_output_tokens: 20001` 和 20000 一样，第一页正好 80,000 字节；后两个在命令结束时照常返回 | exec | 约定、工具说明 | |
 | CMD-I-004 | 命令分几次输出，用 JSONL 和默认的文本输出各跑一次 | JSONL 里有 `tool.output.delta`，id 和这次调用的 requested、completed 事件相同，各段 chunk 按顺序拼起来就是命令的输出，都在这次调用的完成事件之前；文本输出把这些输出原样打印出来 | exec | 约定、站点 jsonl-output、v0.5.23 | |
 | CMD-I-005 | Windows 上装着 PowerShell 7，但它的目录不在 PATH 里 | bash 仍用 PowerShell 7 运行（命令打印的版本号是 7）；系统提示的环境一节写明了当前的 shell | exec（仅 Windows） | README、工具说明 | |
-| CMD-I-006 | 两个后台命令同时跑，其中一个输出 10000 字节：模型对它用 cursor 8000 读两次，再不带 cursor 读一次，等它结束后再读一次 | 同一个 cursor 两次拿到相同的字节；不带 cursor 的读取从任务自己的读取位置继续（bash 调用或上一次不带 cursor 的读取停下的位置）；带显式 cursor 的读取不改变该位置；结束后照样读得到；另一个命令的输出不会混进来；读不改变任务的状态 | exec | 工具说明 | |
+| CMD-I-006 | 两个后台命令同时跑，其中一个输出 10000 字节：模型对它用 cursor 8000 读两次，再不带 cursor 读一次，等它结束后再读一次 | 同一个 cursor 两次拿到相同的字节；不带 cursor 的读取从任务自己的读取位置继续（bash 调用、task_send_input 或上一次不带 cursor 的读取停下的位置）；带显式 cursor 的读取不改变该位置；结束后照样读得到；另一个命令的输出不会混进来；读不改变任务的状态 | exec | 工具说明 | |
 | CMD-I-007 | 两个后台命令 A（写出 `go` 后结束）和 B（睡 30 秒）：task_wait 两个，`condition: "any"`；再只等 B，`wait_ms: 300` | 第一次在 A 结束时返回，说明目标已经结束并点名是 A，B 仍在跑；第二次至少 300 毫秒后返回「等待时间到」，B 仍在跑、没有被停掉 | exec | 工具说明 | |
 | CMD-I-008 | 用一个不存在的 task_id 调 task_read_output、task_wait、task_send_input 和 task_stop；task_stop 不给 task_id | 都失败，说明不认识这个任务（或者缺 task_id）；任务继续 | exec | 旧测试 | |
 | CMD-I-009 | 命令给了 `timeout_ms: 500` 和 `yield_time_ms: 0`，自己很快以退出码 3 结束；模型过了 1 秒才用 task_wait 和 task_read_output 去看 | 两次都报告它自己的结束：退出码 3、正常退出，不说超时 | exec | v0.5.9 | |

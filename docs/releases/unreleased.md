@@ -10,4 +10,4 @@
 
 ## Compatibility
 
-- The JSONL contract now documents `tool.output.delta` and numeric bounds, so scripts can rely on them.
+- The harness contract documents the numeric bounds, and the harness contract and JSONL page document `tool.output.delta`.

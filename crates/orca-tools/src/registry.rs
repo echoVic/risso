@@ -1292,9 +1292,11 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
         safe_local_read_builtin_spec(
             "task_read_output",
             "Read already-produced output from a task started by bash (or another background task). \
-             Reads use the cursor you pass, so two readers never steal each other's output and a \
-             repeated cursor returns the same bytes. This never consumes or advances a shared cursor \
-             and never changes the task.",
+             An explicit cursor reads an idempotent page and moves nothing. Without one, a command \
+             started by bash continues from and advances its own read position, including the \
+             position moved by bash or task_send_input. Tasks the terminal service does not own, \
+             such as subagents, start at cursor 0 when omitted. A repeated explicit cursor returns \
+             the same bytes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1305,7 +1307,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                     "cursor": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "The byte offset to read from. Omit it to continue from this task's own read position (where the bash call or the last read without a cursor stopped), and reads with an explicit cursor do not move that position."
+                        "description": "The byte offset to read from. Omit it to continue from this task's own read position (where the bash call, task_send_input, or the last read without a cursor stopped), and reads with an explicit cursor do not move that position. Use next_cursor from the previous response to continue."
                     },
                     "max_output_tokens": {
                         "type": "integer",
