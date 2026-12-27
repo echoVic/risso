@@ -13,6 +13,7 @@ mod scripted_model;
 #[allow(dead_code)]
 mod server_test_client;
 
+mod files;
 mod model;
 mod turn;
 

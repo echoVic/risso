@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.7";
+export const releaseVersion = "v0.6.8";
 
 export const releases = [
+  {
+    version: "v0.6.8",
+    date: "2026-12-27",
+    title: "write_file stays inside the workspace",
+    body: "write_file no longer follows a link out of the workspace. Before, a link inside the workspace, such as one in a cloned repository, let write_file create, overwrite or empty files outside it without asking in the default mode (GHSA-7xq6-cpqj-m4m3); now such a link is refused and nothing is written outside. A turn stops after a second empty reply instead of sending up to five billed requests, a model server that never answers is given up on after 120 seconds, and risso exec --verifier runs in the workspace.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.8",
+  },
   {
     version: "v0.6.7",
     date: "2026-12-25",
