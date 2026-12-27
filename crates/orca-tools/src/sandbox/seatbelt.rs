@@ -1331,6 +1331,72 @@ mod tests {
         }
     }
 
+    /// A command in the default workspace sandbox cannot make a second name
+    /// for a file of `.git`, `.agents` or `.codex`: through it, the file
+    /// could be changed where the protected path is not checked.
+    #[test]
+    fn a_hard_link_to_protected_metadata_is_refused() {
+        assert_seatbelt_available();
+        let parent = crate::sandbox::sandbox_test_parent("seatbelt-metadata-link-");
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(workspace.join(".agents")).unwrap();
+        std::fs::write(workspace.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(workspace.join(".agents/settings.toml"), "x = 1\n").unwrap();
+        std::fs::write(workspace.join("notes.txt"), "notes\n").unwrap();
+
+        for (source, link) in [
+            (".git/config", "config-link"),
+            (".agents/settings.toml", "settings-link"),
+        ] {
+            let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
+                command: &format!("/bin/ln {source} {link}"),
+                cwd: &workspace,
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: &[],
+                network_access: false,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+                allowed_unix_socket_roots: &[],
+            })
+            .output()
+            .unwrap();
+
+            assert!(
+                !output.status.success(),
+                "ln {source} succeeded in the sandbox"
+            );
+            assert!(!workspace.join(link).exists(), "{link} was created");
+        }
+        // A hard link between ordinary files of the workspace still works.
+        let ordinary = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
+            command: "/bin/ln notes.txt notes-link",
+            cwd: &workspace,
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+        assert!(
+            ordinary.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ordinary.stderr)
+        );
+        assert!(workspace.join("notes-link").exists());
+    }
+
     #[test]
     fn metadata_grant_writes_git_but_not_its_read_only_paths() {
         assert_seatbelt_available();

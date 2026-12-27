@@ -77,9 +77,11 @@ impl GitTrust {
     /// the sandbox. In a session whose commands run in a sandbox that is the
     /// workspace's own repository as it was when the session accepted the
     /// workspace, or one whose folder the session's commands cannot write;
-    /// and every configuration file git reads for it is inside that folder
-    /// or outside what the commands can write. Otherwise the commands could
-    /// have made the repository, or changed what it runs.
+    /// every configuration file git reads for it is inside that folder or
+    /// outside what the commands can write; and a configuration file in the
+    /// repository's git folders has no other name, a hard link through
+    /// which it could be changed. Otherwise the commands could have made the
+    /// repository, or changed what it runs.
     ///
     /// The git that runs is looked up once, by [`git_program_in`], outside
     /// the folders the session's commands can write; the repository's
@@ -92,7 +94,12 @@ impl GitTrust {
     fn repository_on(&self, cwd: &Path, path: Option<&OsStr>) -> Result<TrustedRepository, String> {
         let program = git_program_in(path, self.writable_roots.as_deref().unwrap_or_default())?;
         let mut command = guarded_command(&program, cwd);
-        command.args(["rev-parse", "--absolute-git-dir", "--show-toplevel"]);
+        command.args([
+            "rev-parse",
+            "--absolute-git-dir",
+            "--show-toplevel",
+            "--git-common-dir",
+        ]);
         let output = run(command, cwd)?;
         let mut lines = output.lines().filter(|line| !line.is_empty());
         let (Some(git_dir), Some(work_tree)) = (lines.next(), lines.next()) else {
@@ -101,6 +108,9 @@ impl GitTrust {
                 cwd.display()
             ));
         };
+        // The folder a linked worktree shares with its repository, printed
+        // relative to `cwd` or absolute.
+        let common_dir = lines.next().map(|common| resolved(&cwd.join(common)));
         let repository = TrustedRepository {
             program,
             git_dir: PathBuf::from(git_dir),
@@ -118,10 +128,17 @@ impl GitTrust {
                 repository.git_dir.display()
             ));
         }
+        let git_dirs: Vec<PathBuf> = std::iter::once(git_dir.clone()).chain(common_dir).collect();
         for file in repository.config_files()? {
             if !file.starts_with(&git_dir) && inside_any(&file, &roots) {
                 return Err(format!(
                     "refusing to run git outside the sandbox: the repository's configuration reads {}, which this session's commands can change",
+                    file.display()
+                ));
+            }
+            if inside_any(&file, &git_dirs) && !has_one_name(&file)? {
+                return Err(format!(
+                    "refusing to run git outside the sandbox: the repository's configuration file {} has another name (a hard link), through which it can be changed",
                     file.display()
                 ));
             }
@@ -201,6 +218,19 @@ pub fn temporary_roots() -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from("/tmp"), std::env::temp_dir()];
     roots.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
     roots
+}
+
+/// Whether `file` has one name only: no hard link to it elsewhere.
+fn has_one_name(file: &Path) -> Result<bool, String> {
+    std::fs::File::open(file)
+        .and_then(|opened| orca_platform::fs::file_links(&opened))
+        .map(|links| links.count == 1)
+        .map_err(|error| {
+            format!(
+                "refusing to run git outside the sandbox: cannot check the repository's configuration file {}: {error}",
+                file.display()
+            )
+        })
 }
 
 /// The folder `root`'s own `.git` resolves to, as git finds it: the `.git`
@@ -547,6 +577,46 @@ mod tests {
             found.command(&["status"]).get_program(),
             found.program.as_os_str()
         );
+    }
+
+    /// A configuration file in the repository's git folder that has another
+    /// name, a hard link, can be changed through that name wherever it is,
+    /// so the repository is refused.
+    #[test]
+    fn a_configuration_file_with_another_name_is_refused() {
+        let (_fixture, repo) = repository();
+        let trust = confined(own_git_dir(&repo), &[&repo]);
+        assert!(trust.repository(&repo).is_ok());
+
+        std::fs::hard_link(repo.join(".git/config"), repo.join("config-link")).unwrap();
+
+        let error = assert_refused(trust.repository(&repo));
+        assert!(error.contains("hard link"), "{error}");
+    }
+
+    /// The same holds for the configuration a linked worktree shares with
+    /// the repository it belongs to.
+    #[test]
+    fn a_shared_configuration_file_with_another_name_is_refused() {
+        let (fixture, repo) = repository();
+        let worktree = fixture.path().join("worktree");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let trust = confined(own_git_dir(&worktree), &[&worktree]);
+        assert!(trust.repository(&worktree).is_ok());
+
+        std::fs::hard_link(repo.join(".git/config"), fixture.path().join("config-link")).unwrap();
+
+        let error = assert_refused(trust.repository(&worktree));
+        assert!(error.contains("hard link"), "{error}");
     }
 
     #[test]
