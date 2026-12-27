@@ -458,6 +458,32 @@ mod tests {
         }
     }
 
+    /// A repository the session accepted, in a folder its commands can
+    /// write, could have its path given to another folder between the check
+    /// and git: it gets no worktree, and nothing is made in it.
+    #[test]
+    fn no_worktree_is_made_for_an_accepted_repository_in_a_writable_folder() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        commit_repository_in(&repo);
+        let trust = GitTrust {
+            accepted_git_dir: orca_tools::git_guard::own_git_dir(&repo),
+            writable_roots: Some(vec![fixture.path().to_path_buf()]),
+        };
+
+        let config = crate::runtime_tool_call::tests::test_config();
+        let error = WorktreeGuard::create_with_trust(&repo, &trust, &config).expect_err("refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("worktree isolation is not available"),
+            "{error}"
+        );
+        assert!(!repo.join(".risso").exists(), "nothing is made");
+    }
+
     /// No worktree is made, and git does not run, once the workspace path
     /// leads somewhere other than the folder the session accepted.
     #[test]

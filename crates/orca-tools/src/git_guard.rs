@@ -122,11 +122,14 @@ impl GitTrust {
         let roots: Vec<PathBuf> = roots.iter().map(|root| resolved(root)).collect();
         let git_dir = resolved(&repository.git_dir);
         let accepted = self.accepted_git_dir.as_deref().map(resolved);
-        if accepted.as_ref() != Some(&git_dir) && inside_any(&git_dir, &roots) {
-            return Err(format!(
-                "refusing to run git outside the sandbox: the repository at {} is in a folder this session's commands can change",
-                repository.git_dir.display()
-            ));
+        if inside_any(&git_dir, &roots) {
+            if accepted.as_ref() != Some(&git_dir) {
+                return Err(format!(
+                    "refusing to run git outside the sandbox: the repository at {} is in a folder this session's commands can change",
+                    repository.git_dir.display()
+                ));
+            }
+            accepted_path_is_kept(&git_dir, &resolved(&repository.work_tree), &roots)?;
         }
         let git_dirs: Vec<PathBuf> = std::iter::once(git_dir.clone()).chain(common_dir).collect();
         for file in repository.config_files()? {
@@ -222,6 +225,34 @@ pub fn temporary_roots() -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from("/tmp"), std::env::temp_dir()];
     roots.extend(std::env::var_os("TMPDIR").map(PathBuf::from));
     roots
+}
+
+/// For the workspace's own repository as accepted, in a folder the
+/// session's commands can write: git takes it by the paths `git_dir` and
+/// `work_tree`, so they must be paths the commands cannot give to another
+/// folder between the check and git. That holds for the work tree's own
+/// `.git`, which every sandbox keeps, in a work tree whose parent folder is
+/// outside what they can write; otherwise the repository is refused.
+fn accepted_path_is_kept(
+    git_dir: &Path,
+    work_tree: &Path,
+    roots: &[PathBuf],
+) -> Result<(), String> {
+    if git_dir != work_tree.join(".git") {
+        return Err(format!(
+            "refusing to run git outside the sandbox: the repository's git folder {} is not its work tree's own .git folder, and it is in a folder this session's commands can change",
+            git_dir.display()
+        ));
+    }
+    let parent = work_tree.parent().unwrap_or(work_tree);
+    if let Some(root) = roots.iter().find(|root| parent.starts_with(root)) {
+        return Err(format!(
+            "refusing to run git outside the sandbox: the repository at {} is inside {}, a folder this session's commands can change, so another folder could take its path before git runs; worktree isolation is not available for a repository there",
+            work_tree.display(),
+            root.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `file` has one name only: no hard link to it elsewhere.
@@ -450,6 +481,53 @@ mod tests {
         assert_refused(confined(None, &[&repo]).repository(&repo));
         let accepted = confined(own_git_dir(&repo), &[&repo]).repository(&repo);
         assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
+    /// The workspace's own repository is used as accepted only while the
+    /// folder that holds it is one the session's commands cannot change:
+    /// git takes the repository by its path, and they could otherwise give
+    /// that path to another folder between the check and git.
+    #[test]
+    fn an_accepted_repository_in_a_folder_the_commands_can_write_is_refused() {
+        let (fixture, repo) = repository();
+
+        let error =
+            assert_refused(confined(own_git_dir(&repo), &[fixture.path()]).repository(&repo));
+
+        assert!(
+            error.contains("worktree isolation is not available"),
+            "{error}"
+        );
+        let workspace_only = confined(own_git_dir(&repo), &[&repo]).repository(&repo);
+        assert!(workspace_only.is_ok(), "{workspace_only:?}");
+    }
+
+    /// An accepted git folder that is not the work tree's own `.git` (a
+    /// `.git` file names it) is refused when it lies in a folder the
+    /// commands can write: its path is not one the sandbox keeps.
+    #[test]
+    fn an_accepted_git_folder_elsewhere_in_a_writable_folder_is_refused() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        let holder = fixture.path().join("holder");
+        std::fs::create_dir(&holder).unwrap();
+        git(
+            fixture.path(),
+            &[
+                "init",
+                "-q",
+                "--separate-git-dir",
+                holder.join("separate.git").to_str().unwrap(),
+                workspace.to_str().unwrap(),
+            ],
+        );
+        assert!(workspace.join(".git").is_file());
+
+        let error = assert_refused(
+            confined(own_git_dir(&workspace), &[&workspace, &holder]).repository(&workspace),
+        );
+
+        assert!(error.contains("own .git folder"), "{error}");
     }
 
     #[test]
