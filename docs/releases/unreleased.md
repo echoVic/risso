@@ -2,6 +2,7 @@
 
 ## Fixes
 
+- A program reading stdin in a pipe command started by the model could hang until its deadline. It now receives EOF immediately. For interactive input, the model can start the command with `terminal: "pty"`.
 - On Unix, sending `eof: true` through `task_send_input` now lets a PTY command waiting for input finish. Previously the command kept waiting.
 - When a command timed out after an earlier poll showed it running, the model saw `terminal_observed` as the return reason. It now sees `deadline_exceeded` alongside `timed_out`.
 - When the model returns an empty reply, Risso asks once more as before; if that reply is empty too, the turn now stops with an error instead of retrying until five billed requests were sent.

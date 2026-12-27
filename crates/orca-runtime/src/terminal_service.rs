@@ -83,6 +83,11 @@ struct TerminalState {
     deadline_source: Option<&'static str>,
 }
 
+enum TaskAccess {
+    ReadOutput,
+    SendInput,
+}
+
 enum TerminalCommand {
     Start {
         lifetime: crate::tasks::TaskLifetime,
@@ -113,7 +118,7 @@ enum TerminalCommand {
     },
     ResolveTask {
         task_id: String,
-        include_archive: bool,
+        access: TaskAccess,
         response: SyncSender<io::Result<String>>,
     },
     CloseInput {
@@ -476,14 +481,14 @@ impl TerminalService {
     ///
     /// The model addresses work by `task_id` only; `session_id` stays an
     /// internal detail so callers never translate between two ids.
-    fn session_id_for_task(&self, task_id: &str, include_archive: bool) -> io::Result<String> {
+    fn session_id_for_task(&self, task_id: &str, access: TaskAccess) -> io::Result<String> {
         // Only the supervisor owns the session map, so the lookup always goes
         // through it rather than through a second, possibly stale copy. A
         // read may also resolve completed tasks in the session archive.
         let (response, receiver) = mpsc::sync_channel(1);
         self.send(TerminalCommand::ResolveTask {
             task_id: task_id.to_string(),
-            include_archive,
+            access,
             response,
         })?;
         receive_response(receiver, "terminal resolve")?
@@ -535,7 +540,7 @@ impl TerminalService {
         cursor: Option<usize>,
         max_output_bytes: usize,
     ) -> io::Result<Option<TerminalServiceOutput>> {
-        let session_id = match self.session_id_for_task(task_id, true) {
+        let session_id = match self.session_id_for_task(task_id, TaskAccess::ReadOutput) {
             Ok(session_id) => session_id,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -561,7 +566,7 @@ impl TerminalService {
         max_output_bytes: usize,
         should_cancel: impl Fn() -> bool,
     ) -> io::Result<Option<TerminalServiceOutput>> {
-        let session_id = match self.session_id_for_task(task_id, false) {
+        let session_id = match self.session_id_for_task(task_id, TaskAccess::SendInput) {
             Ok(session_id) => session_id,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -851,6 +856,15 @@ fn run_terminal_supervisor(mut state: TerminalServiceState, receiver: Receiver<T
                     lifetime,
                 );
                 if let Ok(handle) = &result {
+                    // The bash tool promises EOF on pipes. Server sessions
+                    // use the manager directly and accept streamed input.
+                    if !handle.effective_terminal.is_pty()
+                        && let Err(error) = state.manager.close_stdin(&handle.id)
+                    {
+                        let _ = state.manager.kill_preserving_output(&handle.id);
+                        let _ = response.send(Err(error));
+                        continue;
+                    }
                     if lifetime == crate::tasks::TaskLifetime::Workspace
                         && !state.manager.mark_task_lifetime(&handle.task_id, lifetime)
                     {
@@ -903,20 +917,27 @@ fn run_terminal_supervisor(mut state: TerminalServiceState, receiver: Receiver<T
             }
             Ok(TerminalCommand::ResolveTask {
                 task_id,
-                include_archive,
+                access,
                 response,
             }) => {
                 let live = state
                     .sessions
                     .iter()
-                    .find(|(_, session)| session.task_id == task_id)
-                    .map(|(session_id, _)| session_id.clone());
-                let resolved = match live {
-                    Some(session_id) => Ok(session_id),
-                    None if include_archive => {
+                    .find(|(_, session)| session.task_id == task_id);
+                let resolved = match (access, live) {
+                    (TaskAccess::SendInput, Some((_, session)))
+                        if !session.effective_terminal.is_pty() =>
+                    {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            r#"Pipe stdin is closed. Start the command with terminal: "pty" for interactive input."#,
+                        ))
+                    }
+                    (_, Some((session_id, _))) => Ok(session_id.clone()),
+                    (TaskAccess::ReadOutput, None) => {
                         state.manager.output_store().archived_shell_id(&task_id)
                     }
-                    None => Err(io::Error::new(
+                    (TaskAccess::SendInput, None) => Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("unknown terminal task: {task_id}"),
                     )),
@@ -1866,12 +1887,16 @@ mod tests {
     const SHELL_START_TIMEOUT: Duration = Duration::from_secs(30);
     const COMMAND_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn service(cwd: &Path) -> (TerminalService, TaskRegistry) {
-        let registry = TaskRegistry::new_persistent(
+    fn test_registry(cwd: &Path) -> TaskRegistry {
+        TaskRegistry::new_persistent(
             format!("terminal-test-{}", uuid::Uuid::new_v4()),
             cwd.join("tasks"),
         )
-        .expect("isolated task registry");
+        .expect("isolated task registry")
+    }
+
+    fn service(cwd: &Path) -> (TerminalService, TaskRegistry) {
+        let registry = test_registry(cwd);
         (TerminalService::new(registry.clone()), registry)
     }
 
@@ -2215,23 +2240,39 @@ mod tests {
     }
 
     #[test]
+    fn only_the_model_pipe_starts_with_stdin_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (service, registry) = service(temp.path());
+        let overlay = TurnPermissionOverlay::default();
+        let command = host_shell_command(
+            "if read -r line; then echo input; else echo eof; fi",
+            "if ($null -eq [Console]::In.ReadLine()) { 'eof' } else { 'input' }",
+            "set /p line= && echo input || echo eof",
+        );
+        let pipe = || request(command, temp.path(), &overlay, ShellTerminalMode::pipe());
+
+        // The server starts its sessions directly through the manager.
+        let mut manager = RuntimeShellSessionManager::new(registry);
+        let (shell, roots, _, _) = prepare_shell_command(pipe()).unwrap();
+        let protocol = manager.spawn_with_metadata_roots(shell, roots).unwrap();
+        manager.write_stdin(&protocol.id, "hello\n").unwrap();
+        let read = manager.wait(&protocol.id, Duration::from_secs(2)).unwrap();
+        assert_eq!(read.stdout.trim(), "input");
+
+        let model = start(&service, pipe(), Duration::from_secs(2), 1024, || false).unwrap();
+        assert_eq!(model.status, "completed", "{model:?}");
+        assert_eq!(model.output.trim(), "eof");
+    }
+
+    #[test]
     fn running_session_accepts_stdin() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (service, _) = service(temp.path());
-        let overlay = TurnPermissionOverlay::default();
         let command = if cfg!(windows) {
             r#"$line = [Console]::In.ReadLine(); [Console]::Out.Write("got:$line")"#
         } else {
             "read line; printf 'got:%s' \"$line\""
         };
-        let started = start(
-            &service,
-            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
-            Duration::from_millis(50),
-            8 * 1024,
-            || false,
-        )
-        .expect("start");
+        let (service, _, started) = writable_pipe(temp.path(), command, None, Duration::ZERO);
         assert_eq!(started.status, "running", "{started:?}");
 
         let observed = service
@@ -2551,11 +2592,7 @@ mod tests {
     }
 
     fn service_with_end_sink(cwd: &Path) -> (TerminalService, TaskRegistry, ShellTaskEndInbox) {
-        let registry = TaskRegistry::new_persistent(
-            format!("terminal-test-{}", uuid::Uuid::new_v4()),
-            cwd.join("tasks"),
-        )
-        .expect("isolated task registry");
+        let registry = test_registry(cwd);
         let (sink, inbox) = ShellTaskEndSink::channel();
         (
             TerminalService::with_end_sink(registry.clone(), Some(sink)),
@@ -2724,17 +2761,51 @@ mod tests {
             "$null = [Console]::ReadLine()",
             CMD_GATED_COMMAND,
         );
+        spawn_writable_pipe(state, cwd, command)
+    }
+
+    // Supervisor fixtures use stdin to release a command at a chosen point.
+    // Start those pipes through the manager, as the server protocol does.
+    fn spawn_writable_pipe(
+        state: &mut TerminalServiceState,
+        cwd: &Path,
+        command: &str,
+    ) -> ShellSessionHandle {
         let overlay = TurnPermissionOverlay::default();
-        let (command, _, _, _) =
+        let (shell, roots, proxy, receiver) =
             prepare_shell_command(request(command, cwd, &overlay, ShellTerminalMode::pipe()))
                 .unwrap();
-        let handle = state.manager.spawn(command).unwrap();
+        let handle = state
+            .manager
+            .spawn_with_metadata_roots(shell, roots)
+            .unwrap();
         state.sessions.insert(
             handle.id.clone(),
-            TerminalSessionState::from_handle(&handle, "gated command".into(), None, None),
+            TerminalSessionState::from_handle(
+                &handle,
+                shell_task_description(command),
+                proxy,
+                receiver,
+            ),
         );
         state.mark_background(&handle.id);
         handle
+    }
+
+    fn writable_pipe(
+        cwd: &Path,
+        command: &str,
+        sink: Option<ShellTaskEndSink>,
+        yield_time: Duration,
+    ) -> (TerminalService, TaskRegistry, TerminalServiceOutput) {
+        let registry = test_registry(cwd);
+        let mut state = TerminalServiceState::new(registry.clone(), sink);
+        let handle = spawn_writable_pipe(&mut state, cwd, command);
+        let service = service_around(state);
+        let started = service
+            .poll_until(&handle.id, yield_time, 8 * 1024, true, || false)
+            .unwrap();
+        (service, registry, started)
     }
 
     fn wait_for_process_exits(state: &mut TerminalServiceState, count: usize) {
@@ -3024,24 +3095,16 @@ mod tests {
     #[test]
     fn an_end_sink_leaves_the_model_notification_as_it_was() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let overlay = TurnPermissionOverlay::default();
-        let (without_sink, _) = service(temp.path());
-        let (with_sink, _, inbox) = service_with_end_sink(temp.path());
+        let (sink, inbox) = ShellTaskEndSink::channel();
         let command = host_shell_command(
             "read -r line; printf done; exit 3",
             "$null = [Console]::ReadLine(); [Console]::Write('done'); exit 3",
             "set /p line= & echo done & exit /b 3",
         );
         let mut notifications = Vec::new();
-        for service in [&without_sink, &with_sink] {
-            let started = start(
-                service,
-                request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
-                Duration::ZERO,
-                8 * 1024,
-                || false,
-            )
-            .expect("start background command");
+        for end_sink in [None, Some(sink)] {
+            let (service, _, started) =
+                writable_pipe(temp.path(), command, end_sink, Duration::ZERO);
             assert_eq!(started.status, "running", "{started:?}");
             // Release the command without observing its completion as a caller.
             let (response, written) = mpsc::sync_channel(1);
@@ -3444,21 +3507,13 @@ mod tests {
     #[test]
     fn live_offset_reads_cannot_write_or_advance_stdin_cursor() {
         let temp = tempfile::tempdir().unwrap();
-        let overlay = TurnPermissionOverlay::default();
-        let (service, registry) = service(temp.path());
         let command = if cfg!(windows) {
             "[Console]::Out.Write('seed'); [Console]::Out.Flush(); $line = [Console]::In.ReadLine(); [Console]::Out.Write(\":$line\")"
         } else {
             "printf seed; read line; printf ':%s' \"$line\""
         };
-        let started = start(
-            &service,
-            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
-            Duration::from_secs(1),
-            99,
-            || false,
-        )
-        .unwrap();
+        let (service, registry, started) =
+            writable_pipe(temp.path(), command, None, Duration::from_secs(2));
         assert_eq!(started.status, "running");
         assert_eq!(started.output, "seed");
         assert_eq!(
@@ -4109,21 +4164,12 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let home = tempfile::tempdir().expect("temp home");
         let _home = crate::history::redirect_test_orca_home(home.path());
-        let (service, _) = service(temp.path());
-        let overlay = TurnPermissionOverlay::default();
         let command = host_shell_command(
             "printf 'ready\\n'; read -r line; exit 3",
             "Write-Output 'ready'; $null = [Console]::ReadLine(); exit 3",
             CMD_BACKGROUND_EXIT,
         );
-        let started = start(
-            &service,
-            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
-            Duration::ZERO,
-            8 * 1024,
-            || false,
-        )
-        .expect("start background command");
+        let (service, _, started) = writable_pipe(temp.path(), command, None, Duration::ZERO);
         assert_eq!(started.status, "running", "{started:?}");
 
         let startup_deadline = Instant::now() + SHELL_START_TIMEOUT;
