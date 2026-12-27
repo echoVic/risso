@@ -64,7 +64,7 @@ impl LegacySseTransport {
         let base = Url::parse(&remote_url(config)?)
             .map_err(|error| format!("MCP server '{}' has an invalid url: {error}", config.name))?;
         let headers = configured_headers(config)?;
-        let client = crate::http::blocking_client().map_err(|error| {
+        let client = crate::http::same_origin_blocking_client().map_err(|error| {
             format!(
                 "MCP server '{}' could not start an HTTP client: {error}",
                 config.name
@@ -588,7 +588,7 @@ impl EventStreamReader {
     /// Reads the stream until it ends or the transport is dropped, and says
     /// why it stopped.
     async fn read(&mut self, stop: &mut oneshot::Receiver<()>) -> String {
-        let client = match crate::http::client() {
+        let client = match crate::http::same_origin_client() {
             Ok(client) => client,
             Err(error) => {
                 return format!(
