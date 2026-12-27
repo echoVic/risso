@@ -3,15 +3,16 @@
 //! tests.
 //!
 //! A test gives it the replies to play, in order: SSE streams in DeepSeek's
-//! wire format, statuses, redirects and dropped connections. It answers each
-//! connection on a thread of its own, so a paused stream or a stalled body
-//! never holds up the next request, and it records every request. `finish()`,
+//! wire format, statuses, redirects and dropped or held connections. Each
+//! connection has its own thread, so a paused stream or a stalled body never
+//! holds up the next request. It records every request. `finish()`,
 //! or dropping the model, fails the test when a reply was never played, a
 //! request found no reply or a connection ended without a whole request.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -225,16 +226,56 @@ impl Request {
             )
         })
     }
+
+    /// Tool messages in the chat history, newest first.
+    fn tool_messages(&self) -> impl Iterator<Item = &Value> {
+        crate::inspect::messages(self)
+            .iter()
+            .rev()
+            .filter(|message| message["role"] == "tool")
+    }
+
+    /// The last tool result, even when other messages follow it.
+    pub fn last_tool_content(&self) -> Option<&str> {
+        self.tool_messages().next()?["content"].as_str()
+    }
+
+    /// The last result as JSON, for example bash's `task_id` and `next_cursor`.
+    pub fn last_tool_json(&self) -> Option<Value> {
+        serde_json::from_str(self.last_tool_content()?).ok()
+    }
+
+    /// The path in the latest tool message with a saved-result notice.
+    pub fn saved_result_path(&self) -> Option<&str> {
+        self.tool_messages().find_map(|message| {
+            let content = message["content"].as_str()?;
+            let (_, notice) = content.rsplit_once("The full result is saved at ")?;
+            let (path, _) = notice.split_once(';')?;
+            (!path.is_empty()).then_some(path)
+        })
+    }
+}
+
+/// Count ordinary tokens as the spill preview does. Pass the rendered text
+/// after redaction and before adding external-data markers.
+pub fn saved_result_tokens(text: &str) -> usize {
+    tiktoken_rs::cl100k_base_singleton()
+        .encode_ordinary(text)
+        .len()
 }
 
 /// The answer to one request.
 pub enum Reply {
+    /// Builds one reply from the request that consumed this script entry.
+    FromRequest(Box<dyn FnOnce(&Request) -> Reply + Send>),
     /// A `200` SSE stream.
     Stream(Stream),
     /// A status with headers and a body.
     Status(StatusReply),
     /// Reads the request, then closes the connection without writing.
     Drop,
+    /// Reads the request, then sends nothing until the server stops.
+    Hold,
     /// A redirect with an empty body.
     Redirect { status: u16, location: String },
 }
@@ -252,6 +293,11 @@ impl From<StatusReply> for Reply {
 }
 
 impl Reply {
+    /// Runs on the connection thread once the model has recorded this request.
+    pub fn from_request(build: impl FnOnce(&Request) -> Reply + Send + 'static) -> Self {
+        Self::FromRequest(Box::new(build))
+    }
+
     /// A reply with this status and an empty body, sent as
     /// `Content-Type: application/json` unless a header says otherwise.
     pub fn status(code: u16) -> StatusReply {
@@ -266,9 +312,11 @@ impl Reply {
     /// A short description, for failure messages.
     fn describe(&self) -> String {
         match self {
+            Reply::FromRequest(_) => "reply computed from the request".to_owned(),
             Reply::Stream(stream) => format!("stream [{}]", stream.describe()),
             Reply::Status(reply) => format!("status {}", reply.status),
             Reply::Drop => "drop the connection".to_owned(),
+            Reply::Hold => "hold the connection".to_owned(),
             Reply::Redirect { status, location } => format!("redirect {status} to {location}"),
         }
     }
@@ -576,12 +624,21 @@ impl Shared {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis()),
         });
-        if let Some((_, reply)) = state.replies.pop_front() {
+        let Some((_, mut reply)) = state.replies.pop_front() else {
+            let problem = format!("no reply for {request}");
+            let reply = own_reply(500, &problem);
+            state.problems.push(problem);
             return reply;
+        };
+        if matches!(reply, Reply::FromRequest(_)) {
+            // Only computed replies need a snapshot. Run the script outside
+            // the lock so other connections and stop() can make progress.
+            let request = state.requests[number - 1].clone();
+            drop(state);
+            while let Reply::FromRequest(build) = reply {
+                reply = build(&request);
+            }
         }
-        let problem = format!("no reply for {request}");
-        let reply = own_reply(500, &problem);
-        state.problems.push(problem);
         reply
     }
 
@@ -653,9 +710,15 @@ fn accept_connections(listener: &TcpListener, shared: &Arc<Shared>) {
             .spawn({
                 let shared = Arc::clone(shared);
                 move || {
-                    serve(number, connection, &shared);
+                    // Release the second socket handle even if a script assertion fails.
+                    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+                        serve(number, connection, &shared);
+                    }));
                     shared.state().open.remove(&number);
                     shared.changed.notify_all();
+                    if let Err(payload) = outcome {
+                        panic::resume_unwind(payload);
+                    }
                 }
             });
         match spawned {
@@ -763,9 +826,14 @@ fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, String> {
 
 fn play(reply: Reply, connection: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     match reply {
+        Reply::FromRequest(_) => unreachable!("record resolves computed replies"),
         Reply::Stream(stream) => play_stream(stream, connection, shared),
         Reply::Status(reply) => play_status(reply, connection, shared),
         Reply::Drop => Ok(()),
+        Reply::Hold => {
+            shared.wait_for_stop();
+            Ok(())
+        }
         Reply::Redirect { status, location } => connection.write_all(
             format!(
                 "HTTP/1.1 {status} {}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

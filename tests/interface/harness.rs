@@ -13,12 +13,12 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::risso::{ExecRun, TEST_KEY, TestEnv, is_scrubbed, parse_events};
-use crate::scripted_model::{Reply, ScriptedModel, Stream, answer};
+use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, saved_result_tokens};
 
 /// How long one exchange, or `finish()`, may take before the test fails
 /// instead of hanging.
@@ -94,6 +94,81 @@ fn harness_scripted_model_plays_replies_in_order_and_records_requests() {
     assert!(requests[0].received <= requests[1].received);
     assert!(requests[0].received_unix_ms >= before_ms);
     assert!(requests[1].received_unix_ms >= requests[0].received_unix_ms);
+}
+
+#[test]
+fn harness_scripted_model_computes_the_reply_from_the_current_request() {
+    let model = ScriptedModel::start([
+        answer("ready"),
+        Reply::from_request(|request| {
+            let prompt = request.json()["messages"][0]["content"].as_str().unwrap();
+            let result = request.last_tool_content().unwrap();
+            answer(&format!("{prompt}: {result}"))
+        }),
+    ]);
+    let first = json!({"messages": [{"role": "user", "content": "list files"}]});
+    let response = Response::parse(&post(&model, &first));
+    assert_eq!(streamed_text(&response.body), "ready");
+
+    // Carry the recorded prompt forward, just as a client sends the history
+    // back with a tool result that only the second request contains.
+    let mut follow_up = model.requests()[0].json().clone();
+    follow_up["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "tool", "content": "notes.txt"}));
+    let response = Response::parse(&post(&model, &follow_up));
+    assert_eq!(streamed_text(&response.body), "list files: notes.txt");
+    assert_eq!(model.finish()[1].json(), &follow_up);
+}
+
+#[test]
+fn harness_scripted_model_reports_a_panicking_reply() {
+    let model = ScriptedModel::start([Reply::from_request(|_| panic!("script failed"))]);
+    assert!(post(&model, &json!({"messages": []})).is_empty());
+
+    let outcome = panic::catch_unwind(AssertUnwindSafe(move || model.finish()));
+    let message = panic_message(outcome.expect_err("finish() must report the panic"));
+    assert!(
+        message.contains("1 scripted model thread(s) panicked"),
+        "{message}"
+    );
+}
+
+#[test]
+fn harness_request_reads_the_latest_tool_result_and_saved_path() {
+    let request = |messages: Value| Request {
+        method: "POST".into(),
+        path: "/chat/completions".into(),
+        headers: Vec::new(),
+        body: Some(json!({"messages": messages})),
+        received: Instant::now(),
+        received_unix_ms: 0,
+    };
+    let envelope = json!({"task_id": "task-2", "next_cursor": 8000});
+    let bash = request(json!([
+        {"role": "tool", "content": r#"{"task_id":"task-1"}"#},
+        {"role": "tool", "content": envelope.to_string()},
+        {"role": "user", "content": "The full result is saved at /wrong;"}
+    ]));
+    assert_eq!(bash.last_tool_json(), Some(envelope));
+    assert_eq!(bash.saved_result_path(), None);
+
+    let saved = request(json!([
+        {"role": "tool", "content": r#"{"task_id":"task-1"}"#},
+        {"role": "tool", "content": "preview\n\n[42 bytes omitted. The full result is saved at /a folder/call.txt; read it with read_file.]"},
+        {"role": "tool", "content": "page one"},
+        {"role": "assistant", "content": "The full result is saved at /wrong;"}
+    ]));
+    assert_eq!(saved.last_tool_content(), Some("page one"));
+    assert_eq!(saved.last_tool_json(), None);
+    assert_eq!(saved.saved_result_path(), Some("/a folder/call.txt"));
+}
+
+#[test]
+fn harness_saved_results_count_ordinary_cl100k_tokens() {
+    assert_eq!(saved_result_tokens("お誕生日おめでとう"), 9);
+    assert_eq!(saved_result_tokens("<|endoftext|>"), 7);
 }
 
 #[test]
@@ -184,6 +259,36 @@ fn harness_scripted_model_cuts_and_drops_as_scripted() {
     );
 
     assert_eq!(model.finish().len(), 3);
+}
+
+#[test]
+fn harness_scripted_model_holds_without_headers_until_drop() {
+    let (recorded, received) = mpsc::channel();
+    let model = ScriptedModel::start([Reply::from_request(move |_| {
+        recorded.send(()).unwrap();
+        Reply::Hold
+    })]);
+    let mut client = connect(&model);
+    let request = request_text(&model, &json!({"messages": []}));
+    client.write_all(request.as_bytes()).unwrap();
+    received
+        .recv_timeout(EXCHANGE_LIMIT)
+        .expect("request recorded");
+
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let error = client
+        .read(&mut [0; 1])
+        .expect_err("a held request must neither answer nor close");
+    assert!(
+        matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        "{error}"
+    );
+
+    client.set_read_timeout(Some(EXCHANGE_LIMIT)).unwrap();
+    drop(model);
+    assert_eq!(read_rest(&mut client), "");
 }
 
 #[test]
