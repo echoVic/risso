@@ -496,6 +496,88 @@ pub(crate) fn resolve_workspace_read_path(
     resolve_workspace_path_inner(cwd, target, false)
 }
 
+/// The file a write to `path` lands on, canonical, after `path` passed
+/// [`resolve_workspace_write_path`]. A link is followed only when the file it
+/// leads to exists inside the workspace: a link whose target is missing is
+/// refused, because writing through it would create a file no check saw. A
+/// missing target resolves through its deepest existing parent, which must be
+/// inside the workspace too.
+pub(crate) fn admitted_write_target(
+    cwd: &Path,
+    path: &Path,
+    requested: &str,
+) -> Result<PathBuf, String> {
+    let root = cwd
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve cwd: {error}"))?;
+    let escape = || format!("path escapes workspace via symlink: {requested}");
+    let real = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            path.canonicalize().map_err(|_| escape())?
+        }
+        Ok(_) => path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve path {requested}: {error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            canonical_through_missing(path)
+                .map_err(|error| format!("cannot resolve path {requested}: {error}"))?
+        }
+        Err(error) => return Err(format!("cannot resolve path {requested}: {error}")),
+    };
+    if real.starts_with(&root) {
+        Ok(real)
+    } else {
+        Err(escape())
+    }
+}
+
+/// `path` with its deepest existing ancestor canonicalized and the missing
+/// components after it kept as written.
+fn canonical_through_missing(path: &Path) -> std::io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        match existing.canonicalize() {
+            Ok(mut canonical) => {
+                canonical.extend(missing.iter().rev());
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(error);
+                };
+                missing.push(name);
+                existing = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Writes `contents` to `path`, creating or truncating it, without following
+/// a link at its last component: a link swapped in after the path was checked
+/// makes the write fail instead of landing outside the workspace.
+pub(crate) fn write_without_following_links(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the target was replaced by a link",
+        ));
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)
+}
+
 /// Resolve a write target using the lexical path shown in edit and patch previews.
 pub fn resolve_workspace_write_path(cwd: &Path, target: &str) -> Result<PathBuf, String> {
     resolve_workspace_path_inner(cwd, Some(target), true).map(|resolved| resolved.path)

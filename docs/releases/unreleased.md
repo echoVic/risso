@@ -1,5 +1,9 @@
 # Unreleased
 
+## Security
+
+- `write_file` no longer follows a link inside the workspace to a file or folder outside it (GHSA-7xq6-cpqj-m4m3). Before, a link such as one in a cloned repository let a `write_file` call create, overwrite or empty files outside the workspace, and create folders there, without asking in the default mode. It now refuses a target or parent folder that leads outside, and a link whose target does not exist, with `path escapes workspace via symlink`, as `edit` and `apply_patch` already did. `write_file` and `edit` also no longer follow a link put in place of the file between the check and the write.
+
 ## Fixes
 
 - When the model returns an empty reply, Risso asks once more as before; if that reply is empty too, the turn now stops with an error instead of retrying until five billed requests were sent.

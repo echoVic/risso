@@ -7,7 +7,7 @@ use orca_core::tool_types::{FileChangePreview, ToolRequest, ToolResult};
 use crate::file_admission::{
     MAX_EDIT_FILE_BYTES, build_file_change_preview, read_text_file_with_limit,
 };
-use crate::resolve_workspace_write_path;
+use crate::{admitted_write_target, resolve_workspace_write_path, write_without_following_links};
 
 pub fn execute(request: &ToolRequest, cwd: &Path) -> ToolResult {
     execute_or_cancel(request, cwd, || false)
@@ -30,7 +30,7 @@ pub fn execute_or_cancel(
         Some(&plan.contents),
         Some(&plan.updated),
     );
-    if let Err(error) = fs::write(&plan.path, &plan.updated) {
+    if let Err(error) = write_planned_edit(&plan) {
         return ToolResult::failed(
             request,
             format!("failed to write {}: {error}", plan.path.display()),
@@ -54,8 +54,17 @@ pub fn preview(request: &ToolRequest, cwd: &Path) -> Option<FileChangePreview> {
     ))
 }
 
+/// Writes the edit to the file it was planned on, without following a link
+/// put there since.
+fn write_planned_edit(plan: &PlannedEdit) -> std::io::Result<()> {
+    write_without_following_links(&plan.write_path, plan.updated.as_bytes())
+}
+
 struct PlannedEdit {
     path: std::path::PathBuf,
+    /// The file the edit lands on: `path`, or the file a link at `path`
+    /// leads to inside the workspace.
+    write_path: std::path::PathBuf,
     relative_path: String,
     contents: String,
     updated: String,
@@ -100,6 +109,7 @@ fn plan_edit(
     if !is_inside_workspace(cwd, &path) {
         return Err("edit target is outside the workspace".to_string());
     }
+    let write_path = admitted_write_target(cwd, &path, &path_str)?;
     if old.is_empty() {
         return Err("edit old text cannot be empty".to_string());
     }
@@ -135,6 +145,7 @@ fn plan_edit(
         .to_string();
     Ok(PlannedEdit {
         path,
+        write_path,
         relative_path,
         contents,
         updated,
@@ -484,5 +495,55 @@ mod tests {
         assert!(!*truncated);
         assert!(text.contains("-old"));
         assert!(text.contains("+new"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_does_not_follow_a_link_swapped_in_after_planning() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("swap");
+        let outside = temp_dir("swap-outside");
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, "foo outside\n").unwrap();
+        let target = dir.join("note.txt");
+        fs::write(&target, "foo bar\n").unwrap();
+        let plan = plan_edit(
+            &make_request(Some("note.txt :: foo => qux"), None),
+            &dir,
+            &|| false,
+        )
+        .expect("an ordinary edit plans");
+        fs::remove_file(&target).unwrap();
+        symlink(&victim, &target).unwrap();
+
+        let written = write_planned_edit(&plan);
+
+        assert!(
+            written.is_err(),
+            "the edit followed a link swapped in after planning"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "foo outside\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_through_a_link_inside_the_workspace_still_works() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("inside-link");
+        let real = dir.join("real.txt");
+        fs::write(&real, "foo bar\n").unwrap();
+        symlink(&real, dir.join("alias.txt")).unwrap();
+
+        let result = execute(&make_request(Some("alias.txt :: foo => qux"), None), &dir);
+
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "qux bar\n");
+        assert!(
+            fs::symlink_metadata(dir.join("alias.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself was replaced"
+        );
     }
 }
