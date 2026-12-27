@@ -2580,6 +2580,59 @@ mod tests {
         assert_eq!(capabilities.supports_pty_resize, native_pty_supported());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pty_eof_flushes_a_partial_line_and_respects_terminal_settings() {
+        fn read(slave: &mut File) -> Vec<u8> {
+            let mut poll = libc::pollfd {
+                fd: slave.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll refers to one live descriptor.
+            let ready = unsafe { libc::poll(&mut poll, 1, 5000) };
+            assert_eq!(ready, 1, "PTY read stalled");
+            let mut bytes = [0; 16];
+            let count = slave.read(&mut bytes).unwrap();
+            bytes[..count].to_vec()
+        }
+
+        let (master, slave) = open_pty(None, None).unwrap();
+        // SAFETY: open_pty transfers ownership of both fresh descriptors.
+        let (mut master, mut slave) =
+            unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let fd = slave.as_raw_fd();
+        let configure = |settings: &libc::termios| {
+            // SAFETY: fd is open and settings came from this terminal.
+            assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, settings) }, 0);
+        };
+        // SAFETY: termios consists of integer fields. tcgetattr initializes
+        // the settings before use, and the slave is open throughout the test.
+        let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+        assert_eq!(unsafe { libc::tcgetattr(fd, &mut settings) }, 0);
+
+        // Read like cat, first with the default EOF and then with stty eof ^E.
+        for eof in [settings.c_cc[libc::VEOF], 0x05] {
+            settings.c_cc[libc::VEOF] = eof;
+            configure(&settings);
+            master.write_all(b"abc").unwrap();
+            send_pty_eof(&mut master).unwrap();
+            assert_eq!(read(&mut slave), b"abc");
+            assert!(read(&mut slave).is_empty());
+        }
+
+        settings.c_cc[libc::VEOF] = libc::_POSIX_VDISABLE;
+        configure(&settings);
+        let error = send_pty_eof(&mut master).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+
+        // SAFETY: settings is a valid termios from this slave.
+        unsafe { libc::cfmakeraw(&mut settings) };
+        configure(&settings);
+        send_pty_eof(&mut master).unwrap();
+        assert_eq!(read(&mut slave), b"\x04");
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_windows_shells_accept_capability_sandbox_modes() {

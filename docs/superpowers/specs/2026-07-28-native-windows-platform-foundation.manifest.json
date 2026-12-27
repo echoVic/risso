@@ -981,10 +981,10 @@
       "windows-test-portability"
     ],
     [
-      "e2e-commands-child-process-check-and-cleanup",
+      "e2e-commands-process-exit-check",
       "tests/e2e/commands.rs",
       "unix_libc_process",
-      3,
+      1,
       "windows-test-portability"
     ],
     [

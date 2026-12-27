@@ -2,9 +2,9 @@
 
 ## Fixes
 
-- A program reading stdin in a pipe command started by the model could hang until its deadline. It now receives EOF immediately. For interactive input, the model can start the command with `terminal: "pty"`.
-- On Unix, sending `eof: true` through `task_send_input` now lets a PTY command waiting for input finish. Previously the command kept waiting.
-- When a command timed out after an earlier poll showed it running, the model saw `terminal_observed` as the return reason. It now sees `deadline_exceeded` alongside `timed_out`.
+- A pipe command the model started with `bash` could hang until its deadline while reading stdin. It now receives EOF immediately. Previously `task_send_input` could send input to that program. Risso now refuses the write and tells the model to use `terminal: "pty"` for interactive input.
+- On Unix, a PTY command waiting for input used to keep waiting after `task_send_input` sent `eof: true`. It now receives EOF, and Risso refuses further input.
+- When a command hit its deadline while `bash` was waiting, the model saw `terminal_observed` as the return reason. It now sees `deadline_exceeded` alongside `timed_out`.
 - When the model returns an empty reply, Risso asks once more as before; if that reply is empty too, the turn now stops with an error instead of retrying until five billed requests were sent.
 - When DeepSeek answers with reasoning and tool calls, `risso exec` again reports `provider.replay.updated` with the reasoning and the call ids, before `model.response.completed`, as the harness contract describes; text output shows it as `provider replay updated`. DeepSeek replies had not produced the event since v0.1.43.
 - Waits before a retry to DeepSeek now vary by up to 10% in both directions, as intended. Before, they were always 5 to 10% shorter than their base: a one-second wait lasted 0.90 to 0.95 seconds, never longer.

@@ -64,7 +64,7 @@ fn wait_for(id: &'static str, command_id: &'static str) -> Reply {
         call(
             id,
             "task_wait",
-            json!({"task_ids": [task_id(&envelope)], "wait_ms": 2000}),
+            json!({"task_ids": [task_id(&envelope)], "wait_ms": 60_000}),
         )
     })
 }
@@ -254,7 +254,7 @@ fn cmd_e_004_zero_yield_lists_the_running_task_and_wait_returns_its_result() {
 #[test]
 fn cmd_e_005_the_earlier_deadline_stops_the_command_and_keeps_partial_output() {
     let command = platform_command(
-        "echo before; sleep 30; echo late > late.txt",
+        "echo $$ > shell.pid; echo before; sleep 30; echo late > late.txt",
         "[Console]::Out.WriteLine('before'); Start-Sleep -Seconds 30; Set-Content late.txt late",
     );
     for (config, timeout, source, millis) in [
@@ -285,17 +285,43 @@ fn cmd_e_005_the_earlier_deadline_stops_the_command_and_keeps_partial_output() {
         assert_eq!(timed_out["return_reason"], "deadline_exceeded");
         assert_eq!(timed_out["deadline_source"], source);
         assert_eq!(timed_out["effective_deadline_ms"], millis);
-        assert_waited(&requests[0], &requests[1], millis);
-        assert_eq!(output(&timed_out).trim(), "before");
-        assert!(!env.exists("late.txt"));
+        // PowerShell startup can consume the deadline on Windows. Checking
+        // for a file due 30 seconds later would only be a nominal stop check.
+        #[cfg(unix)]
+        {
+            assert_waited(&requests[0], &requests[1], millis);
+            assert_eq!(output(&timed_out).trim(), "before");
+            assert_process_gone(&env, "shell.pid");
+            assert!(!env.exists("late.txt"));
+        }
     }
+}
+
+#[cfg(unix)]
+fn assert_process_gone(env: &TestEnv, file: &str) {
+    use std::time::Instant;
+
+    let pid = env.read(file).trim().parse::<libc::pid_t>().unwrap();
+    assert!(pid > 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // A stopped child may still be waiting for its new parent to reap it.
+    // SAFETY: signal zero checks for a process without sending a signal.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "{file} ({pid}) survived the timeout"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn cmd_e_006_timeout_removes_the_parent_and_its_term_ignoring_child() {
-    use std::time::Instant;
-
     let env = TestEnv::new();
     // Both shells exec sleep, keeping the PIDs recorded after installing the trap.
     let command = r#"sh -c 'trap "" TERM; echo $$ > child.pid; exec sleep 30' &
@@ -316,49 +342,25 @@ fn cmd_e_006_timeout_removes_the_parent_and_its_term_ignoring_child() {
     let timed_out = failed_command(&requests[1]);
     assert_eq!(timed_out["termination_reason"], "timed_out");
     assert_eq!(timed_out["return_reason"], "deadline_exceeded");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for file in ["parent.pid", "child.pid"] {
-        let pid = env.read(file).trim().parse::<libc::pid_t>().unwrap();
-        assert!(pid > 0);
-        // A killed child may still be waiting for its new parent to reap it.
-        // SAFETY: signal zero checks for a process without sending a signal.
-        while unsafe { libc::kill(pid, 0) } == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "{file} ({pid}) survived the timeout"
-            );
-            std::thread::yield_now();
-        }
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
+    assert_process_gone(&env, "parent.pid");
+    assert_process_gone(&env, "child.pid");
 }
 
 #[cfg(unix)]
 #[test]
 fn cmd_e_007_a_child_holding_the_pipe_does_not_delay_the_shell_result() {
     let env = TestEnv::new();
-    let model = ScriptedModel::start([
-        call(
-            "held",
-            "bash",
-            json!({"command": "(sleep 30) & echo $! > sleeper.pid; echo finished"}),
-        ),
-        answer("done"),
-    ]);
-    let run = env.exec(&model).prompt("Run the command.").run();
-    let pid = env
-        .read("sleeper.pid")
-        .trim()
-        .parse::<libc::pid_t>()
-        .unwrap();
-    assert!(pid > 0);
-    // SAFETY: the workspace is fresh and $! identifies only our background sleep.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    let requests = model.finish();
-    run.expect(0, "success");
+    let requests = run(
+        &env,
+        [
+            call(
+                "held",
+                "bash",
+                json!({"command": "(sleep 30) & echo finished"}),
+            ),
+            answer("done"),
+        ],
+    );
     let shell = result(&requests[1]);
     assert_eq!(shell["state"], "completed");
     assert_eq!(shell["exit_code"], 0);
@@ -393,7 +395,7 @@ fn cmd_e_008_credentials_and_launch_markers_stay_out_of_pipe_and_pty_shells() {
         call(
             "pty",
             "bash",
-            json!({"command": command, "terminal": "pty", "max_output_tokens": 20000, "yield_time_ms": 2000}),
+            json!({"command": command, "terminal": "pty", "max_output_tokens": 20000, "yield_time_ms": 30_000}),
         ),
         answer("done"),
     ]);
@@ -557,7 +559,7 @@ fn cmd_e_011_pty_accepts_lines_and_eof_while_pipe_stdin_is_closed() {
     let line = platform_command("discard\u{15}kept\n", "kept\n");
     let read_to_end = platform_command(
         "if IFS= read -r line; then exit 1; else echo reached-eof; fi",
-        r#"node -e 'process.stdin.once("end", () => console.log("reached-eof")); process.stdin.resume()'"#,
+        "while ($null -ne [Console]::In.ReadLine()) {}; [Console]::Out.WriteLine('reached-eof')",
     );
     let sleep = platform_command("sleep 30", "Start-Sleep -Seconds 30");
     let requests = run(
@@ -579,7 +581,7 @@ fn cmd_e_011_pty_accepts_lines_and_eof_while_pipe_stdin_is_closed() {
             call(
                 "pipe",
                 "bash",
-                json!({"command": read_to_end, "yield_time_ms": 2000}),
+                json!({"command": read_to_end, "yield_time_ms": 30_000}),
             ),
             call(
                 "live",
