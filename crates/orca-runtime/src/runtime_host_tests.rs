@@ -844,6 +844,71 @@ fn context_meter_follows_the_model_window_after_a_model_switch() {
     assert_eq!(surface_context_limit_tokens(&run_config), 96_000);
 }
 
+/// `SetCwd` accepts the new folder as the workspace, so commands run there
+/// and no longer in the folder the session started in.
+#[test]
+fn set_cwd_moves_the_workspace_commands_run_in() {
+    let first = tempfile::tempdir().expect("first workspace");
+    let second = tempfile::tempdir().expect("second workspace");
+    let tasks = tempfile::tempdir().expect("tasks");
+    let first_path = first.path().canonicalize().unwrap();
+    let second_path = second.path().canonicalize().unwrap();
+    let mut config = surface_test_config(first_path.clone(), HistoryMode::Disabled);
+    crate::command::config::accept_workspace(&mut config, &first_path).unwrap();
+    let mut settings = initial_surface_snapshot(
+        surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes()).unwrap(),
+        surface::SurfaceIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+        surface::ThreadOwnerEpoch::new(1),
+        surface::ThreadPersistence::EphemeralAttached,
+        &config,
+        "set cwd",
+        None,
+    )
+    .unwrap()
+    .settings
+    .effective;
+
+    apply_runtime_settings_patch(
+        &mut config,
+        &mut settings,
+        &surface::RuntimeSettingsPatch::SetCwd {
+            cwd: surface::CanonicalPath::try_new(second_path.clone()).unwrap(),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        config.tools.workspace_read_root.as_deref(),
+        Some(second_path.as_path())
+    );
+    let ran = crate::runtime_normal_tool::run_bash_for_test(
+        config.clone(),
+        &second_path,
+        "echo made > made.txt",
+        None,
+        tasks.path(),
+    );
+    assert_eq!(
+        ran.status,
+        orca_core::tool_types::ToolStatus::Completed,
+        "{ran:?}"
+    );
+    assert!(second_path.join("made.txt").exists());
+    let refused = crate::runtime_normal_tool::run_bash_for_test(
+        config,
+        &first_path,
+        "echo made > made.txt",
+        None,
+        tasks.path(),
+    );
+    assert_eq!(
+        refused.status,
+        orca_core::tool_types::ToolStatus::Failed,
+        "{refused:?}"
+    );
+    assert!(!first_path.join("made.txt").exists());
+}
+
 #[test]
 fn context_limit_event_clamps_usage_above_a_current_ceiling() {
     let cwd = tempfile::tempdir().expect("cwd");

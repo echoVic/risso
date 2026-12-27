@@ -442,6 +442,13 @@
       "windows-test-portability"
     ],
     [
+      "bash-pinned-workspace-link-fixture",
+      "crates/orca-runtime/src/runtime_normal_tool.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "computer-use-live-macos-process-cleanup",
       "crates/orca-computer-use/tests/live_macos.rs",
       "unix_libc_process",
@@ -837,7 +844,7 @@
       "tools-test-unix-fixture",
       "crates/orca-tools/src/lib.rs",
       "unix_std_api",
-      2,
+      3,
       "windows-test-portability"
     ],
     [

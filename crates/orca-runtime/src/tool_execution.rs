@@ -303,10 +303,18 @@ impl ToolExecutionCompletion {
 }
 
 /// The diff an edit or write would make, for its approval to show.
-fn file_change_preview_text(request: &tool_types::ToolRequest, cwd: &Path) -> Option<String> {
+fn file_change_preview_text(
+    request: &tool_types::ToolRequest,
+    cwd: &Path,
+    workspace: Option<&Path>,
+) -> Option<String> {
     let preview = match request.name {
-        tool_types::ToolName::Edit => orca_tools::edit::preview(request, cwd),
-        tool_types::ToolName::WriteFile => orca_tools::write_file::preview(request, cwd),
+        tool_types::ToolName::Edit => {
+            orca_tools::edit::preview_in_workspace(request, cwd, workspace)
+        }
+        tool_types::ToolName::WriteFile => {
+            orca_tools::write_file::preview_in_workspace(request, cwd, workspace)
+        }
         _ => None,
     }?;
     match preview {
@@ -1163,11 +1171,13 @@ impl ToolExecutionActor {
                     if approval_already_resolved {
                         return Err("the prepared patch is no longer available; submit the patch again for approval".into());
                     }
-                    let patch =
-                        orca_tools::apply_patch::prepare(&invocation.effective, cwd, || {
-                            cancel.is_cancelled()
-                        })
-                        .map_err(|error| format!("patch preflight failed: {error}"))?;
+                    let patch = orca_tools::apply_patch::prepare_in_workspace(
+                        &invocation.effective,
+                        cwd,
+                        config.tools.workspace_read_root.as_deref(),
+                        || cancel.is_cancelled(),
+                    )
+                    .map_err(|error| format!("patch preflight failed: {error}"))?;
                     if !matches!(
                         config.history_mode,
                         orca_core::config::HistoryMode::Disabled
@@ -1747,7 +1757,11 @@ impl ToolExecutionActor {
                 }
                 RuntimeApprovalDecision::Ask(_) => {
                     if approval.preview.is_none() {
-                        approval.preview = file_change_preview_text(&invocation.effective, cwd);
+                        approval.preview = file_change_preview_text(
+                            &invocation.effective,
+                            cwd,
+                            config.tools.workspace_read_root.as_deref(),
+                        );
                     }
                     // A git write is approved together with the `.git` it
                     // writes, so suggest asks once; bash reads the mark. An

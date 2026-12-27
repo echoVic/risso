@@ -2469,13 +2469,16 @@ impl Tool for BuiltinTool {
                 "subagent_message must be executed by the runtime",
                 None,
             ),
+            // Writes are anchored at the workspace the session accepted.
             BuiltinExecutor::Edit => {
-                edit::execute_or_cancel(request, ctx.cwd, || ctx.is_cancelled())
+                edit::execute_or_cancel(request, ctx.cwd, workspace, || ctx.is_cancelled())
             }
             BuiltinExecutor::ApplyPatch => {
-                crate::apply_patch::execute(request, ctx.cwd, || ctx.is_cancelled())
+                crate::apply_patch::execute(request, ctx.cwd, workspace, || ctx.is_cancelled())
             }
-            BuiltinExecutor::WriteFile => write_file::execute(request, ctx.cwd),
+            BuiltinExecutor::WriteFile => {
+                write_file::execute_in_workspace(request, ctx.cwd, workspace)
+            }
             BuiltinExecutor::GitStatus => {
                 git::status_or_cancel(request, ctx.cwd, ctx.max_output_bytes(), || {
                     ctx.is_cancelled()

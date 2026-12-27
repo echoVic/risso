@@ -44,7 +44,12 @@ pub(crate) fn check_shell_call(
         .get("workdir")
         .and_then(serde_json::Value::as_str)
         .map(Path::new);
-    let cwd = crate::runtime_normal_tool::resolve_workdir(workspace, workdir).ok()?;
+    let cwd = crate::runtime_normal_tool::resolve_workdir(
+        workspace,
+        config.tools.workspace_read_root.as_deref(),
+        workdir,
+    )
+    .ok()?;
     // The shell the bash tool runs the command with.
     let dialect = orca_platform::shell::ShellResolver::for_current_host()
         .resolve_from_environment()

@@ -15,7 +15,17 @@ use crate::{
 const LINE_ENDING_SAMPLE_BYTES: usize = 64 * 1024;
 
 pub fn execute(request: &ToolRequest, cwd: &Path) -> ToolResult {
-    let plan = match plan_write(request, cwd, false) {
+    execute_in_workspace(request, cwd, None)
+}
+
+/// [`execute`] in a session that accepted `workspace`, the resolved workspace
+/// the write is anchored at.
+pub fn execute_in_workspace(
+    request: &ToolRequest,
+    cwd: &Path,
+    workspace: Option<&Path>,
+) -> ToolResult {
+    let plan = match plan_write(request, cwd, workspace, false) {
         Ok(plan) => plan,
         Err(error) => return ToolResult::failed(request, error, None),
     };
@@ -52,7 +62,18 @@ fn write_planned(plan: &PlannedWrite) -> Result<(), String> {
 /// The diff this write would make, without writing it or creating its
 /// directory, for an approval to show. `None` when the write could not apply.
 pub fn preview(request: &ToolRequest, cwd: &Path) -> Option<FileChangePreview> {
-    plan_write(request, cwd, true).ok().map(|plan| plan.preview)
+    preview_in_workspace(request, cwd, None)
+}
+
+/// [`preview`] in a session that accepted `workspace`.
+pub fn preview_in_workspace(
+    request: &ToolRequest,
+    cwd: &Path,
+    workspace: Option<&Path>,
+) -> Option<FileChangePreview> {
+    plan_write(request, cwd, workspace, true)
+        .ok()
+        .map(|plan| plan.preview)
 }
 
 struct PlannedWrite {
@@ -65,6 +86,7 @@ struct PlannedWrite {
 fn plan_write(
     request: &ToolRequest,
     cwd: &Path,
+    workspace: Option<&Path>,
     preview_only: bool,
 ) -> Result<PlannedWrite, String> {
     let raw = request
@@ -81,7 +103,7 @@ fn plan_write(
         .ok_or_else(|| "missing required parameter: content".to_string())?;
     // The lexical check, then the file the write really lands on: links are
     // followed only where they stay inside the workspace.
-    let root = workspace_write_root(cwd)?;
+    let root = workspace_write_root(cwd, workspace)?;
     let requested = resolve_workspace_write_path(cwd, path_str)?;
     let target = admitted_write_target(&root, &requested, path_str)?;
 
@@ -427,7 +449,7 @@ mod tests {
             fs::write(workspace.join("dir/file.txt"), "before").unwrap();
             fs::write(outside.join("file.txt"), "keep").unwrap();
             let plans = ["dir/file.txt", "dir/new.txt", "dir/a/b.txt"].map(|path| {
-                plan_write(&make_request(path, "planted"), &workspace, false)
+                plan_write(&make_request(path, "planted"), &workspace, None, false)
                     .expect("an ordinary path plans")
             });
             fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();
@@ -653,8 +675,13 @@ mod tests {
             fs::write(&victim, "keep").unwrap();
             let target = workspace.path().join("file.txt");
             fs::write(&target, "before").unwrap();
-            let plan = plan_write(&make_request("file.txt", "after"), workspace.path(), false)
-                .expect("an ordinary file plans");
+            let plan = plan_write(
+                &make_request("file.txt", "after"),
+                workspace.path(),
+                None,
+                false,
+            )
+            .expect("an ordinary file plans");
             fs::remove_file(&target).unwrap();
             symlink(&victim, &target).unwrap();
 
@@ -706,7 +733,7 @@ mod tests {
             fs::write(workspace.join("dir/file.txt"), "before").unwrap();
             fs::write(outside.join("file.txt"), "keep").unwrap();
             let plans = ["dir/file.txt", "dir/new.txt", "dir/a/b.txt"].map(|path| {
-                plan_write(&make_request(path, "planted"), &workspace, false)
+                plan_write(&make_request(path, "planted"), &workspace, None, false)
                     .expect("an ordinary path plans")
             });
             fs::rename(workspace.join("dir"), workspace.join("moved")).unwrap();

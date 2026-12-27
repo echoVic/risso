@@ -215,17 +215,19 @@ pub(crate) struct PlannedOp {
 
 #[cfg(test)]
 fn preflight(patch: &Patch, cwd: &Path) -> Result<PreparedPatch, PatchError> {
-    preflight_or_cancel(patch, cwd, &|| false)
+    preflight_or_cancel(patch, cwd, None, &|| false)
 }
 
 fn preflight_or_cancel(
     patch: &Patch,
     cwd: &Path,
+    workspace: Option<&Path>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<PreparedPatch, PatchError> {
     let root = cwd
         .canonicalize()
         .map_err(|error| PatchError(format!("cannot resolve workspace: {error}")))?;
+    crate::require_pinned_workspace(&root, workspace).map_err(PatchError)?;
     let root_identity = VerifiedDirectory::open(&root)
         .and_then(|directory| directory.identity())
         .map_err(|error| PatchError(format!("cannot verify workspace: {error}")))?;
@@ -762,7 +764,18 @@ pub fn prepare(
     cwd: &Path,
     should_cancel: impl Fn() -> bool,
 ) -> Result<PreparedPatch, PatchError> {
-    preflight_or_cancel(&parse_request(request)?, cwd, &should_cancel)
+    prepare_in_workspace(request, cwd, None, should_cancel)
+}
+
+/// [`prepare`] in a session that accepted `workspace`, the resolved workspace
+/// the patch is anchored at.
+pub fn prepare_in_workspace(
+    request: &ToolRequest,
+    cwd: &Path,
+    workspace: Option<&Path>,
+    should_cancel: impl Fn() -> bool,
+) -> Result<PreparedPatch, PatchError> {
+    preflight_or_cancel(&parse_request(request)?, cwd, workspace, &should_cancel)
 }
 
 impl PreparedPatch {
@@ -833,9 +846,10 @@ impl PreparedPatch {
 pub(crate) fn execute(
     request: &ToolRequest,
     cwd: &Path,
+    workspace: Option<&Path>,
     should_cancel: impl Fn() -> bool,
 ) -> ToolResult {
-    match prepare(request, cwd, &should_cancel) {
+    match prepare_in_workspace(request, cwd, workspace, &should_cancel) {
         Ok(plan) => plan.commit(request, &should_cancel),
         Err(error) => ToolResult::failed(request, format!("patch preflight failed: {error}"), None),
     }
@@ -1583,6 +1597,7 @@ mod tests {
             let result = execute(
                 &request(&format!("*** Add File: {target}\n+x")),
                 dir.path(),
+                None,
                 || false,
             );
             assert_eq!(
@@ -1658,7 +1673,7 @@ mod tests {
         fs::write(&original, "old\n").unwrap();
         fs::hard_link(&original, dir.path().join("a")).unwrap();
         for body in ["*** Update File: a\n@@\n-old\n+new", "*** Delete File: a"] {
-            let result = execute(&request(body), dir.path(), || false);
+            let result = execute(&request(body), dir.path(), None, || false);
             assert!(
                 result
                     .error
@@ -1676,6 +1691,7 @@ mod tests {
         let result = execute(
             &request("*** Add File: café.txt\n+hi\n*** Add File: cafe\u{301}.txt\n+bye"),
             dir.path(),
+            None,
             || false,
         );
         assert!(
@@ -1707,6 +1723,7 @@ mod tests {
         let result = execute(
             &request(&format!("*** Add File: fresh/{}\n+x", "a".repeat(256))),
             dir.path(),
+            None,
             || false,
         );
         assert_eq!(result.status, orca_core::tool_types::ToolStatus::Failed);
@@ -1727,6 +1744,7 @@ mod tests {
         let result = execute(
             &request("*** Update File: a\n@@\n-x\n+\n*** End of File"),
             dir.path(),
+            None,
             || false,
         );
         assert_eq!(result.status, orca_core::tool_types::ToolStatus::Completed);
@@ -1740,6 +1758,7 @@ mod tests {
         let result = execute(
             &request("*** Update File: a\n@@\n context"),
             dir.path(),
+            None,
             || false,
         );
         assert!(
@@ -1778,7 +1797,7 @@ mod tests {
                 .join("\n"),
         );
         for (req, message) in [(oversized, "1 MiB"), (too_many, "100 operations")] {
-            let result = execute(&req, dir.path(), || false);
+            let result = execute(&req, dir.path(), None, || false);
             assert!(result.error.as_deref().unwrap().contains(message));
             assert_eq!(dir.path().read_dir().unwrap().count(), 0);
         }
@@ -1793,7 +1812,7 @@ mod tests {
             fs::write(dir.path().join(file), &text).unwrap();
             body.push_str(&format!("\n*** Update File: {file}\n@@\n-first\n+new"));
         }
-        let result = execute(&request(&body), dir.path(), || false);
+        let result = execute(&request(&body), dir.path(), None, || false);
         assert!(result.error.as_deref().unwrap().contains("64 MiB"));
         assert!(!dir.path().join("staged").exists());
     }
@@ -1806,7 +1825,7 @@ mod tests {
             "*** Add File: staged\n+x\n*** Update File: a\n@@\n{}-never\n+new",
             " abc\n".repeat(500)
         );
-        let result = execute(&request(&body), dir.path(), || false);
+        let result = execute(&request(&body), dir.path(), None, || false);
         assert!(
             result
                 .error

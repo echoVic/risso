@@ -1651,6 +1651,19 @@ fn prepare_shell_command(
     Option<RuntimeNetworkProxy>,
     Option<Receiver<RuntimeNetworkBlockRequest>>,
 )> {
+    // Checked again just before the launch: the call can wait for an
+    // approval long after its folder was checked, and the workspace folder
+    // can be moved and a link put in its place in the meantime. The sandbox
+    // resolves the folder again too, so this refusal is what keeps the
+    // command out of a folder the session never accepted.
+    if let Some(pinned) = request.config.tools.workspace_read_root.as_deref() {
+        let folder = request.cwd.canonicalize().map_err(|error| {
+            io::Error::other(format!("cannot resolve the command's folder: {error}"))
+        })?;
+        if !folder.starts_with(pinned) {
+            return Err(io::Error::other(orca_tools::workspace_moved(pinned)));
+        }
+    }
     let mut sandbox = crate::server::bash_sandbox_for_cwd(request.config, request.cwd)
         .map_err(io::Error::other)?;
     #[cfg(test)]
@@ -2091,6 +2104,54 @@ mod tests {
             "a grant must not open .git outside the workspace-write sandbox"
         );
         assert!(command.metadata_read_only_paths.is_empty());
+    }
+
+    /// The folder a command runs in is checked again just before it starts:
+    /// an approval can keep the call waiting long after its folder was
+    /// checked, and the workspace folder can be moved and a link put in its
+    /// place in the meantime.
+    #[test]
+    fn a_command_is_refused_at_launch_when_its_folder_left_the_accepted_workspace() {
+        use crate::runtime_normal_tool::pinned_workspace_tests::{MOVED, accepted_workspace};
+
+        let (_fixture, workspace, config) = accepted_workspace();
+        let config: &'static RunConfig = Box::leak(Box::new(config));
+        let outside = workspace.with_file_name("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::rename(&workspace, workspace.with_file_name("moved")).unwrap();
+        crate::runtime_normal_tool::link_folder_for_test(&workspace, &outside);
+        let overlay = TurnPermissionOverlay::default();
+
+        for folder in [&workspace, &outside] {
+            let mut exec = request("echo planted", folder, &overlay, ShellTerminalMode::pipe());
+            exec.config = config;
+            let Err(error) = prepare_shell_command(exec) else {
+                panic!("a command in {} was prepared", folder.display());
+            };
+
+            assert!(error.to_string().contains(MOVED), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_command_in_the_accepted_workspace_passes_the_launch_check() {
+        use crate::runtime_normal_tool::pinned_workspace_tests::accepted_workspace;
+
+        let (_fixture, workspace, config) = accepted_workspace();
+        let config: &'static RunConfig = Box::leak(Box::new(config));
+        std::fs::create_dir(workspace.join("sub")).unwrap();
+        let overlay = TurnPermissionOverlay::default();
+
+        for folder in [workspace.clone(), workspace.join("sub")] {
+            let mut exec = request("echo fine", &folder, &overlay, ShellTerminalMode::pipe());
+            exec.config = config;
+
+            assert!(
+                prepare_shell_command(exec).is_ok(),
+                "a command in {} was refused",
+                folder.display()
+            );
+        }
     }
 
     #[test]
