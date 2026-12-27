@@ -301,9 +301,9 @@ pub struct ToolConfig {
     pub output_truncation: ToolOutputTruncation,
     /// Administrator cap on how long a shell command may run, in seconds.
     ///
-    /// `0` means no administrator cap. It is not a general command lifetime:
-    /// a model that needs a deadline passes `timeout_ms` to `bash`, and a
-    /// namespace that needs an operational cap sets this value explicitly.
+    /// The default (`0`) selects the runtime's ten-minute hard cap. Positive
+    /// values are capped at one hour. A `bash` call can set a shorter
+    /// deadline with `timeout_ms`.
     #[serde(default = "default_shell_timeout_secs")]
     pub shell_timeout_secs: u64,
     /// Whether `web_search` and `web_fetch` may use DeepSeek's Search and
@@ -424,8 +424,7 @@ impl ToolConfig {
         } else if self.max_read_parallel > Self::MAX_READ_PARALLEL_UPPER {
             self.max_read_parallel = Self::MAX_READ_PARALLEL_UPPER;
         }
-        // 0 keeps its meaning: the administrator set no cap. Any positive
-        // value is still clamped to the supported maximum.
+        // Preserve zero for the runtime's ten-minute cap.
         if self.shell_timeout_secs > Self::MAX_SHELL_TIMEOUT_SECS {
             self.shell_timeout_secs = Self::MAX_SHELL_TIMEOUT_SECS;
         }
@@ -438,11 +437,8 @@ fn default_max_read_parallel() -> usize {
     DEFAULT_MAX_READ_PARALLEL_TOOLS
 }
 
-/// Commands have no default execution deadline.
-///
-/// The previous 120-second default silently killed long builds, CI watches,
-/// and interactive sessions. Wait time is now a per-call choice on `bash`
-/// (`yield_time_ms`) and an execution limit is an explicit `timeout_ms`.
+/// Zero selects the ten-minute execution cap. `yield_time_ms` controls
+/// how long `bash` waits before returning to the model.
 fn default_shell_timeout_secs() -> u64 {
     0
 }
