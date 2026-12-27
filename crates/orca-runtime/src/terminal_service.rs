@@ -1545,6 +1545,7 @@ pub(crate) fn merge_terminal_output(
     };
     current.status = next.status;
     current.termination = next.termination;
+    current.deadline_reached = next.deadline_reached;
     current.exit_code = next.exit_code;
     current.output.push_str(&next.output);
     current.truncated |= next.truncated;
@@ -3580,6 +3581,46 @@ mod tests {
         let late = read();
         assert_ne!(late.termination, "timed_out", "{late:?}");
         assert!(!late.deadline_reached, "{late:?}");
+    }
+
+    #[test]
+    fn merging_a_timeout_after_a_running_poll_reports_the_deadline() {
+        let running = TerminalServiceOutput {
+            session_id: "shell-1".into(),
+            task_id: "task-1".into(),
+            status: "running",
+            termination: "running",
+            output: "ready".into(),
+            exit_code: None,
+            truncated: false,
+            omitted_prefix_bytes: 0,
+            output_offset: 0,
+            next_output_offset: 5,
+            output_bytes_total: 5,
+            eof: false,
+            requested_terminal: "pipe",
+            effective_terminal: "pipe",
+            deadline_reached: false,
+            deadline_source: Some("caller timeout_ms"),
+            effective_deadline_ms: Some(500),
+            network_block: None,
+        };
+        let timeout = TerminalServiceOutput {
+            status: "failed",
+            termination: "timed_out",
+            output: String::new(),
+            output_offset: 5,
+            eof: true,
+            deadline_reached: true,
+            ..running.clone()
+        };
+        let mut aggregate = Some(running);
+        merge_terminal_output(&mut aggregate, timeout);
+
+        let merged = aggregate.unwrap();
+        assert!(merged.deadline_reached);
+        assert_eq!(merged.termination, "timed_out");
+        assert_eq!(merged.output, "ready");
     }
 
     #[test]
