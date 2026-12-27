@@ -108,14 +108,34 @@ pub fn is_protected_metadata_root(path: &Path) -> bool {
         .is_some_and(|name| PROTECTED_METADATA_DIRS.contains(&name))
 }
 
-/// The protected metadata folder `name` names, in any ASCII case: a
-/// case-insensitive file system, the default on macOS and Windows, finds
-/// `.git` as `.GIT` too.
+/// The protected metadata folder `name` names as a file system that ignores
+/// case would find it: `.GIT` and `.agentſ` are `.git` and `.agents` on the
+/// default file systems of macOS and Windows. Names are compared in NFC
+/// with Unicode case folding, without the code points HFS+ ignores in a
+/// name, as git compares them before it lets a path into a repository.
 pub fn protected_metadata_name(name: &std::ffi::OsStr) -> Option<&'static str> {
+    use unicode_casefold::UnicodeCaseFold;
+    use unicode_normalization::UnicodeNormalization;
+
     let name = name.to_str()?;
+    let kept: String = name
+        .chars()
+        .filter(|character| !is_hfs_ignorable(*character))
+        .collect();
+    let folded: String = kept.nfc().case_fold().nfc().collect();
     PROTECTED_METADATA_DIRS
         .into_iter()
-        .find(|protected| protected.eq_ignore_ascii_case(name))
+        .find(|protected| *protected == folded)
+}
+
+/// The code points HFS+ leaves out when it compares names (git's
+/// `next_hfs_char`): zero-width joiners and marks, directional formatting,
+/// deprecated format characters and the byte order mark.
+fn is_hfs_ignorable(character: char) -> bool {
+    matches!(
+        character,
+        '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}'
+    )
 }
 
 /// The first protected metadata folder among the parts of `path`: the
@@ -129,13 +149,16 @@ pub fn protected_metadata_in(path: &Path) -> Option<&'static str> {
 
 /// The protected metadata folder of `workspace` that `path`, a resolved path,
 /// is inside as that folder resolves: when the workspace's `.git`, `.agents`
-/// or `.codex` is a link, the sandbox keeps the folder it leads to read-only.
+/// or `.codex` is a link, the sandbox keeps the folder it leads to read-only,
+/// and a `.git` file leads git to the folder on its `gitdir:` line.
 pub fn workspace_metadata_containing(workspace: &Path, path: &Path) -> Option<&'static str> {
     PROTECTED_METADATA_DIRS.into_iter().find(|name| {
-        workspace
-            .join(name)
-            .canonicalize()
-            .is_ok_and(|resolved| path.starts_with(resolved))
+        let resolved = if *name == ".git" {
+            crate::git_guard::own_git_dir(workspace)
+        } else {
+            workspace.join(name).canonicalize().ok()
+        };
+        resolved.is_some_and(|resolved| path.starts_with(resolved))
     })
 }
 

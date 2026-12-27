@@ -30,11 +30,14 @@ impl Default for ProtectedMetadata {
 }
 
 impl ProtectedMetadata {
-    /// Refuses a write the sandbox would refuse: one whose file, `reached`
-    /// as it resolves, is inside a protected folder; one whose path below
-    /// `cwd`, `path` as the call wrote it, names one, such as a link named
-    /// `.agents`; and one inside the folder a protected link of `root`, the
-    /// resolved workspace, leads to. `requested` is the path the call gave.
+    /// Refuses a write the sandbox would refuse below `root`, the resolved
+    /// workspace: one whose file, `reached` as it resolves, is inside a
+    /// protected folder below `root`; one whose path below `cwd`, `path` as
+    /// the call wrote it, names one, such as a link named `.agents`; and one
+    /// inside the folder a protected link of `root` leads to, or the folder a
+    /// `.git` file of `root` names. `requested` is the path the call gave.
+    /// The folders above `root` are not asked about: the workspace is where
+    /// the session was asked to write.
     pub(crate) fn check(
         &self,
         cwd: &Path,
@@ -46,16 +49,46 @@ impl ProtectedMetadata {
         let Self::ReadOnly { granted } = self else {
             return Ok(());
         };
-        let folder = sandbox::protected_metadata_in(reached)
+        let below_root = reached.strip_prefix(root).unwrap_or(reached);
+        let resolved_folder = protected_folder_below(root, below_root);
+        let folder = resolved_folder
+            .as_ref()
+            .map(|(name, _)| *name)
             .or_else(|| sandbox::protected_metadata_in(path.strip_prefix(cwd).unwrap_or(path)))
             .or_else(|| sandbox::workspace_metadata_containing(root, reached));
-        match folder {
-            Some(folder) if !is_granted(granted, reached) => Err(format!(
-                "path is inside protected folder {folder}: {requested}"
-            )),
-            _ => Ok(()),
+        let Some(folder) = folder else {
+            return Ok(());
+        };
+        if is_granted(granted, reached) {
+            return Ok(());
+        }
+        let mut refusal = format!("path is inside protected folder {folder}: {requested}");
+        // As the sandbox's denial says it: only a real folder can be granted.
+        if let Some((_, path)) = resolved_folder
+            && std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+        {
+            let path = serde_json::Value::String(path.display().to_string());
+            refusal.push_str(&format!(
+                "; to allow it, call request_permissions with fileSystem.write [{path}]"
+            ));
+        }
+        Err(refusal)
+    }
+}
+
+/// The first protected folder among the parts of `below_root`, a path below
+/// `root`, and where it is.
+fn protected_folder_below(root: &Path, below_root: &Path) -> Option<(&'static str, PathBuf)> {
+    let mut folder = root.to_path_buf();
+    for component in below_root.components() {
+        folder.push(component);
+        if let std::path::Component::Normal(name) = component
+            && let Some(protected) = sandbox::protected_metadata_name(name)
+        {
+            return Some((protected, folder));
         }
     }
+    None
 }
 
 /// Whether `reached` is inside a folder granted for writing. As for the
@@ -246,6 +279,10 @@ mod tests {
             write_file(".GIT/config"),
             write_file(".Agents/x"),
             patch("*** Add File: sub/.Git/hooks/pre-commit\n+planted"),
+            // A long s folds to s; HFS+ leaves a zero-width joiner out.
+            write_file(".agent\u{17F}/x"),
+            write_file(".gi\u{200C}t/config"),
+            write_file(".CODEX\u{FEFF}/x"),
         ] {
             let result = call(name, arguments, &context);
 
@@ -332,6 +369,68 @@ mod tests {
         }
         assert_unchanged(&workspace);
         assert!(!workspace.join(".git/hooks/post-merge").exists());
+    }
+
+    /// The refusal says how to ask for the folder, as the sandbox's does.
+    #[test]
+    fn a_refusal_names_the_folder_to_ask_for() {
+        let (_fixture, workspace) = workspace();
+        let context = ToolContext::new(&workspace);
+
+        let result = call("write_file", write_file("sub/.git/config").1, &context);
+
+        let folder = serde_json::Value::String(workspace.join("sub/.git").display().to_string());
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                format!(
+                    "path is inside protected folder .git: sub/.git/config; to allow it, call request_permissions with fileSystem.write [{folder}]"
+                )
+                .as_str()
+            )
+        );
+    }
+
+    /// Only the folders below the workspace are asked about: a workspace
+    /// inside a folder named `.agents` is written like any other.
+    #[test]
+    fn a_workspace_inside_a_protected_folder_is_written() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let workspace = fixture.path().join(".agents/skills/project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let context = ToolContext::new(&workspace);
+
+        let written = call("write_file", write_file("SKILL.md").1, &context);
+        let refused = call("write_file", write_file(".git/config").1, &context);
+
+        assert_eq!(written.status, ToolStatus::Completed, "{written:?}");
+        assert_refused(&refused, ".git");
+    }
+
+    /// A `.git` file names the folder git keeps the repository in; that
+    /// folder is protected wherever it is in the workspace.
+    #[test]
+    fn the_folder_a_git_file_names_is_protected() {
+        let (_fixture, workspace) = workspace();
+        fs::remove_dir_all(workspace.join(".git")).unwrap();
+        fs::create_dir(workspace.join("repository-data")).unwrap();
+        fs::write(workspace.join("repository-data/config"), "original\n").unwrap();
+        fs::write(workspace.join(".git"), "gitdir: repository-data\n").unwrap();
+        let context = ToolContext::new(&workspace);
+
+        for (name, arguments) in [
+            write_file("repository-data/config"),
+            edit("repository-data/config"),
+            write_file(".git"),
+        ] {
+            let result = call(name, arguments, &context);
+
+            assert_refused(&result, ".git");
+        }
+        assert_eq!(
+            fs::read_to_string(workspace.join("repository-data/config")).unwrap(),
+            "original\n"
+        );
     }
 
     /// Where commands run without the sandbox, as in `full-auto`, the write
