@@ -22,12 +22,7 @@ pub fn status_or_cancel(
     if should_cancel() {
         return ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None);
     }
-    let mut command = Command::new("git");
-    command
-        .args(["status", "--short"])
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut command = status_command(cwd);
     crate::process::prepare_non_interactive_command(&mut command);
     let retained_bytes = max_bytes.clamp(
         MIN_GIT_STATUS_RETAINED_BYTES,
@@ -83,6 +78,31 @@ pub fn status_or_cancel(
     }
 }
 
+/// `git status --short` as Risso runs it outside the sandbox, without
+/// starting a program the repository's config names. The file system monitor
+/// hook (`core.fsmonitor`) is turned off, and `--no-optional-locks` keeps git
+/// from writing the index, which would run the `post-index-change` hook.
+/// Both reach git's runs in submodules too, and neither changes the output.
+/// Content filters the repository's attributes name still run.
+pub const STATUS_ARGS: [&str; 5] = [
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "status",
+    "--short",
+];
+
+/// `git status --short` in `cwd`; see [`STATUS_ARGS`].
+fn status_command(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(STATUS_ARGS)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -108,6 +128,29 @@ mod tests {
 
         assert_eq!(result.status, ToolStatus::Cancelled);
         assert_eq!(result.error.as_deref(), Some("git_status was cancelled"));
+    }
+
+    /// git runs outside the sandbox here, so a program the repository's own
+    /// config names must not start: the file system monitor hook, and the
+    /// hooks a write of the index runs. The output stays the same.
+    #[test]
+    fn git_status_turns_off_the_programs_a_repository_can_name() {
+        let command = status_command(Path::new("."));
+
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--short"
+            ]
+        );
     }
 
     #[test]

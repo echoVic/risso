@@ -508,7 +508,7 @@ Built-in tools:
 | `glob` | read | Finds files and directories by glob pattern or `mode: "fuzzy"` path query, sorted as workspace-relative paths; returns `(no matches)` when the path is missing or no entries match |
 | `list_files` | read | Compatibility alias for directory listing; returns sorted names and `(empty)` for missing directories |
 | `grep` | read | In-process byte regex search with line numbers and path-ordered pages. Returns `(no matches)` for an empty search. |
-| `git_status` | read | Runs `git status --short` |
+| `git_status` | read | Runs `git status --short` without the repository's file system monitor and index hook |
 | `web_search` | network | Searches the web for current information |
 | `bash` | shell | Executes via `sh -c` under the active approval policy and sandbox |
 | `edit` | write | Exact text replacement under the active approval policy and sandbox |
@@ -529,6 +529,8 @@ Built-in tools:
 Where commands run in the sandbox (`suggest` and `auto-edit`, or a permission profile with a sandbox), `write_file`, `edit`, and `apply_patch` keep `.git`, `.agents`, and `.codex` read-only as the sandbox does. A write, delete, or move inside one of these folders, at any depth such as `sub/.git/config` and in any letter case, is refused with `path is inside protected folder .git` (or `.agents`, `.codex`), also when a link leads there or the folder is a link. A folder that a permission profile or a `request_permissions` approval opened for writing stays writable, as it does for commands. In `full-auto`, and with a permission profile that runs commands without the sandbox, the write tools may write these folders.
 
 `bash` starts a command only in the workspace Risso accepted. Its `workdir` is found from that path, and when the workspace folder no longer resolves to it, the command is refused with `workspace path changed while Risso was running` before it starts. Risso checks the command's folder again just before the launch, because an approval can keep the call waiting.
+
+`git_status` runs `git --no-optional-locks -c core.fsmonitor=false status --short`. Git runs outside the sandbox there, so it does not start a file system monitor program that the repository's configuration names, and it does not write the index, which would run the repository's `post-index-change` hook. Both hold in submodules too, and the output is the same. Content filters that the repository names, such as Git LFS, still run, as for any `git status`. The check of a subagent's worktree for changes runs the same command.
 
 `grep` searches in process on every platform and orders results by native path for stable pagination. It uses byte regexes with Unicode enabled by default, accepts byte escapes in `(?-u:…)` groups, and refuses literal line breaks in patterns. It strips a UTF-8 BOM and decodes BOM-marked UTF-16. CRLF lines are matched without the CR, so `^needle$` matches `needle\r\n`. A single-file search includes the file name. Paths use forward slashes on Windows and keep literal backslashes on Unix. Recursive searches skip binary and unreadable files. An explicit binary match reports `binary file matches`, and a failed read of an explicit file reports the error. Lines above 16 MiB are skipped and counted in one note. Directory handles are bounded and sorting memory grows with the number of eligible paths. A search returns after 120 seconds even if a read stalls. The stalled read can keep the search worker alive until the read returns.
 

@@ -48,7 +48,8 @@ impl WorktreeGuard {
     }
 
     pub fn finish_existing(repo_root: PathBuf, path: PathBuf) -> io::Result<WorktreeOutcome> {
-        let status = git_output(&path, &["status", "--short"])?;
+        // git runs outside the sandbox here, as for the `git_status` tool.
+        let status = git_output(&path, &orca_tools::git::STATUS_ARGS)?;
         let dirty = !status.trim().is_empty();
         if !dirty {
             let path_text = path.display().to_string();
@@ -145,5 +146,45 @@ mod tests {
             output.stdout_omitted_bytes,
             262_144 - WORKTREE_GIT_RETAINED_BYTES
         );
+    }
+
+    /// A finished worktree is kept only when `git status` shows changes in
+    /// it, whatever options the status runs with.
+    #[test]
+    fn a_finished_worktree_is_kept_only_when_it_has_changes() {
+        let repo = tempfile::tempdir().expect("repo");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {}", args.join(" "));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.path().join("tracked.txt"), "one\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+
+        let clean = WorktreeGuard::create(repo.path()).expect("clean worktree");
+        let clean_path = clean.path().to_path_buf();
+        let changed = WorktreeGuard::create(repo.path()).expect("changed worktree");
+        std::fs::write(changed.path().join("tracked.txt"), "two\n").unwrap();
+
+        let clean = clean.finish().expect("finish the clean worktree");
+        let changed = changed.finish().expect("finish the changed worktree");
+
+        assert!(!clean.preserved);
+        assert!(!clean_path.exists());
+        assert!(changed.preserved);
+        assert!(changed.path.join("tracked.txt").exists());
     }
 }

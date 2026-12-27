@@ -8,6 +8,7 @@
 
 ## Fixes
 
+- `git_status` no longer starts a file system monitor program or a `post-index-change` hook that the repository's configuration names. It runs git outside the sandbox, so before, a repository whose `.git/config` named such a program had it run with your full permissions whenever the model checked the status, in `suggest` and `auto-edit` too. Now Risso turns the monitor off for the call and keeps git from writing the index; the output is unchanged. The check of a subagent's worktree for changes does the same.
 - When the model returns an empty reply, Risso asks once more as before; if that reply is empty too, the turn now stops with an error instead of retrying until five billed requests were sent.
 - When DeepSeek answers with reasoning and tool calls, `risso exec` again reports `provider.replay.updated` with the reasoning and the call ids, before `model.response.completed`, as the harness contract describes; text output shows it as `provider replay updated`. DeepSeek replies had not produced the event since v0.1.43.
 - Waits before a retry to DeepSeek now vary by up to 10% in both directions, as intended. Before, they were always 5 to 10% shorter than their base: a one-second wait lasted 0.90 to 0.95 seconds, never longer.
