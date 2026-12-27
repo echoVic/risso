@@ -20,6 +20,9 @@ pub struct WorktreeOutcome {
 pub struct WorktreeGuard {
     repo_root: PathBuf,
     path: PathBuf,
+    /// The repository the worktree was made in, as [`GitTrust::repository`]
+    /// checked it then: the worktree is removed in it.
+    repository: TrustedRepository,
     /// The settings of the session that asked for the worktree: its status
     /// is read in the sandbox they give.
     config: Box<RunConfig>,
@@ -51,6 +54,7 @@ impl WorktreeGuard {
         Ok(Self {
             repo_root,
             path,
+            repository,
             config: Box::new(config.clone()),
         })
     }
@@ -65,30 +69,46 @@ impl WorktreeGuard {
 
     pub fn finish(self) -> io::Result<WorktreeOutcome> {
         let Self {
-            repo_root,
             path,
+            repository,
             config,
+            ..
         } = self;
-        Self::finish_existing(repo_root, path, &config)
+        finish_in(&repository, path, &config)
     }
 
-    /// Keeps the worktree at `path` when it has changes and removes it
-    /// otherwise. Its status is read as `git_status` reads one for a
-    /// session with `config`: in the sandbox the session's commands get.
+    /// [`WorktreeGuard::finish`] for a worktree known only from records, as
+    /// a detached worker knows its own: the repository at `repo_root` is
+    /// checked again, from the worktree's side (what the session's commands
+    /// in it can write), before git runs in it outside the sandbox.
     pub fn finish_existing(
         repo_root: PathBuf,
         path: PathBuf,
         config: &RunConfig,
     ) -> io::Result<WorktreeOutcome> {
-        let dirty = crate::git_status_tool::worktree_has_changes(config, &path)?;
-        if !dirty {
-            remove_worktree(&repo_root, &path)?;
-        }
-        Ok(WorktreeOutcome {
-            path,
-            preserved: dirty,
-        })
+        let repository = crate::server::git_trust_for_cwd(config, &path)
+            .repository(&repo_root)
+            .map_err(io::Error::other)?;
+        finish_in(&repository, path, config)
     }
+}
+
+/// Keeps the worktree at `path` when it has changes and removes it from
+/// `repository` otherwise. Its status is read as `git_status` reads one for
+/// a session with `config`: in the sandbox the session's commands get.
+fn finish_in(
+    repository: &TrustedRepository,
+    path: PathBuf,
+    config: &RunConfig,
+) -> io::Result<WorktreeOutcome> {
+    let dirty = crate::git_status_tool::worktree_has_changes(config, &path)?;
+    if !dirty {
+        remove_worktree(repository, &path)?;
+    }
+    Ok(WorktreeOutcome {
+        path,
+        preserved: dirty,
+    })
 }
 
 /// `git worktree add` of a detached worktree at `path`, without the
@@ -99,31 +119,13 @@ fn add_worktree_args(path: &str) -> Vec<&str> {
     args
 }
 
-/// `git worktree remove --force` of the worktree at `path`, in the
-/// repository its `.git` file leads to, named explicitly, without the
-/// repository's hooks.
-fn remove_worktree(repo_root: &Path, path: &Path) -> io::Result<()> {
-    let repository = TrustedRepository {
-        git_dir: worktree_common_dir(path)?,
-        work_tree: repo_root.to_path_buf(),
-    };
+/// `git worktree remove --force` of the worktree at `path`, in
+/// `repository`, named explicitly, without the repository's hooks.
+fn remove_worktree(repository: &TrustedRepository, path: &Path) -> io::Result<()> {
     let path_text = path.display().to_string();
     let mut args = NO_HOOKS.to_vec();
     args.extend(["worktree", "remove", "--force", &path_text]);
-    run_checked(repository.command(&args), repo_root)
-}
-
-/// The git folder the worktree at `path` shares with its repository: its
-/// `.git` file names its own git folder, whose `commondir` file names the
-/// shared one.
-fn worktree_common_dir(path: &Path) -> io::Result<PathBuf> {
-    let own = orca_tools::git_guard::own_git_dir(path)
-        .ok_or_else(|| io::Error::other(format!("{} is not a git worktree", path.display())))?;
-    let common = match fs::read_to_string(own.join("commondir")) {
-        Ok(text) => own.join(text.trim()),
-        Err(_) => own.join("..").join(".."),
-    };
-    Ok(orca_tools::git_guard::for_git(&common))
+    run_checked(repository.command(&args), &repository.work_tree)
 }
 
 /// Runs `command`, a git command for `cwd`, and fails when git fails.
@@ -264,6 +266,39 @@ mod tests {
             assert!(changed.preserved, "{mode:?}");
             assert!(changed.path.join("tracked.txt").exists(), "{mode:?}");
         }
+    }
+
+    /// A worktree known only from records, as a detached worker knows its
+    /// own, is removed only after its repository passes the check again:
+    /// in a sandboxed session a repository in a temporary folder (which the
+    /// session's commands can write) is refused, and nothing is removed.
+    #[test]
+    fn a_worktree_known_from_records_is_checked_again_before_removal() {
+        let _home = crate::history::isolated_test_orca_home();
+        let repo = committed_repository();
+        let mut unconfined = crate::runtime_tool_call::tests::test_config();
+        unconfined.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        let first =
+            WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &unconfined)
+                .expect("worktree");
+        let (repo_root, path) = (first.repo_root().to_path_buf(), first.path().to_path_buf());
+        let mut sandboxed = unconfined.clone();
+        sandboxed.approval_mode = orca_core::approval_types::ApprovalMode::AutoEdit;
+
+        let refused = WorktreeGuard::finish_existing(repo_root.clone(), path.clone(), &sandboxed)
+            .expect_err("a repository the commands can write is checked again");
+
+        assert!(
+            refused
+                .to_string()
+                .contains("refusing to run git outside the sandbox"),
+            "{refused}"
+        );
+        assert!(path.exists(), "nothing was removed");
+        let finished = WorktreeGuard::finish_existing(repo_root, path.clone(), &unconfined)
+            .expect("unconfined");
+        assert!(!finished.preserved);
+        assert!(!path.exists());
     }
 
     /// `git worktree add` names the repository and runs none of its hooks
