@@ -82,7 +82,7 @@ fn exa_endpoint() -> String {
         return endpoint;
     }
     #[cfg(feature = "test-utils")]
-    if let Some(endpoint) = test_search_endpoint("RISSO_TEST_EXA_ORIGIN", EXA_ENDPOINT) {
+    if let Some(endpoint) = test_search_endpoint(crate::TEST_EXA_ORIGIN, EXA_ENDPOINT) {
         return endpoint;
     }
     EXA_ENDPOINT.to_string()
@@ -357,7 +357,7 @@ async fn search_brave_or_cancel(
     let client = search_client()?;
     let endpoint = "https://api.search.brave.com/res/v1/web/search";
     #[cfg(feature = "test-utils")]
-    let endpoint = test_search_endpoint("RISSO_TEST_BRAVE_ORIGIN", endpoint)
+    let endpoint = test_search_endpoint(crate::TEST_BRAVE_ORIGIN, endpoint)
         .unwrap_or_else(|| endpoint.to_owned());
     let response = await_or_cancel(
         client

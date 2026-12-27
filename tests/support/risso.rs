@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 
+use orca_tools::{TEST_BRAVE_ORIGIN, TEST_EXA_ORIGIN};
+
 use crate::scripted_model::ScriptedModel;
 
 /// The API key of every run; the scripted model takes any key.
@@ -194,8 +196,8 @@ impl TestEnv {
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("RISSO_API_KEY", TEST_KEY)
             .env("RISSO_PRICING_URL", "off")
-            .env("RISSO_TEST_BRAVE_ORIGIN", self.search_refuser.url())
-            .env("RISSO_TEST_EXA_ORIGIN", self.search_refuser.url())
+            .env(TEST_BRAVE_ORIGIN, self.search_refuser.url())
+            .env(TEST_EXA_ORIGIN, self.search_refuser.url())
             .current_dir(self.workspace());
         if cfg!(windows) {
             command.env("USERPROFILE", self.account());

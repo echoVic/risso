@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use orca_tools::{TEST_BRAVE_ORIGIN, TEST_DEEPSEEK_WEB_ORIGIN, TEST_EXA_ORIGIN};
 use serde_json::{Value, json};
 
 use crate::risso::{ExecRun, TEST_KEY, TestEnv, is_scrubbed, parse_events};
@@ -440,7 +441,7 @@ fn harness_web_search_uses_the_scripted_deepseek_origin() {
     ]);
 
     env.exec(&model)
-        .env("RISSO_TEST_DEEPSEEK_WEB_ORIGIN", deepseek.url())
+        .env(TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url())
         .prompt("Search.")
         .run()
         .expect(0, "success");
@@ -453,6 +454,74 @@ fn harness_web_search_uses_the_scripted_deepseek_origin() {
     let requests = model.finish();
     let result = requests[1].last_tool_content().expect("web_search result");
     assert!(result.contains("Local hit"), "{result}");
+}
+
+#[test]
+fn harness_web_search_rejects_malformed_exa_origins() {
+    for host in ["localhost", "127.0.0.1"] {
+        let env = TestEnv::new();
+        let malformed = if host == "localhost" {
+            let refuser_url = env.search_refuser.url();
+            let port = refuser_url.rsplit(':').next().expect("search refuser port");
+            format!("http://{host}:{port}")
+        } else {
+            "http://127.0.0.1:0".to_owned()
+        };
+        let model = ScriptedModel::start([calls(&[(
+            "c1",
+            "web_search",
+            r#"{"query":"local search"}"#,
+        )])]);
+
+        let run = env
+            .exec(&model)
+            .env(TEST_EXA_ORIGIN, &malformed)
+            .prompt("Search.")
+            .run();
+        run.expect(1, "failed");
+        let tool_error = run
+            .events_of("tool.call.completed")
+            .last()
+            .and_then(|event| event["payload"]["error"].as_str())
+            .expect("failed web_search tool result");
+        assert!(tool_error.contains(TEST_EXA_ORIGIN), "{tool_error}");
+        let failure = run.completed()["terminal"]["failed"]["message"]
+            .as_str()
+            .expect("failed completion message");
+        assert!(failure.contains(TEST_EXA_ORIGIN), "{failure}");
+
+        assert_eq!(model.finish().len(), 1);
+        assert!(env.search_refuser.finish().is_empty());
+    }
+}
+
+#[test]
+fn harness_web_search_uses_the_brave_origin_override() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "web_search", r#"{"query":"local search"}"#)]),
+        answer("done"),
+    ]);
+
+    env.exec(&model)
+        .env("BRAVE_SEARCH_API_KEY", "test-brave-key")
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+
+    let searches = env.search_refuser.finish();
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].method, "GET");
+    assert_eq!(
+        searches[0].path.split('?').next(),
+        Some("/res/v1/web/search")
+    );
+    let requests = model.finish();
+    let result = requests[1].last_tool_content().expect("web_search result");
+    assert!(
+        result.contains("web search request failed with 503"),
+        "{result}"
+    );
 }
 
 #[test]
@@ -471,8 +540,8 @@ fn harness_runs_ignore_the_callers_risso_environment() {
         ("NO_PROXY", "127.0.0.1,localhost".into()),
         ("RISSO_API_KEY", TEST_KEY.into()),
         ("RISSO_PRICING_URL", "off".into()),
-        ("RISSO_TEST_BRAVE_ORIGIN", env.search_refuser.url().into()),
-        ("RISSO_TEST_EXA_ORIGIN", env.search_refuser.url().into()),
+        (TEST_BRAVE_ORIGIN, env.search_refuser.url().into()),
+        (TEST_EXA_ORIGIN, env.search_refuser.url().into()),
     ];
     if cfg!(windows) {
         harness_values.push(("USERPROFILE", env.account().into()));

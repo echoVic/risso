@@ -325,7 +325,7 @@ fn is_public_host(url: &str) -> bool {
     // DeepSeek's Fetch API is itself a local fake.
     #[cfg(feature = "test-utils")]
     if parsed.host().is_some_and(is_loopback)
-        && deepseek_web::test_origin(deepseek_web::TEST_DEEPSEEK_ORIGIN).is_some()
+        && deepseek_web::test_origin(crate::TEST_DEEPSEEK_WEB_ORIGIN).is_some()
     {
         return true;
     }

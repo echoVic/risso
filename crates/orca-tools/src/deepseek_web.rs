@@ -26,9 +26,6 @@ const CANCEL_POLL: Duration = Duration::from_millis(10);
 /// How much of DeepSeek's own error message an error carries.
 const ERROR_MESSAGE_CHARS: usize = 200;
 
-#[cfg(feature = "test-utils")]
-pub(crate) const TEST_DEEPSEEK_ORIGIN: &str = "RISSO_TEST_DEEPSEEK_WEB_ORIGIN";
-
 // Binary tests serve DeepSeek, Brave and Exa on local HTTP listeners. Release
 // builds omit these overrides. A bad setting must fail instead of sending a
 // request (and possibly a key) to the real service or an arbitrary host.
@@ -69,7 +66,7 @@ impl DeepSeekWebAccess {
         }
         let api_key = api_key.map(str::trim).filter(|key| !key.is_empty())?;
         #[cfg(feature = "test-utils")]
-        if let Some(origin) = test_origin(TEST_DEEPSEEK_ORIGIN) {
+        if let Some(origin) = test_origin(crate::TEST_DEEPSEEK_WEB_ORIGIN) {
             return Some(Self {
                 origin,
                 api_key: api_key.to_string(),

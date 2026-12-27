@@ -248,7 +248,7 @@ jobs:
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0
       - name: Build
         run: cargo build --release --target ${{ matrix.target }} --locked
-      - name: Check release binary omits the migration test hook
+      - name: Check release binary omits test-only hooks
         run: node scripts/release/check-migration-hook-absent.mjs "target/${{ matrix.target }}/release/${{ matrix.binary }}"
       - name: Smoke the native Windows release binary
         if: runner.os == 'Windows'
