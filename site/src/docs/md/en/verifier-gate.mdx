@@ -1,7 +1,8 @@
 # Verification
 
 Pass a shell command with --verifier when completion needs an independent
-check. Risso runs it after the task and records the result with the run.
+check. Risso runs it after the task, in the workspace (the --cwd folder, or the
+current folder without it), and records the result with the run.
 
 ~~~bash
 risso exec "Fix the login regression" \

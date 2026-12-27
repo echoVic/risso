@@ -209,6 +209,10 @@ The tool takes a single `input` string containing the patch, from `*** Begin Pat
 
 `apply_patch` follows the same approval policy as `edit`. With file history enabled, `/rewind` can restore the files the patch changed.
 
+#### Links and the workspace
+
+`write_file`, `edit` and `apply_patch` write only inside the workspace. They follow a link, as the file or as a folder above it, only while it stays inside the workspace. A link that leads outside, such as one in a cloned repository, is refused with `path escapes workspace via symlink`, and nothing is written or created outside. `write_file` creates the file a link points to when that file does not exist yet and would be inside the workspace.
+
 ### Phase 6: Result Integration
 
 Results are fed back into the context window for the next model call:
