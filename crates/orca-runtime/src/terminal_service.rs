@@ -185,6 +185,8 @@ pub(crate) struct ExecutionDeadline {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct TerminalServiceOutput {
+    // task_wait serializes this observation for the model, which uses task_id.
+    #[serde(skip)]
     pub(crate) session_id: String,
     pub(crate) task_id: String,
     pub(crate) status: &'static str,
@@ -275,8 +277,7 @@ impl TerminalCompletion {
             String::new()
         };
         format!(
-            "<task-notification>Terminal session {} (task {}) finished with status {} and exit code {}.\n{}{}{}</task-notification>",
-            self.session_id,
+            "<task-notification>Terminal task {} finished with status {} and exit code {}.\n{}{}{}</task-notification>",
             self.task_id,
             self.status,
             exit_code,
@@ -571,6 +572,12 @@ impl TerminalService {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        // The manager diagnoses sessions by their private ID. Only the task
+        // ID is meaningful to the model, including on a late write or poll.
+        let command_input_error = |error: io::Error| {
+            let message = error.to_string().replace(&session_id, task_id);
+            io::Error::new(error.kind(), message)
+        };
         if !chars.is_empty() {
             let (response, receiver) = mpsc::sync_channel(1);
             self.send(TerminalCommand::Write {
@@ -578,7 +585,7 @@ impl TerminalService {
                 chars: chars.to_string(),
                 response,
             })?;
-            receive_response(receiver, "terminal write")??;
+            receive_response(receiver, "terminal write")?.map_err(command_input_error)?;
         }
         if eof {
             let (response, receiver) = mpsc::sync_channel(1);
@@ -586,12 +593,12 @@ impl TerminalService {
                 session_id: session_id.clone(),
                 response,
             })?;
-            // A command can exit after consuming the final write, before the
-            // supervisor receives CloseInput. Report other delivery failures.
+            // A command can exit before the supervisor receives CloseInput.
+            // EOF on an already-ended command returns its final output.
             if let Err(error) = receive_response(receiver, "terminal close input")?
-                && (chars.is_empty() || error.kind() != io::ErrorKind::BrokenPipe)
+                && !is_ended_command_input(&error)
             {
-                return Err(error);
+                return Err(command_input_error(error));
             }
         }
         self.poll_until(
@@ -602,6 +609,7 @@ impl TerminalService {
             should_cancel,
         )
         .map(Some)
+        .map_err(command_input_error)
     }
 
     pub(crate) fn stop_task(&self, task_id: &str) -> io::Result<bool> {
@@ -809,6 +817,15 @@ impl TerminalService {
             .send(command)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "terminal supervisor stopped"))
     }
+}
+
+fn is_ended_command_input(error: &io::Error) -> bool {
+    // A PTY master can report EIO once the last slave has closed.
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EIO) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::BrokenPipe
 }
 
 impl Drop for TerminalService {
@@ -2265,6 +2282,64 @@ mod tests {
     }
 
     #[test]
+    fn eof_on_an_already_finished_command_returns_its_final_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let (service, _) = service(temp.path());
+        let overlay = TurnPermissionOverlay::default();
+        let command = host_shell_command(
+            "printf finished",
+            "[Console]::Out.Write('finished')",
+            "echo finished",
+        );
+        let started = start(
+            &service,
+            request(
+                command,
+                temp.path(),
+                &overlay,
+                ShellTerminalMode::pty(None, None),
+            ),
+            Duration::from_secs(30),
+            1024,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(started.status, "completed", "{started:?}");
+        assert!(started.output.contains("finished"), "{started:?}");
+
+        let final_output = service
+            .send_input(&started.task_id, "", true, Duration::ZERO, 1024, || false)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(final_output.status, "completed", "{final_output:?}");
+        assert!(final_output.eof, "{final_output:?}");
+        assert_eq!(final_output.exit_code, Some(0));
+        assert_eq!(final_output.output_offset, started.next_output_offset);
+
+        let error = service
+            .send_input(
+                &started.task_id,
+                "late",
+                false,
+                Duration::ZERO,
+                1024,
+                || false,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!error.to_string().contains(&started.session_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_disconnected_pty_tolerates_eio_but_reports_unsupported_eof() {
+        let disconnected = io::Error::from_raw_os_error(libc::EIO);
+        assert!(is_ended_command_input(&disconnected));
+        assert!(!is_ended_command_input(&io::ErrorKind::Unsupported.into()));
+    }
+
+    #[test]
     fn running_session_accepts_stdin() {
         let temp = tempfile::tempdir().expect("tempdir");
         let command = if cfg!(windows) {
@@ -2573,6 +2648,8 @@ mod tests {
     fn short_output_is_delivered_whole() {
         let completion = completion_with_output("all\nof the output");
         let notice = completion.model_notification();
+        assert!(notice.contains(&completion.task_id));
+        assert!(!notice.contains(&completion.session_id));
         assert_eq!(completion.output, "all\nof the output");
         assert!(notice.ends_with("\nall\nof the output</task-notification>"));
     }
@@ -3203,6 +3280,8 @@ mod tests {
         let payload: serde_json::Value =
             serde_json::from_str(&result.output.expect("wait result")).unwrap();
         assert_eq!(payload["tasks"][0]["status"], "completed");
+        assert_eq!(payload["tasks"][0]["task_id"], started.task_id);
+        assert!(payload["tasks"][0].get("session_id").is_none());
         assert_eq!(payload["tasks"][0]["output"], "collected by wait");
         assert_eq!(
             result.observed_shell_completions,
