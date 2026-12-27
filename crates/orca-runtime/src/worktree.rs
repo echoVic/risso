@@ -58,6 +58,17 @@ impl WorktreeGuard {
         config: &RunConfig,
         before_add: impl FnOnce(&Path),
     ) -> io::Result<Self> {
+        let pinned = config.tools.workspace_read_root.as_deref();
+        // git runs in the repository found from `cwd`, so only while `cwd`
+        // still leads into the workspace the session accepted.
+        if let Some(pinned) = pinned
+            && !cwd.canonicalize()?.starts_with(pinned)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                orca_tools::workspace_moved(pinned),
+            ));
+        }
         let repository = trust.repository(cwd).map_err(io::Error::other)?;
         let repo_root = repository.work_tree.clone();
         let base = worktree_folder(&repo_root)?;
@@ -68,7 +79,6 @@ impl WorktreeGuard {
             repository.command(&add_worktree_args(&path_text)),
             &repo_root,
         )?;
-        let pinned = config.tools.workspace_read_root.as_deref();
         if let Err(error) = worktree_inside_repository(&path, &repo_root, pinned) {
             // git removes only a worktree it added, wherever it is; it may
             // know the worktree by the path given or by where it resolves.
@@ -316,16 +326,22 @@ mod tests {
 
     fn committed_repository() -> tempfile::TempDir {
         let repo = tempfile::tempdir().expect("repo");
+        commit_repository_in(repo.path());
+        repo
+    }
+
+    /// Makes `folder` a repository with one commit.
+    fn commit_repository_in(folder: &Path) {
         let git = |args: &[&str]| {
             let status = Command::new("git")
-                .current_dir(repo.path())
+                .current_dir(folder)
                 .args(args)
                 .status()
                 .expect("run git");
             assert!(status.success(), "git {}", args.join(" "));
         };
         git(&["init", "-q"]);
-        std::fs::write(repo.path().join("tracked.txt"), "one\n").unwrap();
+        std::fs::write(folder.join("tracked.txt"), "one\n").unwrap();
         git(&["add", "tracked.txt"]);
         git(&[
             "-c",
@@ -336,7 +352,6 @@ mod tests {
             "-qm",
             "init",
         ]);
-        repo
     }
 
     /// A finished worktree is kept only when `git status` shows changes in
@@ -441,6 +456,34 @@ mod tests {
                 "{linked}: nothing is made outside"
             );
         }
+    }
+
+    /// No worktree is made, and git does not run, once the workspace path
+    /// leads somewhere other than the folder the session accepted.
+    #[test]
+    fn no_worktree_is_made_after_the_workspace_moved() {
+        let _home = crate::history::isolated_test_orca_home();
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        commit_repository_in(&workspace);
+        let mut config = unconfined_config();
+        crate::command::config::accept_workspace(&mut config, &workspace).unwrap();
+        fs::rename(&workspace, fixture.path().join("moved")).unwrap();
+        let other = committed_repository();
+        crate::runtime_normal_tool::link_folder_for_test(&workspace, other.path());
+
+        let error = WorktreeGuard::create_with_trust(&workspace, &GitTrust::default(), &config)
+            .expect_err("refused");
+
+        assert!(
+            error.to_string().contains("workspace path changed"),
+            "{error}"
+        );
+        assert!(
+            !other.path().join(".risso").exists(),
+            "nothing is made in the repository the path leads to now"
+        );
     }
 
     /// A `worktrees` folder swapped for a link after it was checked, before
