@@ -54,7 +54,38 @@ fn read_file_emits_tool_request_and_completed_events() {
 #[test]
 fn git_status_emits_completed_tool_event() {
     let _guard = tool_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    // On Windows git_status runs only for a repository the session accepted,
+    // in a folder the person trusts, outside the temporary folders the
+    // session's commands can write; the sandbox is set up for it as the
+    // setup helper would.
+    #[cfg(windows)]
+    let _trusted = {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("project");
+        let mut init = Command::new("git");
+        init.args(["init", "-q"]).current_dir(project.path());
+        // As for the runtime's own status run: only the folder decides.
+        for name in orca_tools::git_guard::GIT_REPOSITORY_ENV {
+            init.env_remove(name);
+        }
+        assert!(init.status().expect("git init").success());
+        orca_core::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            orca_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .expect("trust the project");
+        orca_windows_sandbox::CapabilityStore::new(home.path().join("windows-capabilities"))
+            .provision_setup(project.path(), orca_windows_sandbox::SETUP_HELPER_VERSION)
+            .expect("provision the Windows sandbox for the project");
+        command
+            .current_dir(project.path())
+            .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME");
+        (home, project)
+    };
+    let output = command
         .args([
             "exec",
             "--output-format",

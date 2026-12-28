@@ -868,6 +868,10 @@ struct SubagentWorkerArgs {
     /// Child git worktree path for isolated worktree cleanup.
     #[arg(long)]
     worktree_path: Option<PathBuf>,
+
+    /// The repository folder the parent accepted, for the worktree cleanup.
+    #[arg(long, hide = true)]
+    worktree_accepted_git_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1203,6 +1207,7 @@ impl From<SubagentWorkerArgs> for orca_runtime::command::launch::SubagentWorkerL
             headless_exec: args.headless_exec,
             worktree_repo_root: args.worktree_repo_root,
             worktree_path: args.worktree_path,
+            worktree_accepted_git_dir: args.worktree_accepted_git_dir,
         }
     }
 }

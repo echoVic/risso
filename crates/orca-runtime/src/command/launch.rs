@@ -66,6 +66,10 @@ pub struct SubagentWorkerLaunchRequest {
     pub request_json: String,
     pub worktree_repo_root: Option<PathBuf>,
     pub worktree_path: Option<PathBuf>,
+    /// The repository folder the parent accepted with its workspace, handed
+    /// with the worktree so the worker's cleanup checks the repository as
+    /// the parent's would.
+    pub worktree_accepted_git_dir: Option<PathBuf>,
     pub permission_response_public_key: String,
     pub child_turn_id: String,
     pub activity_start_precommitted: bool,
@@ -253,6 +257,11 @@ fn run_subagent_worker_with_reader(request: SubagentWorkerLaunchRequest, reader:
         snapshot.apply_to(&mut config, subagent_request.model.clone());
     }
     config.tools.headless_exec = request.headless_exec;
+    carry_accepted_git_dir(
+        &mut config,
+        worktree.as_ref(),
+        request.worktree_accepted_git_dir,
+    );
 
     subagent_async_worker::run_async_subagent_worker(AsyncSubagentWorkerInput {
         config,
@@ -280,6 +289,19 @@ fn validate_protocol_request(request: &ProtocolLaunchRequest) -> Result<(), Stri
         ));
     }
     Ok(())
+}
+
+/// The repository folder the parent accepted (`accepted`), as the worker's
+/// own accepted one, when the worker has a worktree to clean up: the
+/// worker builds its settings afresh, without it.
+fn carry_accepted_git_dir(
+    config: &mut RunConfig,
+    worktree: Option<&AsyncSubagentWorktree>,
+    accepted: Option<PathBuf>,
+) {
+    if worktree.is_some() {
+        config.tools.workspace_git_dir = accepted;
+    }
 }
 
 fn validate_worktree_pair(
@@ -318,6 +340,25 @@ fn resolve_worker_api_key_from_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A detached worker takes the repository folder its parent accepted as
+    /// its own only when it has a worktree to clean up.
+    #[test]
+    fn the_accepted_repository_is_carried_only_with_a_worktree() {
+        let accepted = PathBuf::from("/work/repo/.git");
+        let worktree = AsyncSubagentWorktree {
+            repo_root: PathBuf::from("/work/repo"),
+            path: PathBuf::from("/work/repo/.risso/worktrees/subagent-1"),
+        };
+
+        let mut with_worktree = RunConfig::default();
+        carry_accepted_git_dir(&mut with_worktree, Some(&worktree), Some(accepted.clone()));
+        let mut without_worktree = RunConfig::default();
+        carry_accepted_git_dir(&mut without_worktree, None, Some(accepted.clone()));
+
+        assert_eq!(with_worktree.tools.workspace_git_dir, Some(accepted));
+        assert_eq!(without_worktree.tools.workspace_git_dir, None);
+    }
 
     #[test]
     fn protocol_launch_rejects_subcommands_and_prompts() {

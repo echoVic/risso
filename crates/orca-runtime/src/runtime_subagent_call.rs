@@ -2033,7 +2033,8 @@ fn run_subagent_worker(
         .unwrap_or(delegation);
     let effective_model = child_config.model.as_option();
 
-    let worktree_execution = match prepare_sync_worktree(source.as_ref(), isolation, &cwd) {
+    let worktree_execution = match prepare_sync_worktree(source.as_ref(), isolation, &cwd, &config)
+    {
         Ok(worktree) => worktree,
         Err(error) => {
             return sync_setup_failure(
@@ -2530,6 +2531,9 @@ fn execute_acquired_sync_subagent(
         Arc::clone(&shared_revision),
         Some(child_cancel.clone()),
     );
+    let worktree_repository = worktree_execution
+        .binding()
+        .map(|binding| PathBuf::from(binding.repo_root));
     let child = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
             cwd: &child_cwd,
@@ -2547,6 +2551,7 @@ fn execute_acquired_sync_subagent(
             checkpoint_observer: Some(&checkpoint_observer),
             permission_handler: child_permission_handler,
             turn_id: Some(child_turn_id),
+            worktree_repository: worktree_repository.as_deref(),
             executor: child_executor,
         });
         run_child_agent(&child_config, &child_request, &mut runtime)
@@ -2693,6 +2698,7 @@ impl SyncWorktreeExecution {
             Self::Inherited(binding) => Ok(Some(WorktreeOutcome {
                 path: PathBuf::from(binding.path),
                 preserved: true,
+                kept_because: None,
             })),
         }
     }
@@ -2702,6 +2708,7 @@ fn prepare_sync_worktree(
     source: Option<&PreparedContinuation>,
     isolation: SubagentIsolation,
     parent_cwd: &Path,
+    config: &RunConfig,
 ) -> Result<SyncWorktreeExecution, String> {
     if let Some(source) = source {
         let effective_cwd = PathBuf::from(&source.compatibility.effective_cwd);
@@ -2727,7 +2734,7 @@ fn prepare_sync_worktree(
 
     match isolation {
         SubagentIsolation::None => Ok(SyncWorktreeExecution::Plain(parent_cwd.to_path_buf())),
-        SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd)
+        SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd, config)
             .map(SyncWorktreeExecution::Fresh)
             .map_err(|error| format!("failed to create subagent worktree: {error}")),
     }
@@ -3500,6 +3507,9 @@ pub(crate) fn append_worktree_outcome(output: &mut String, outcome: Option<&Work
             "\n\nWorktree {status}: {}",
             outcome.path.display()
         ));
+        if let Some(why) = &outcome.kept_because {
+            output.push_str(&format!(" (not removed: {why})"));
+        }
     }
 }
 

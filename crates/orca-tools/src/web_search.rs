@@ -57,6 +57,7 @@ struct SearchResult {
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EXA_ENDPOINT: &str = "https://mcp.exa.ai/mcp";
+const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 
 /// An endpoint on this machine that answers the searches of this process as
 /// Exa does, set by an in-process test.
@@ -86,6 +87,14 @@ fn exa_endpoint() -> String {
         return endpoint;
     }
     EXA_ENDPOINT.to_string()
+}
+
+fn brave_endpoint() -> String {
+    #[cfg(feature = "test-utils")]
+    if let Some(endpoint) = test_search_endpoint(crate::TEST_BRAVE_ORIGIN, BRAVE_ENDPOINT) {
+        return endpoint;
+    }
+    BRAVE_ENDPOINT.to_string()
 }
 
 // Keep the service's real path so the fake sees the same request as production.
@@ -229,9 +238,11 @@ async fn search_output(
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<SearchOutput, SearchError> {
     match backend {
-        SearchBackend::Brave(key) => search_brave_or_cancel(args, key, today, should_cancel)
-            .await
-            .map(|results| SearchOutput::unbilled(format_results(results))),
+        SearchBackend::Brave(key) => {
+            search_brave_at_or_cancel(args, &brave_endpoint(), key, today, should_cancel)
+                .await
+                .map(|results| SearchOutput::unbilled(format_results(results)))
+        }
         SearchBackend::Exa => search_exa_at_or_cancel_async(args, exa_endpoint, should_cancel)
             .await
             .map(|results| SearchOutput::unbilled(format_results(results))),
@@ -346,19 +357,18 @@ struct BraveResult {
     description: Option<String>,
 }
 
-async fn search_brave_or_cancel(
+async fn search_brave_at_or_cancel(
     args: &SearchArgs,
+    endpoint: &str,
     api_key: &str,
     today: NaiveDate,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<SearchResult>, SearchError> {
     let count = args.count.clamp(1, 10);
     let query_params = brave_query_params(args, count, today);
-    let client = search_client()?;
-    let endpoint = "https://api.search.brave.com/res/v1/web/search";
-    #[cfg(feature = "test-utils")]
-    let endpoint = test_search_endpoint(crate::TEST_BRAVE_ORIGIN, endpoint)
-        .unwrap_or_else(|| endpoint.to_owned());
+    // The key travels in a header that a followed redirect would carry to
+    // the next host too; a redirect is reported as an error instead.
+    let client = search_client(reqwest::redirect::Policy::none())?;
     let response = await_or_cancel(
         client
             .get(endpoint)
@@ -453,7 +463,7 @@ async fn search_exa_at_or_cancel_async(
         }
     });
 
-    let client = search_client()?;
+    let client = search_client(reqwest::redirect::Policy::default())?;
     let response = await_or_cancel(
         client
             .post(endpoint)
@@ -480,8 +490,11 @@ async fn search_exa_at_or_cancel_async(
     parse_exa_response(&text).map_err(SearchError::Failed)
 }
 
-fn search_client() -> Result<reqwest::Client, SearchError> {
-    let builder = orca_mcp::http::client_builder().timeout(SEARCH_TIMEOUT);
+/// A client for one search, following redirects as `redirects` says.
+fn search_client(redirects: reqwest::redirect::Policy) -> Result<reqwest::Client, SearchError> {
+    let builder = orca_mcp::http::client_builder()
+        .timeout(SEARCH_TIMEOUT)
+        .redirect(redirects);
     #[cfg(any(test, feature = "test-utils"))]
     let builder = builder.no_proxy();
     builder.build().map_err(|error| {
@@ -1185,6 +1198,46 @@ mod tests {
         assert_eq!(output.deepseek_searches, 0);
         deepseek.requests();
         exa.requests();
+    }
+
+    /// The Brave request carries the user's key in a header that a followed
+    /// redirect would carry to the next host too, so a redirect fails the
+    /// search instead, as for DeepSeek.
+    #[test]
+    fn a_brave_redirect_is_not_followed_with_the_key() {
+        let elsewhere = crate::test_http::untouched();
+        let fixture = crate::test_http::serve_replies(vec![crate::test_http::Reply::redirect(
+            302,
+            &format!("{}/collect", elsewhere.origin),
+        )]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test search runtime");
+
+        let outcome = runtime.block_on(search_brave_at_or_cancel(
+            &search_args("rust", 3, None),
+            &format!("{}/res/v1/web/search", fixture.origin),
+            "brave-key",
+            today(),
+            &|| false,
+        ));
+
+        match outcome {
+            Err(SearchError::Failed(error)) => assert!(error.contains("302"), "{error}"),
+            Err(SearchError::Cancelled) => panic!("the search was cancelled"),
+            Ok(_) => panic!("the redirect was followed"),
+        }
+        elsewhere.assert_untouched("the redirect target");
+        let requests = fixture.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("\r\nx-subscription-token: brave-key\r\n"),
+            "{}",
+            requests[0]
+        );
     }
 
     #[test]

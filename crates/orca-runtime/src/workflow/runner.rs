@@ -357,6 +357,7 @@ impl WorkflowChildWorktree {
             Self::Inherited(binding) => Ok(Some(WorktreeOutcome {
                 path: PathBuf::from(binding.path),
                 preserved: true,
+                kept_because: None,
             })),
         }
     }
@@ -367,10 +368,12 @@ impl WorkflowChildWorktree {
             Self::Fresh(guard) => Some(WorktreeOutcome {
                 path: guard.path().to_path_buf(),
                 preserved: true,
+                kept_because: None,
             }),
             Self::Inherited(binding) => Some(WorktreeOutcome {
                 path: PathBuf::from(binding.path),
                 preserved: true,
+                kept_because: None,
             }),
         }
     }
@@ -819,14 +822,16 @@ impl WorkflowRunner {
         tasks: TaskRegistry,
         cwd: &Path,
     ) -> io::Result<Self> {
+        let mut config = config;
+        if config.tools.workspace_read_root.is_none() {
+            crate::command::config::accept_workspace(&mut config, cwd)?;
+        }
         let workspace = config
             .tools
             .workspace_read_root
             .clone()
             .map_or_else(|| cwd.canonicalize(), Ok)?;
         let session_dir = tasks.workflow_session_dir(&workspace)?;
-        let mut config = config;
-        config.tools.workspace_read_root = Some(workspace.clone());
         let mut runner = Self::new(config, tasks.clone(), session_dir);
         runner.state = runner.state.with_session(tasks, workspace);
         Ok(runner)
@@ -2335,11 +2340,12 @@ impl WorkflowRunner {
             }
             scope.wait_for_capacity(Some(cancel), std::time::Duration::from_millis(50));
         }
-        let worktree_execution = prepare_workflow_child_worktree(source.as_ref(), isolation, cwd)
-            .map_err(|error| {
-            let _ = self.tasks.fail(&child_task_id, error.clone());
-            workflow_continuation_error(error)
-        })?;
+        let worktree_execution =
+            prepare_workflow_child_worktree(source.as_ref(), isolation, cwd, &self.config)
+                .map_err(|error| {
+                    let _ = self.tasks.fail(&child_task_id, error.clone());
+                    workflow_continuation_error(error)
+                })?;
         let child_cwd = worktree_execution.cwd().to_path_buf();
         let worktree_binding = worktree_execution.binding();
         let (mut workflow_child_config, mcp_registry) =
@@ -2490,6 +2496,9 @@ impl WorkflowRunner {
         let mut lifecycle =
             RuntimeSessionLifecycle::new(format!("workflow-child-{}", call.call_id));
         lifecycle.start_task(RuntimeTaskKind::Subagent);
+        let worktree_repository = worktree_execution
+            .binding()
+            .map(|binding| PathBuf::from(binding.repo_root));
         let child = panic::catch_unwind(AssertUnwindSafe(|| {
             let retry_ingress =
                 self.provider_retries
@@ -2514,6 +2523,7 @@ impl WorkflowRunner {
                 checkpoint_observer: Some(&checkpoint_observer),
                 permission_handler: None,
                 turn_id: None,
+                worktree_repository: worktree_repository.as_deref(),
                 executor: self.child_executor,
             });
             runtime.provider_response_ingress = retry_ingress
@@ -3095,6 +3105,7 @@ fn prepare_workflow_child_worktree(
     source: Option<&PreparedContinuation>,
     isolation: crate::subagent::SubagentIsolation,
     parent_cwd: &std::path::Path,
+    config: &RunConfig,
 ) -> Result<WorkflowChildWorktree, String> {
     if let Some(source) = source {
         let effective_cwd = PathBuf::from(&source.compatibility.effective_cwd);
@@ -3122,7 +3133,7 @@ fn prepare_workflow_child_worktree(
         crate::subagent::SubagentIsolation::None => {
             Ok(WorkflowChildWorktree::Plain(parent_cwd.to_path_buf()))
         }
-        crate::subagent::SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd)
+        crate::subagent::SubagentIsolation::Worktree => WorktreeGuard::create(parent_cwd, config)
             .map(WorkflowChildWorktree::Fresh)
             .map_err(|error| format!("failed to create workflow child worktree: {error}")),
     }
@@ -3289,6 +3300,9 @@ fn append_worktree_outcome(output: &mut String, outcome: Option<&WorktreeOutcome
             "\n\nWorktree {status}: {}",
             outcome.path.display()
         ));
+        if let Some(why) = &outcome.kept_because {
+            output.push_str(&format!(" (not removed: {why})"));
+        }
     }
 }
 

@@ -407,6 +407,44 @@ pub fn resolve_program_in(program: &str, workspace: Option<&Path>) -> Option<Pat
     }
 }
 
+/// Resolve the bare program name `program` on the absolute folders of
+/// `path`, outside every one of `guard_roots`, and return it as it resolves.
+/// A folder that resolves inside a guard root is passed over whole, and so
+/// is a candidate that resolves inside one: what such a folder holds can
+/// change before the program runs, also when it holds a link that leads
+/// outside. The candidate is returned resolved, links and all, so running
+/// it does not go through a path a guard root could change; for the same
+/// reason relative folders on `path` (`.`, an empty entry, `bin`) are
+/// skipped. On Unix the candidate must be executable, as the operating
+/// system's own search requires; on Windows `program` is looked up as
+/// written, so it names its extension (`git.exe`), and the result is in the
+/// `\\?\` form `canonicalize` gives.
+pub fn resolve_program_outside(
+    program: &str,
+    path: Option<&OsStr>,
+    guard_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if program.contains('/') || program.contains('\\') {
+        return None;
+    }
+    let inside_a_guard_root = |path: &Path| {
+        guard_roots
+            .iter()
+            .any(|root| is_current_directory_executable(path, root))
+    };
+    path.into_iter()
+        .flat_map(env::split_paths)
+        .filter(|directory| directory.is_absolute() && !inside_a_guard_root(directory))
+        .find_map(|directory| {
+            let candidate = directory.join(program);
+            if !candidate.is_file() || !is_executable(&candidate) {
+                return None;
+            }
+            let resolved = std::fs::canonicalize(&candidate).ok()?;
+            (!inside_a_guard_root(&resolved)).then_some(resolved)
+        })
+}
+
 #[cfg(all(test, windows))]
 fn plan_program(
     program: &str,

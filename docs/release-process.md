@@ -72,9 +72,15 @@ manual `workflow_dispatch` remains the full release dry-run path and executes
 every gate above with framework retries disabled.
 
 Check the built-in prices before each release: compare `FLASH_RATES`,
-`PRO_RATES`, and the peak hours in `crates/orca-runtime/src/pricing/rates.rs`
-with https://api-docs.deepseek.com/quick_start/pricing, and move
-`builtin_as_of` to the day you checked. After the State Council publishes the
+`PRO_RATES`, the peak hours, and the per-use fees for search, fetch, and OCR
+(`DEEPSEEK_SEARCH_USD_PER_CALL`, `DEEPSEEK_FETCH_USD_PER_CALL`,
+`DEEPSEEK_OCR_USD_PER_PAGE`) in `crates/orca-runtime/src/pricing/rates.rs`
+with https://api-docs.deepseek.com/quick_start/pricing. Then move
+`builtin_as_of`, the date its test expects, and the check date in the fees'
+comment to the day you checked, along with the "last verified" date in
+`site/src/docs/md/en/models.mdx` and `site/src/docs/md/zh/models.mdx`. If a
+fee changed, also update the prices in the web search section of both
+`configuration.mdx` pages. After the State Council publishes the
 next year's holiday schedule (usually in November), add that year's weekday
 days off to `WEEKDAY_HOLIDAYS`.
 

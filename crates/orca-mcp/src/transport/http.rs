@@ -178,7 +178,7 @@ impl StreamableHttpTransport {
             session: Mutex::new(HttpSession::default()),
             session_generation: AtomicU64::new(0),
             next_id: Mutex::new(1),
-            client: crate::http::blocking_client().map_err(|error| {
+            client: crate::http::same_origin_blocking_client().map_err(|error| {
                 format!(
                     "MCP server '{}' could not start an HTTP client: {error}",
                     config.name
@@ -611,7 +611,7 @@ impl StreamableHttpTransport {
                     ))
                 })
                 .and_then(|runtime| {
-                    let client = crate::http::client().map_err(|error| {
+                    let client = crate::http::same_origin_client().map_err(|error| {
                         HttpRequestError::from(format!(
                             "failed to start MCP SSE request client: {error}"
                         ))
@@ -1141,7 +1141,7 @@ async fn post_sse_message(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let client = crate::http::client()
+    let client = crate::http::same_origin_client()
         .map_err(|error| format!("failed to write MCP SSE response: {error}"))?;
     let response_future = client
         .post(endpoint)

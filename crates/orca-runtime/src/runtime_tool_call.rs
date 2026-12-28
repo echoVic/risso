@@ -11,8 +11,8 @@ use orca_core::cancel::CancelToken;
 use orca_core::config::RunConfig;
 use orca_core::external_config::ExternalToolConfig;
 use orca_core::tool_types::{
-    InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolOutputTruncation, ToolRequest,
-    ToolResult,
+    InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolName, ToolOutputTruncation,
+    ToolRequest, ToolResult,
 };
 use orca_mcp::{McpElicitationHandler, McpElicitationRequest, McpElicitationResponse, McpRegistry};
 use tokio::runtime::Handle;
@@ -395,6 +395,15 @@ impl RuntimeReadonlyToolExecutor for DefaultRuntimeReadonlyToolExecutor {
                     output_handler: None,
                     permission_overlay: &mut network_read.permission_overlay.clone(),
                 },
+            );
+        }
+        if invocation.request.name == ToolName::GitStatus {
+            // git_status stays out of read batches: it runs git in the
+            // session's sandbox, on the normal tool path.
+            return ToolResult::failed_before_start(
+                &invocation.request,
+                "git_status runs in the session's sandbox and is not part of a read batch",
+                None,
             );
         }
         let cancelled = || cancel.is_cancelled();

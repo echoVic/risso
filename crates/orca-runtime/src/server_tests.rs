@@ -33,6 +33,7 @@ fn host_refuses_restricted_shells() -> bool {
     std::fs::create_dir(&hidden).expect("hidden directory");
     let refusal = orca_tools::sandbox::read_only_policy_refusal(
         &orca_tools::sandbox::ReadOnlySandboxCommandContext {
+            pinned_root: None,
             command: "true",
             cwd: scratch.path(),
             readable_roots: &[],
@@ -678,6 +679,7 @@ fn shell_list_does_not_reap_command_exec_owned_shells() {
             .spawn(
                 cwd.path(),
                 ShellSessionCommand {
+                    pinned_root: None,
                     command: test_shell_script(
                         "printf command-owned",
                         "[Console]::Out.Write('command-owned')",
@@ -802,6 +804,7 @@ fn command_exec_finish_failure_answers_the_original_command_once() {
             .spawn(
                 cwd.path(),
                 ShellSessionCommand {
+                    pinned_root: None,
                     command: test_shell_script("printf done", "[Console]::Out.Write('done')"),
                     argv: None,
                     cwd: cwd.path().to_path_buf(),
@@ -894,6 +897,7 @@ fn command_exec_list_delivers_an_exit_after_the_pre_dispatch_drain() {
             .spawn(
                 cwd.path(),
                 ShellSessionCommand {
+                    pinned_root: None,
                     command,
                     argv: None,
                     cwd: cwd.path().to_path_buf(),

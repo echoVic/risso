@@ -14,6 +14,7 @@ pub fn restricted_shell_refusal() -> Option<String> {
     std::fs::create_dir(&hidden).expect("hidden directory");
     read_only_policy_refusal(
         &ReadOnlySandboxCommandContext {
+            pinned_root: None,
             command: "true",
             cwd: scratch.path(),
             readable_roots: &[],

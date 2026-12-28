@@ -136,6 +136,7 @@ fn shell_session_runs_interactive_stdin_and_records_task_result() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: command.clone(),
             argv,
             cwd: temp.path().to_path_buf(),
@@ -187,6 +188,7 @@ fn shell_session_applies_environment_overrides_and_unsets() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script(
                 "printf '%s|%s' \"$ORCA_SHELL_ENV_ADDED\" \"${ORCA_SHELL_ENV_REMOVED-unset}\"",
                 "if ($null -eq $env:ORCA_SHELL_ENV_REMOVED) { $removed = 'unset' } else { $removed = $env:ORCA_SHELL_ENV_REMOVED }; Write-Host -NoNewline \"$env:ORCA_SHELL_ENV_ADDED|$removed\"",
@@ -229,6 +231,7 @@ fn sandboxed_shell_session_cannot_override_seatbelt_marker() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: "printf %s \"$ORCA_SANDBOX\"".to_string(),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -269,6 +272,7 @@ fn shell_session_kill_stops_running_task_and_collects_partial_output() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: marker_wait_script(&started_marker, &release_marker),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -302,6 +306,7 @@ fn shell_session_kill_preserves_already_exited_terminal_with_buffered_output() {
     let mut sessions = RuntimeShellSessionManager::new(tasks.clone());
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script("printf completed", "Write-Host -NoNewline 'completed'"),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -366,6 +371,7 @@ fn shell_session_reaps_task_stop_requests() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: marker_wait_script(&started_marker, &release_marker),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -429,6 +435,7 @@ fn shell_session_read_returns_incremental_output_without_waiting_for_exit() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: marker_wait_script(&started_marker, &release_marker),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -484,6 +491,7 @@ fn shell_session_list_returns_running_shell_snapshots() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: command.clone(),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -522,6 +530,7 @@ fn shell_session_updates_description_for_list_snapshots() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script("sleep 30", "Start-Sleep -Seconds 30"),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -560,6 +569,7 @@ fn shell_session_terminate_all_preserves_natural_completion() {
     let mut sessions = RuntimeShellSessionManager::new(tasks.clone());
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script("printf completed", "Write-Host -NoNewline 'completed'"),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -606,6 +616,7 @@ fn shell_session_pty_exposes_terminal_to_child_process() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: "if test -t 0 && test -t 1; then printf tty; else printf pipe; fi".to_string(),
             argv: None,
             cwd: temp.path().to_path_buf(),
@@ -649,6 +660,7 @@ fn shell_session_pty_starts_with_configured_window_size() {
 
     let handle = sessions
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: "python3 -c 'import fcntl,termios,struct,sys; data=fcntl.ioctl(sys.stdin.fileno(), termios.TIOCGWINSZ, struct.pack(\"HHHH\",0,0,0,0)); rows,cols,_,_=struct.unpack(\"HHHH\", data); print(f\"{rows} {cols}\")'".to_string(),
             argv: None,
             cwd: temp.path().to_path_buf(),

@@ -45,6 +45,7 @@ use command_exec_manager::{
 };
 pub use command_exec_sandbox::{CommandExecSandbox, bash_sandbox_for_cwd};
 use command_exec_sandbox::{command_exec_sandbox_mode, materialize_workspace_roots_paths};
+pub(crate) use command_exec_sandbox::{git_trust_for_cwd, protected_metadata_for_writes};
 use connection_supervisor::{
     JsonlConnectionServices, JsonlConnectionSupervisor, JsonlNonIoCloseTrigger,
     JsonlSupervisorCloseTrigger, JsonlSupervisorIoFailure,
@@ -871,6 +872,7 @@ fn run_shell_start<W: Write>(
     };
     let command_text = command.to_string();
     let command = ShellSessionCommand {
+        pinned_root: None,
         command: command_text.clone(),
         argv: None,
         cwd: cwd.clone(),
@@ -1493,6 +1495,7 @@ fn run_command_exec<W: Write>(
     let handle = match state.shells.spawn_with_metadata_roots(
         &cwd,
         ShellSessionCommand {
+            pinned_root: None,
             command: command_text.clone(),
             argv: command_is_argv.then(|| command.to_vec()),
             cwd: cwd.clone(),

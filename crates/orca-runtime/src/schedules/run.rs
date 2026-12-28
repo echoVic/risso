@@ -385,6 +385,7 @@ pub(crate) fn run_config(base: &RunConfig, task: &Task) -> RunConfig {
     config.subagents.inherited_tools = None;
     config.tools.shell_enforcement_decision = None;
     config.tools.workspace_read_root = None;
+    config.tools.workspace_git_dir = None;
     config.tools.headless_exec = false;
     config.computer_use.interactive = false;
     config.alarms.interactive = false;

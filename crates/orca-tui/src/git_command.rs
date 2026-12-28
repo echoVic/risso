@@ -1,5 +1,6 @@
+use std::ffi::OsStr;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -64,11 +65,7 @@ pub(crate) fn run_git_read(
     index: Option<&Path>,
     should_cancel: impl Fn() -> bool,
 ) -> io::Result<GitCommandResult> {
-    let mut command = git_command(workspace, args)?;
-    command.env("GIT_OPTIONAL_LOCKS", "0");
-    if let Some(index) = index {
-        set_git_index_file(&mut command, index)?;
-    }
+    let mut command = read_command(workspace, args, index)?;
     orca_tools::process::prepare_non_interactive_command(&mut command);
     collect_output(
         orca_tools::process::spawn_user_trusted(command, label, workspace)?,
@@ -397,6 +394,49 @@ fn worktree_path_argument(path: &str) -> io::Result<std::borrow::Cow<'_, str>> {
     Ok(std::borrow::Cow::Borrowed(path))
 }
 
+/// A git read in `workspace`: it writes no index (`GIT_OPTIONAL_LOCKS=0`),
+/// takes no folder that only looks like a bare repository for the
+/// workspace's repository, and starts no file system monitor program, so a
+/// repository made in the workspace cannot start one on its own.
+fn read_command(workspace: &Path, args: &[&str], index: Option<&Path>) -> io::Result<Command> {
+    let guarded: Vec<&str> = orca_tools::git_guard::GUARD_ARGS
+        .iter()
+        .copied()
+        .chain(args.iter().copied())
+        .collect();
+    let mut command = git_command(workspace, &guarded)?;
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    if let Some(index) = index {
+        set_git_index_file(&mut command, index)?;
+    }
+    Ok(command)
+}
+
+/// Names a git program for the TUI's own tests that stand in for git; read
+/// only in test builds.
+#[cfg(test)]
+const TEST_GIT_PROGRAM: &str = "ORCA_TEST_GIT_PROGRAM";
+
+/// The git the TUI runs for `workspace`, by its path. The TUI runs git
+/// outside every sandbox, so the git is looked up outside the folders a
+/// session's sandboxed commands can write whatever its settings:
+/// `workspace` and the temporary folders.
+fn git_program(workspace: &Path) -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(program) = std::env::var_os(TEST_GIT_PROGRAM) {
+        return Ok(PathBuf::from(program));
+    }
+    git_program_on(workspace, std::env::var_os("PATH").as_deref())
+}
+
+/// [`git_program`] on the search path `path`.
+fn git_program_on(workspace: &Path, path: Option<&OsStr>) -> io::Result<PathBuf> {
+    let mut roots = vec![workspace.to_path_buf()];
+    roots.extend(orca_tools::git_guard::temporary_roots());
+    orca_tools::git_guard::git_program_in(path, &roots)
+        .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))
+}
+
 fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
     #[cfg(windows)]
     let ordinary = workspace
@@ -408,9 +448,10 @@ fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
                 "The workspace path is too long or unusable by Git on Windows.",
             )
         })?;
+    let program = git_program(workspace)?;
     #[cfg(windows)]
     let workspace = Path::new(ordinary.as_ref());
-    let mut command = Command::new("git");
+    let mut command = Command::new(program);
     command
         .current_dir(workspace)
         .args(args)
@@ -627,6 +668,65 @@ pub(crate) mod test_repo {
 mod tests {
     use super::*;
 
+    /// Every git read the TUI makes, Review's included, writes no index,
+    /// takes no bare-looking folder for the repository and starts no file
+    /// system monitor.
+    #[test]
+    fn git_reads_run_without_the_programs_a_repository_can_name() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let command = read_command(workspace.path(), &["status", "--porcelain=v1"], None)
+            .expect("read command");
+
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                "-c",
+                "safe.bareRepository=explicit",
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1"
+            ]
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "GIT_OPTIONAL_LOCKS"
+                    && value.is_some_and(|value| value == "0"))
+        );
+    }
+
+    #[test]
+    fn a_bare_looking_workspace_is_not_read_as_a_repository() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let init = Command::new("git")
+            .args(["init", "--bare", "-q", "."])
+            .current_dir(workspace.path())
+            .status()
+            .expect("git init --bare");
+        assert!(init.success());
+
+        let result = run_git(
+            workspace.path(),
+            &["rev-parse", "--absolute-git-dir"],
+            "test:git",
+            Duration::from_secs(10),
+            4096,
+        )
+        .expect("run git");
+
+        assert!(!result.success);
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("safe.bareRepository"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
     fn init_write_fixture(path: &Path) -> bool {
         let run = |args: &[&str]| run_git(path, args, "test:git", Duration::from_secs(2), 4096);
         if !run(&["--version"]).is_ok_and(|output| output.success) {
@@ -829,7 +929,8 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         make_test_program(
             &repo.path().join("git"),
-            "#!/bin/sh\n[ \"$1\" = config ] || exit 98\n/bin/chmod -x \"$0\"\n: > lookup-finished\nexit 1\n",
+            // The lookup is a read, so the guard options come first.
+            "#!/bin/sh\n[ \"$5\" = config ] || exit 98\n/bin/chmod -x \"$0\"\n: > lookup-finished\nexit 1\n",
         );
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -838,6 +939,7 @@ mod tests {
             ])
             .env(CHILD, repo.path())
             .env("PATH", repo.path())
+            .env(TEST_GIT_PROGRAM, repo.path().join("git"))
             .env_remove("GIT_SSH")
             .env_remove("GIT_SSH_COMMAND")
             .output()
@@ -920,6 +1022,7 @@ mod tests {
                 ])
                 .env(CHILD, repo.path())
                 .env("PATH", repo.path())
+                .env(TEST_GIT_PROGRAM, repo.path().join("git"))
                 .env("ORCA_TEST_STDIN_MODE", mode)
                 .output()
                 .unwrap();
@@ -928,6 +1031,51 @@ mod tests {
                 "{mode}: {}",
                 String::from_utf8_lossy(&output.stdout)
             );
+        }
+    }
+
+    /// The TUI runs git outside every sandbox, so it never runs a git from
+    /// a folder a session's sandboxed commands can write, the workspace or
+    /// a temporary folder: one there is passed over for the system's, and
+    /// with none elsewhere git is refused.
+    #[cfg(unix)]
+    #[test]
+    fn git_is_not_run_from_a_folder_a_session_can_write() {
+        let workspace = tempfile::tempdir().unwrap();
+        let planted = workspace.path().join("bin");
+        std::fs::create_dir(&planted).unwrap();
+        make_test_program(&planted.join("git"), "#!/bin/sh\nexit 0\n");
+        let temporary = tempfile::tempdir().unwrap();
+        make_test_program(&temporary.path().join("git"), "#!/bin/sh\nexit 0\n");
+        let planted_only = std::env::join_paths([planted.as_path(), temporary.path()]).unwrap();
+
+        let refused = git_program_on(workspace.path(), Some(&planted_only))
+            .expect_err("no git outside the folders a session can write");
+
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound);
+        assert!(
+            refused.to_string().contains("refusing to run git"),
+            "{refused}"
+        );
+        let system = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(system_git) = git_program_on(workspace.path(), Some(&system)) {
+            let planted_first = std::env::join_paths(
+                [planted.clone(), temporary.path().to_path_buf()]
+                    .into_iter()
+                    .chain(std::env::split_paths(&system)),
+            )
+            .unwrap();
+            assert_eq!(
+                git_program_on(workspace.path(), Some(&planted_first)).unwrap(),
+                system_git
+            );
+            // A link in the workspace to the system's git is passed over
+            // too: what the workspace holds can change before git runs.
+            let linked = workspace.path().join("linked");
+            std::fs::create_dir(&linked).unwrap();
+            std::os::unix::fs::symlink(&system_git, linked.join("git")).unwrap();
+            let through_a_link = git_program_on(workspace.path(), Some(linked.as_os_str()));
+            assert!(through_a_link.is_err(), "{through_a_link:?}");
         }
     }
 
