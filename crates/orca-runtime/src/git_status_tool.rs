@@ -70,7 +70,12 @@ pub(crate) fn status_launch(
     // elsewhere (a linked worktree), so those are readable too. git stops
     // when it cannot read the global configuration it is pointed at, so it
     // is pointed at none and uses the repository's own and the system's.
-    let mut env = BTreeMap::new();
+    // git finds the repository from the folder it runs in, not from
+    // variables in Risso's environment that would point it elsewhere.
+    let mut env: BTreeMap<String, Option<String>> = orca_tools::git_guard::GIT_REPOSITORY_ENV
+        .iter()
+        .map(|name| ((*name).to_string(), None))
+        .collect();
     let mut readable = sandbox.additional_readable_roots;
     if matches!(
         sandbox_mode,

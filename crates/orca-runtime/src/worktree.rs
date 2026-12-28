@@ -336,6 +336,8 @@ mod tests {
             let status = Command::new("git")
                 .current_dir(folder)
                 .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
                 .status()
                 .expect("run git");
             assert!(status.success(), "git {}", args.join(" "));
@@ -385,6 +387,53 @@ mod tests {
             assert!(changed.preserved, "{mode:?}");
             assert!(changed.path.join("tracked.txt").exists(), "{mode:?}");
         }
+    }
+
+    /// A worktree with changes is kept whatever repository git's variables
+    /// in Risso's environment name: its status is read in the worktree, the
+    /// repository its removal names, on the host and in the sandbox.
+    #[test]
+    fn a_changed_worktree_is_kept_whatever_repository_the_environment_names() {
+        const CHILD: &str = "ORCA_TEST_WORKTREE_GIT_DIR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let _home = crate::history::isolated_test_orca_home();
+            for mode in [
+                orca_core::approval_types::ApprovalMode::FullAuto,
+                orca_core::approval_types::ApprovalMode::AutoEdit,
+            ] {
+                let repo = committed_repository();
+                let mut config = crate::runtime_tool_call::tests::test_config();
+                config.approval_mode = mode;
+                let changed =
+                    WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &config)
+                        .expect("worktree");
+                std::fs::write(changed.path().join("tracked.txt"), "two\n").unwrap();
+
+                let outcome = changed.finish().expect("finish the worktree");
+
+                assert!(outcome.preserved, "{mode:?}");
+                assert!(outcome.path.join("tracked.txt").exists(), "{mode:?}");
+            }
+            return;
+        }
+        let clean = committed_repository();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worktree::tests::a_changed_worktree_is_kept_whatever_repository_the_environment_names",
+            ])
+            .env(CHILD, "1")
+            .env("GIT_DIR", clean.path().join(".git"))
+            .env("GIT_WORK_TREE", clean.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// A worktree known only from records, as a detached worker knows its

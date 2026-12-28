@@ -139,7 +139,9 @@ pub fn status_command_line() -> String {
         .join(" ")
 }
 
-/// `git status --short` in `cwd`; see [`STATUS_ARGS`].
+/// `git status --short` in `cwd`; see [`STATUS_ARGS`]. git finds the
+/// repository from `cwd`: the variables that would point it at another
+/// one ([`crate::git_guard::GIT_REPOSITORY_ENV`]) are cleared.
 fn status_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     command
@@ -147,6 +149,9 @@ fn status_command(cwd: &Path) -> Command {
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for name in crate::git_guard::GIT_REPOSITORY_ENV {
+        command.env_remove(name);
+    }
     command
 }
 

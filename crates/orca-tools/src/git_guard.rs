@@ -26,8 +26,8 @@ pub const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 /// The environment variables that point git at another repository, work tree
 /// or configuration (`git rev-parse --local-env-vars`), cleared so that only
-/// the options Risso passes decide.
-const GIT_REPOSITORY_ENV: &[&str] = &[
+/// the options Risso passes, or the folder git runs in, decide.
+pub const GIT_REPOSITORY_ENV: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
