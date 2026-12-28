@@ -1,4 +1,5 @@
-//! Tool calls and the model-visible command results shared by both test binaries.
+//! Shared helpers for command and web tool calls, model-visible results and
+//! unused loopback ports for refused connections.
 
 use std::borrow::Cow;
 use std::net::TcpListener;

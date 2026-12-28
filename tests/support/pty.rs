@@ -112,6 +112,7 @@ impl Tui {
             .unwrap_or_else(|error| panic!("type {text:?} into the TUI: {error}"));
     }
 
+    /// Writes Esc immediately, skipping the wait for an idle TUI in [`type_line`](Self::type_line).
     pub fn press_escape(&mut self) {
         self.process.write(b"\x1b").expect("press Esc in the TUI");
     }

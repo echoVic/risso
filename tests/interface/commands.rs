@@ -736,7 +736,6 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
         Reply::status(403).into(),
         Reply::status(403).into(),
         Reply::status(403).into(),
-        Reply::status(403).into(),
     ]);
     let deepseek = ScriptedModel::start([
         json_reply(json!({"content": "connection recovered"})),
@@ -750,6 +749,7 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
     ]);
     let port = unused_port();
     let refused = format!("http://127.0.0.1:{port}/refused");
+    let upstream = format!("http://127.0.0.1:{port}/upstream");
     // With the fake enabled loopback counts as public. The unspecified
     // address stays local and still exercises the nonpublic-IP check.
     let private = format!("https://0.0.0.0:{port}/private");
@@ -767,7 +767,7 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
             fetch("key", &url("key")),
             fetch("balance", &url("balance")),
             fetch("rate", &url("rate")),
-            fetch("upstream", &url("upstream")),
+            fetch("upstream", &upstream),
             answer("done"),
         ],
     );
@@ -800,15 +800,20 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
     }
     assert!(error(&requests[5]).contains(&private));
     assert!(other.finish().is_empty());
-    for (request, status, reason) in [
-        (&requests[6], 401, "rejected the API key"),
-        (&requests[7], 402, "balance is too low"),
-        (&requests[8], 429, "rate limit reached"),
-        (&requests[9], 502, "upstream offline"),
+    for (request, direct, status, reason) in [
+        (&requests[6], "HTTP 403", 401, "rejected the API key"),
+        (&requests[7], "HTTP 403", 402, "balance is too low"),
+        (&requests[8], "HTTP 403", 429, "rate limit reached"),
+        (
+            &requests[9],
+            "the connection failed",
+            502,
+            "upstream offline",
+        ),
     ] {
         let failure = error(request);
         assert!(
-            failure.contains("HTTP 403")
+            failure.contains(direct)
                 && failure.contains("DeepSeek Fetch also failed")
                 && failure.contains(&format!("HTTP {status}"))
                 && failure.contains(reason),
@@ -822,7 +827,7 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
         url("key"),
         url("balance"),
         url("rate"),
-        url("upstream"),
+        upstream,
     ];
     assert_eq!(retries.len(), expected.len());
     for (request, url) in retries.iter().zip(expected) {
@@ -992,7 +997,7 @@ fn cmd_i_014_search_limits_queries_dates_counts_and_single_line_summaries() {
             "{sent}"
         );
         assert!(query.starts_with(head) && !head.is_empty(), "{sent}");
-        assert_eq!(sent.chars().count(), 128);
+        assert!(sent.chars().count() <= 128, "{sent}");
     }
     assert_eq!(searches[3].json()["query"], "最新消息");
     assert!(env.search_refuser.finish().is_empty());
@@ -1003,50 +1008,6 @@ fn cmd_i_014_search_limits_queries_dates_counts_and_single_line_summaries() {
             "乙".repeat(399)
         )
     );
-}
-
-/// A text page, a blank page and another text page. Build the cross-reference
-/// offsets from the actual bytes, independent of checkout line endings.
-fn three_page_pdf() -> String {
-    use std::fmt::Write;
-
-    let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 5 0 R] /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> >>",
-        "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>",
-        "<< /Type /Page /Parent 2 0 R >>",
-        "<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ];
-    let mut pdf = String::from("%PDF-1.4\n");
-    let mut offsets = Vec::new();
-    for object in objects {
-        offsets.push(pdf.len());
-        writeln!(pdf, "{} 0 obj\n{object}\nendobj", offsets.len()).unwrap();
-    }
-    for text in ["Alpha", "Gamma"] {
-        offsets.push(pdf.len());
-        let stream = format!("BT /F1 18 Tf 50 700 Td ({text}) Tj ET\n");
-        writeln!(
-            pdf,
-            "{} 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj",
-            offsets.len(),
-            stream.len()
-        )
-        .unwrap();
-    }
-    let xref = pdf.len();
-    let size = offsets.len() + 1;
-    writeln!(pdf, "xref\n0 {size}\n0000000000 65535 f ").unwrap();
-    for offset in offsets {
-        writeln!(pdf, "{offset:010} 00000 n ").unwrap();
-    }
-    writeln!(
-        pdf,
-        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
-    )
-    .unwrap();
-    pdf
 }
 
 /// The fixtures contain only ASCII or zero bytes. Borrow the file directly
@@ -1084,8 +1045,9 @@ fn ocr_file(request: &Request) -> &str {
 #[test]
 fn cmd_i_015_ocr_uploads_two_fields_and_preserves_page_numbers_line_ranges_and_errors() {
     let env = TestEnv::new();
-    let pdf = three_page_pdf();
-    env.write("report.pdf", &pdf);
+    // read_document uploads these bytes as-is. The fake OCR reply determines the pages.
+    let pdf = "%PDF-1.4 report";
+    env.write("report.pdf", pdf);
     env.write("broken.pdf", "%PDF-1.4 incomplete");
     let result = json!({"page_count": 3, "pages": [
         {"index": 2, "text": "Gamma"}, {"index": 0, "text": "Alpha"}

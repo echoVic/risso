@@ -1033,7 +1033,7 @@ fn cmd_e_017_fetch_follows_ten_same_origin_redirects_and_reports_direct_failures
         "cross-origin redirect blocked",
         "HTTP 404",
         "HTTP 500",
-        "fetch failed for",
+        "the connection failed",
     ]) {
         let failure = error(request);
         assert!(
@@ -1041,7 +1041,7 @@ fn cmd_e_017_fetch_follows_ten_same_origin_redirects_and_reports_direct_failures
             "{failure}"
         );
     }
-    assert!(error(&requests[6]).contains(&refused));
+    assert!(error(&requests[6]).contains(&format!("fetch failed for {refused}:")));
     let fetched = pages.finish();
     assert_eq!(fetched[10].path, "/ten/10");
     assert_eq!(fetched[21].path, "/eleven/10");
