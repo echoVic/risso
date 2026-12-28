@@ -570,6 +570,18 @@ mod tests {
         super::for_git(&program.canonicalize().unwrap())
     }
 
+    /// `path` as git takes it on its command line and in a configuration
+    /// file: on Windows without the `\\?\` prefix git refuses, and with `/`
+    /// between names (a `\` in a configuration value starts an escape).
+    fn git_path(path: &Path) -> String {
+        let text = super::for_git(path).display().to_string();
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text
+        }
+    }
+
     fn search_path(folders: &[&Path]) -> std::ffi::OsString {
         std::env::join_paths(folders).unwrap()
     }
@@ -681,8 +693,8 @@ mod tests {
                 "init",
                 "-q",
                 "--separate-git-dir",
-                holder.join("separate.git").to_str().unwrap(),
-                workspace.to_str().unwrap(),
+                &git_path(&holder.join("separate.git")),
+                &git_path(&workspace),
             ],
         );
         assert!(workspace.join(".git").is_file());
@@ -766,12 +778,7 @@ mod tests {
         std::fs::write(&outside, "").unwrap();
         git(
             &repo,
-            &[
-                "config",
-                "--local",
-                "include.path",
-                outside.to_str().unwrap(),
-            ],
+            &["config", "--local", "include.path", &git_path(&outside)],
         );
         let read = confined(own_git_dir(&repo), &[&repo]).repository(&repo);
         assert!(read.is_ok(), "{read:?}");
@@ -787,7 +794,7 @@ mod tests {
             &outside,
             format!(
                 "[include]\n\tpath = {}\n",
-                repo.join("planted.gitconfig").display()
+                git_path(&repo.join("planted.gitconfig"))
             ),
         )
         .unwrap();
@@ -797,7 +804,7 @@ mod tests {
                 "config",
                 "--local",
                 "includeIf.gitdir:/nowhere/.path",
-                outside.to_str().unwrap(),
+                &git_path(&outside),
             ],
         );
 
@@ -978,13 +985,7 @@ mod tests {
         let worktree = fixture.path().join("worktree");
         git(
             &repo,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                worktree.to_str().unwrap(),
-            ],
+            &["worktree", "add", "-q", "--detach", &git_path(&worktree)],
         );
         let trust = confined(own_git_dir(&worktree), &[&worktree]);
         assert!(trust.repository(&worktree).is_ok());

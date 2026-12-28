@@ -1266,10 +1266,19 @@ pub(crate) fn link_folder_for_test(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(target, link).expect("link the folder");
     #[cfg(windows)]
     {
+        // cmd takes a `/` in a path for the start of a switch, so both
+        // paths go to mklink with `\` only and without a `\\?\` prefix.
+        let native = |path: &Path| -> PathBuf {
+            let path: PathBuf = path.components().collect();
+            path.to_str()
+                .and_then(|text| orca_platform::fs::ordinary_windows_path(text).ok())
+                .map(|text| PathBuf::from(text.as_ref()))
+                .unwrap_or(path)
+        };
         let output = std::process::Command::new("cmd.exe")
             .args(["/D", "/S", "/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .arg(native(link))
+            .arg(native(target))
             .output()
             .expect("run mklink");
         assert!(
