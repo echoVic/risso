@@ -56,7 +56,8 @@ fn git_status_emits_completed_tool_event() {
     let _guard = tool_cli_test_guard();
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     // On Windows git cannot start in the sandbox of a folder that is not
-    // trusted, so git_status runs there in a trusted repository.
+    // trusted, so git_status runs there in a trusted repository, with the
+    // sandbox set up for it as the setup helper would.
     #[cfg(windows)]
     let _trusted = {
         let home = tempfile::tempdir().expect("home");
@@ -73,6 +74,9 @@ fn git_status_emits_completed_tool_event() {
             orca_core::config::folder_trust::TrustLevel::Trusted,
         )
         .expect("trust the project");
+        orca_windows_sandbox::CapabilityStore::new(home.path().join("windows-capabilities"))
+            .provision_setup(project.path(), orca_windows_sandbox::SETUP_HELPER_VERSION)
+            .expect("provision the Windows sandbox for the project");
         command
             .current_dir(project.path())
             .env("ORCA_HOME", home.path())
