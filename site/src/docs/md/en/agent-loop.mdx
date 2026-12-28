@@ -221,7 +221,7 @@ Where commands run in the sandbox (by default in `suggest` and `auto-edit`), `wr
 
 #### Git status
 
-`git_status` runs `git status --short` in the same sandbox as `bash` commands wherever commands run in one, without network on macOS and Linux, and on the host where commands run without one (by default in `full-auto`). It starts no file system monitor and does not write the index. In a folder you have not trusted, where it runs in the sandbox, it reads no global git configuration. On Windows git cannot start in the sandbox that isolates the network, so `git_status` runs in the one that keeps writes confined but lets the network through, and in a folder you have not trusted it is refused.
+`git_status` runs `git status --short` in the same sandbox as `bash` commands wherever commands run in one, without network on macOS and Linux, and on the host where commands run without one (by default in `full-auto`). It starts no file system monitor and does not write the index. In a folder you have not trusted, where it runs in the sandbox, it reads no global git configuration. On Windows git cannot start in the sandbox that isolates the network, so `git_status` runs in the one that keeps writes confined but lets the network through, and only for the workspace's own repository as it was when Risso started or one the session's commands cannot change; for another repository, and in a folder you have not trusted, it is refused.
 
 ### Phase 6: Result Integration
 
