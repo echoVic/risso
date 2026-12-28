@@ -1037,6 +1037,33 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_page_notes_a_failed_retry() {
+        let fixture =
+            crate::test_http::serve(vec![(500, r#"{"error":{"message":"boom"}}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let fetched = block_on(finish_with_deepseek(
+            PAGE_URL,
+            Ok(LocalPage {
+                text: "# App".to_string(),
+                readable: false,
+            }),
+            Some(&access),
+            &|| false,
+        ))
+        .expect("the local page comes back");
+
+        assert_eq!(
+            fetched.note.as_deref(),
+            Some(
+                "[The page has no readable text, and the DeepSeek Fetch API could not read it either: DeepSeek returned HTTP 500: boom.]"
+            )
+        );
+        assert_eq!(fetched.text, "# App");
+        fixture.requests();
+    }
+
+    #[test]
     fn a_page_from_deepseek_is_one_billed_fetch() {
         let fixture = crate::test_http::serve(vec![(200, page_json("A", "# A\n\nbody"))]);
         let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");

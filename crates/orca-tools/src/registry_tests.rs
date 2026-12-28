@@ -47,6 +47,42 @@ fn mcp_spill_result(ctx: ToolContext<'_>, text: &str) -> ToolResult {
 }
 
 #[test]
+fn a_large_mcp_result_is_saved_and_pointed_to() {
+    let cwd = crate::workspace_tempdir().unwrap();
+    let session = crate::workspace_tempdir().unwrap();
+    let spill = session.path().join("spill");
+    let text = format!("FIRST\n{}\nLAST", " hello".repeat(34_000));
+    let original = mcp_spill_result(ToolContext::new(cwd.path()), &text)
+        .output
+        .unwrap();
+    let result = mcp_spill_result(spill_session_context(cwd.path(), &spill), &text);
+    let output = result.output.unwrap();
+    let file = spill.join("mcp-result.txt");
+    assert!(file.is_file());
+    let (preview, notice) = output.rsplit_once("\n\n").unwrap();
+    let (head, tail) = preview.split_once("\n\n").unwrap();
+    assert!(head.contains("FIRST"));
+    assert!(tail.contains("LAST"));
+    assert_eq!(
+        notice,
+        format!(
+            "[{} bytes omitted. The full result is saved at {}; read it with read_file using unit=bytes, offset and limit, or search it with grep.]",
+            original.len() - head.len() - tail.len(),
+            file.display()
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
 fn a_storage_failure_keeps_the_original_result() {
     let cwd = crate::workspace_tempdir().unwrap();
     let session = crate::workspace_tempdir().unwrap();
@@ -67,6 +103,7 @@ fn a_storage_failure_keeps_the_original_result() {
     assert!(stored.truncated);
 }
 
+#[cfg(unix)]
 fn spill_read(name: ToolName, args: Value, cwd: &Path, spill: &Path) -> ToolResult {
     default_tool_registry().execute(
         &spill_request("read", name, args),

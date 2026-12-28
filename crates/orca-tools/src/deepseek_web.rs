@@ -719,6 +719,23 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_fetch_without_content_is_a_failure() {
+        let fixture =
+            crate::test_http::serve(vec![(200, r#"{"title":"A","content":"  "}"#.into())]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let page = block_on(fetch(&access, "https://example.com/a", &|| false));
+
+        assert_eq!(
+            page,
+            Err(DeepSeekWebError::Failed(
+                "DeepSeek Fetch returned no content".to_string()
+            ))
+        );
+        fixture.requests();
+    }
+
+    #[test]
     fn deepseek_redirects_are_not_followed() {
         let elsewhere = crate::test_http::untouched();
         let fixture = crate::test_http::serve_replies(vec![crate::test_http::Reply::redirect(
@@ -908,6 +925,41 @@ mod tests {
             parts[1].0.contains("filename=\"a%22b%0D%0Ac.pdf\""),
             "{parts:?}"
         );
+    }
+
+    #[test]
+    fn ocr_pages_keep_their_order_and_say_when_one_is_cut_short() {
+        let fixture = crate::test_http::serve(vec![(
+            200,
+            json!({"pages": [
+                {"index": 1, "text": "second", "finish_reason": "length"},
+                {"index": 0, "text": "first", "finish_reason": "stop"},
+            ]})
+            .to_string(),
+        )]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let pages = block_on(ocr(&access, upload("a.pdf", b"%PDF"), &|| false));
+
+        assert_eq!(
+            pages,
+            Ok(OcrResult {
+                pages: vec![
+                    OcrPage {
+                        number: 1,
+                        text: "first".to_string(),
+                        complete: true,
+                    },
+                    OcrPage {
+                        number: 2,
+                        text: "second".to_string(),
+                        complete: false,
+                    },
+                ],
+                page_count: None,
+            })
+        );
+        fixture.requests();
     }
 
     #[test]

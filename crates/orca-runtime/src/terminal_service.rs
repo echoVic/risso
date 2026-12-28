@@ -1960,6 +1960,7 @@ mod tests {
     use super::*;
 
     const CMD_GATED_COMMAND: &str = "set /p line=";
+    const CMD_FOREGROUND_EXIT: &str = "echo ready& exit /b 3";
     const CMD_BACKGROUND_EXIT: &str = "echo ready& set /p line=& exit /b 3";
     const SHELL_START_TIMEOUT: Duration = Duration::from_secs(30);
     const COMMAND_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2089,6 +2090,22 @@ mod tests {
         overlay: &'a TurnPermissionOverlay,
         terminal: ShellTerminalMode,
     ) -> TerminalExecRequest<'a> {
+        request_with_lifetime(
+            command,
+            cwd,
+            overlay,
+            terminal,
+            crate::tasks::TaskLifetime::Task,
+        )
+    }
+
+    fn request_with_lifetime<'a>(
+        command: &'a str,
+        cwd: &'a Path,
+        overlay: &'a TurnPermissionOverlay,
+        terminal: ShellTerminalMode,
+        lifetime: crate::tasks::TaskLifetime,
+    ) -> TerminalExecRequest<'a> {
         let config = Box::leak(Box::new(
             crate::command::config::assemble_run_config(
                 crate::command::config::RunConfigRequest::new("0.0.0-test", cwd.to_path_buf()),
@@ -2097,7 +2114,7 @@ mod tests {
             .expect("test config"),
         ));
         TerminalExecRequest {
-            lifetime: crate::tasks::TaskLifetime::Task,
+            lifetime,
             command,
             cwd,
             additional_roots: &[],
@@ -3081,6 +3098,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drop_leaves_workspace_service_running() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let marker = temp.path().join("workspace-survived");
+        let overlay = TurnPermissionOverlay::default();
+        let command = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 500; Set-Content -Path workspace-survived -Value survived"
+        } else {
+            "sleep 0.5; printf survived > workspace-survived"
+        };
+        let (service, _) = service(temp.path());
+        let started = start(
+            &service,
+            request_with_lifetime(
+                command,
+                temp.path(),
+                &overlay,
+                ShellTerminalMode::pipe(),
+                crate::tasks::TaskLifetime::Workspace,
+            ),
+            Duration::from_millis(50),
+            8 * 1024,
+            || false,
+        )
+        .expect("start workspace service");
+        assert_eq!(started.status, "running", "{started:?}");
+
+        drop(service);
+        // The command writes its marker half a second in, once its shell has
+        // started, which can take more than a second for PowerShell on a busy
+        // Windows runner. A command the shutdown killed never writes it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            marker.exists(),
+            "workspace-owned command was killed by service shutdown"
+        );
+    }
+
     fn explicit_page(
         service: &TerminalService,
         id: &str,
@@ -3421,6 +3479,92 @@ mod tests {
         (service_around(state), handle)
     }
 
+    #[test]
+    fn background_tasks_lists_commands_that_outlive_their_call() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let (service, _) = service(temp.path());
+        let overlay = TurnPermissionOverlay::default();
+        assert!(service.background_tasks().expect("list").is_empty());
+
+        let command = host_shell_command(
+            "printf 'ready\\n'; exit 3",
+            "Write-Output 'ready'; exit 3",
+            CMD_FOREGROUND_EXIT,
+        );
+        let startup_deadline = Instant::now() + SHELL_START_TIMEOUT;
+        let ready = std::cell::OnceCell::new();
+        let mut startup_output = String::new();
+        // Keep this exec call open across startup so a foreground exit must
+        // still stay out of the background list.
+        let ended = service
+            .exec(
+                request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+                SHELL_START_TIMEOUT + COMMAND_FINISH_TIMEOUT,
+                8 * 1024,
+                || match ready.get() {
+                    Some(started) => Instant::now() >= *started + COMMAND_FINISH_TIMEOUT,
+                    None => Instant::now() >= startup_deadline,
+                },
+                &mut |chunk| {
+                    if ready.get().is_none() {
+                        startup_output.push_str(chunk);
+                        if startup_output.contains("ready") {
+                            let _ = ready.set(Instant::now());
+                        }
+                    }
+                },
+            )
+            .expect("exec");
+        assert!(
+            ready.get().is_some(),
+            "foreground command never started: {ended:?}"
+        );
+        assert_eq!(ended.status, "failed", "{ended:?}");
+        assert_eq!(ended.exit_code, Some(3), "{ended:?}");
+        let running = start(
+            &service,
+            request(
+                host_long_running_command(),
+                temp.path(),
+                &overlay,
+                ShellTerminalMode::pipe(),
+            ),
+            Duration::from_millis(50),
+            8 * 1024,
+            || false,
+        )
+        .expect("start long command");
+        assert_eq!(running.status, "running", "{running:?}");
+
+        let tasks = service.background_tasks().expect("list");
+        assert_eq!(
+            tasks.len(),
+            1,
+            "only the command that outlived its call: {tasks:?}"
+        );
+        assert_eq!(tasks[0].task_id, running.task_id);
+        assert_eq!(tasks[0].description, host_long_running_command());
+        assert_eq!(tasks[0].status, TaskStatus::Running);
+        assert_eq!(tasks[0].exit_code, None);
+        assert!(!tasks[0].timed_out);
+
+        // An ended command stays listed, with how it ended.
+        assert!(service.stop_task(&running.task_id).expect("stop task"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let tasks = service.background_tasks().expect("list");
+            assert_eq!(tasks.len(), 1, "{tasks:?}");
+            if tasks[0].status != TaskStatus::Running {
+                assert_eq!(tasks[0].status, TaskStatus::Stopped, "{tasks:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "the stop never settled");
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_quiet_full_pipe_page_waits_for_the_yield() {
@@ -3655,6 +3799,65 @@ mod tests {
         );
         assert_eq!(completions[0].task_id, started.task_id);
         assert_eq!(completions[0].exit_code, Some(3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(deprecated)]
+    fn terminal_drawer_fixtures_run_in_cmd_exe() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        use orca_platform::process::{ProcessJob, read_child_pipe_line};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let shell = orca_platform::shell::ShellResolver::for_current_host_in(cwd.path())
+            .resolve(Some("cmd.exe"))
+            .expect("resolve native cmd.exe");
+        for (script, input, stdout, code) in [
+            (CMD_LONG_RUNNING_COMMAND, None, "ready", None),
+            (CMD_GATED_COMMAND, Some(b"finish\r\n"), "", Some(0)),
+            (CMD_FOREGROUND_EXIT, None, "ready", Some(3)),
+            (CMD_BACKGROUND_EXIT, Some(b"finish\r\n"), "ready", Some(3)),
+        ] {
+            let mut command = shell.command(script).to_command();
+            command
+                .current_dir(cwd.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (mut child, job) =
+                ProcessJob::spawn_without_terminal(&mut command).expect("start cmd.exe");
+            let Some(code) = code else {
+                let mut output = child.stdout.take().unwrap();
+                let deadline = Instant::now() + SHELL_START_TIMEOUT;
+                let first_line = read_child_pipe_line(&mut output, || {
+                    Ok(Instant::now() >= deadline || child.try_wait()?.is_some())
+                });
+                let running = child.try_wait().unwrap().is_none();
+                job.terminate(1)
+                    .expect("stop the cmd fixture and its ping process");
+                let output = child.wait_with_output().expect("reap cmd.exe");
+                assert_eq!(first_line.unwrap().trim(), stdout, "{script}: {output:?}");
+                assert!(
+                    running,
+                    "the cmd fixture must still be running at readiness"
+                );
+                assert!(output.stderr.is_empty(), "{script}: {output:?}");
+                continue;
+            };
+            if let Some(input) = input {
+                child.stdin.take().unwrap().write_all(input).unwrap();
+            }
+            let output = child.wait_with_output().expect("wait for cmd.exe");
+            assert_eq!(output.status.code(), Some(code), "{script}: {output:?}");
+            assert_eq!(
+                std::str::from_utf8(&output.stdout).unwrap().trim(),
+                stdout,
+                "{script}"
+            );
+            assert!(output.stderr.is_empty(), "{script}: {output:?}");
+        }
     }
 
     #[test]

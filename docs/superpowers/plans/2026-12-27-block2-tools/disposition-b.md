@@ -1,21 +1,21 @@
 # List B disposition of old tests
 
-At `c2f615dd4` on 2026-12-28, the source scan counted test functions before platform filtering. It covers every test in the 48 files represented by the 652 provisional rows, plus `orca-tools/src/lib.rs` and `update_plan.rs` for decision 14. The two shell files account for 19 resolution tests and three command-line tests. The ten Windows-only omissions add five unit tests, four tests for other blocks and one fixture check to delete.
+At `c2f615dd4` on 2026-12-28, the source scan counted test functions before platform filtering. It covers every test in the 48 files represented by the 652 provisional rows, plus `orca-tools/src/lib.rs` and `update_plan.rs` for decision 14. The shell inventory has 19 resolution tests and three command tests, including the Windows-only cmd.exe quoting test. Of the ten Windows-only tests missing from the macOS listing, five are unit tests (three resolution, one quoting and one archive-lock test), three belong to permissions and safety, and two belong to stopping.
 
 The release supplement counts only tests added in other Rust files by the main-line changes from `3ab8ddd65` through `8eb119123`. The security tests cover protected folders, repository trust, worktrees, workspace identity, links and credentials. Block names follow the design before renumbering. The 93 `run_script` rows belong to its future list. The 15 update_plan and two ask_user_question decisions go to the TUI and protocols respectively.
 
-Each row gives the owning block, the retained unit subject, or the primary replacement in [the case list](../../../testing/cases/03-commands-web.md). `X` covers implementation details, fixture checks and the three prompt wording checks in decision 13. The shared cases take the six tests from decision 10. CMD-E-025 exercises the persisted command archive through a symlinked home. The parallel fetch and marker rules stay with permissions and safety.
+Each row gives the owning block, the retained unit subject, or the primary replacement in [the case list](../../../testing/cases/03-commands-web.md). `X` covers implementation details and the three prompt wording checks in decision 13. The shared cases take the six tests from decision 10. CMD-E-025 exercises the persisted command archive through a symlinked home. The parallel fetch and marker rules stay with permissions and safety.
 
 ## Totals
 
 | Scope | Delete | Keep | Other | Total |
 |---|---:|---:|---:|---:|
-| Provisional rows after review | 160 | 157 | 335 | 652 |
-| Remaining tests in the same scan | 1 | 15 | 741 | 757 |
+| Provisional rows after review | 153 | 163 | 336 | 652 |
+| Remaining tests in the same scan | 0 | 15 | 742 | 757 |
 | Release supplement | 0 | 0 | 114 | 114 |
-| All rows | 161 | 172 | 1190 | 1523 |
+| All rows | 153 | 178 | 1192 | 1523 |
 
-137 deletions have a case ID and 24 have `X`. The unit rows include ten regression tests added while implementing list B. They cover deadline reporting, pipe and PTY input, full Windows pages and the cause of a failed connection.
+128 deletions have an E2E or interface case ID, two cite surviving tests directly and 23 have `X`. The unit rows include ten regression tests added while implementing list B and six restored by ruling R27.
 
 ## Changes to provisional deletions
 
@@ -27,6 +27,14 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 - **keep: CMD-U-008 (spill previews and storage failures)** — Redaction itself moves the result below the save threshold. CMD-I-017 tests exact token counts and CMD-E-023 reads a result still large enough to spill. This covers `a_redacted_result_that_fits_stays_inline`.
 - **other: stopping** — The open-stdin probe exercises the shared host fixture used by the surviving cancellation tests. This covers `host_bash_fixture_does_not_inherit_open_stdin`.
 - **other: protocols** — The initial PTY size is configurable through the shell session API. CMD-E-011 checks terminal input and line editing with the model’s fixed dimensions. This covers `shell_session_pty_starts_with_configured_window_size`.
+
+## Additional coverage retained after review
+
+- **CMD-U-002** checks that the background list excludes commands that finished during their call, keeps stopped entries and reports their status. It also checks that a workspace service survives shutdown on Windows, where CMD-E-015 does not run.
+- **CMD-U-005** checks that an unreadable page comes back with the reason the DeepSeek retry failed.
+- **CMD-U-006** checks that blank Fetch content fails, OCR pages follow index order, a `length` finish marks the page incomplete, and the document text identifies empty and cut-short pages.
+- **Permissions and safety** owns the MCP spill test that checks Unix file mode `0o600`.
+- **Stopping** owns the Windows test that runs the four terminal drawer fixtures directly under `cmd.exe`.
 
 ## Per-file totals
 
@@ -52,7 +60,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `crates/orca-runtime/src/task_owner.rs` | 0 | 1 | 0 | 1 |
 | `crates/orca-runtime/src/task_view.rs` | 2 | 1 | 10 | 13 |
 | `crates/orca-runtime/src/tasks_tests.rs` | 6 | 2 | 133 | 141 |
-| `crates/orca-runtime/src/terminal_service.rs` | 26 | 28 | 10 | 64 |
+| `crates/orca-runtime/src/terminal_service.rs` | 23 | 30 | 11 | 64 |
 | `crates/orca-runtime/src/tool_invocation.rs` | 0 | 0 | 42 | 42 |
 | `crates/orca-runtime/src/tool_router.rs` | 1 | 3 | 19 | 23 |
 | `crates/orca-runtime/src/tool_turn_tests.rs` | 1 | 0 | 52 | 53 |
@@ -61,17 +69,17 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `crates/orca-runtime/tests/runtime_host.rs` | 1 | 0 | 169 | 170 |
 | `crates/orca-runtime/tests/task_output_store.rs` | 6 | 9 | 0 | 15 |
 | `crates/orca-tools/src/bash.rs` | 6 | 4 | 9 | 19 |
-| `crates/orca-tools/src/deepseek_web.rs` | 11 | 6 | 4 | 21 |
+| `crates/orca-tools/src/deepseek_web.rs` | 9 | 8 | 4 | 21 |
 | `crates/orca-tools/src/external_source.rs` | 3 | 0 | 2 | 5 |
 | `crates/orca-tools/src/lib.rs` | 0 | 0 | 49 | 49 |
 | `crates/orca-tools/src/ocr_disk_cache.rs` | 0 | 8 | 0 | 8 |
 | `crates/orca-tools/src/process.rs` | 1 | 6 | 9 | 16 |
-| `crates/orca-tools/src/read_document.rs` | 10 | 7 | 7 | 24 |
-| `crates/orca-tools/src/registry_tests.rs` | 9 | 1 | 43 | 53 |
+| `crates/orca-tools/src/read_document.rs` | 9 | 8 | 7 | 24 |
+| `crates/orca-tools/src/registry_tests.rs` | 8 | 1 | 44 | 53 |
 | `crates/orca-tools/src/schema.rs` | 1 | 0 | 7 | 8 |
 | `crates/orca-tools/src/spill.rs` | 1 | 1 | 1 | 3 |
 | `crates/orca-tools/src/update_plan.rs` | 0 | 0 | 13 | 13 |
-| `crates/orca-tools/src/web_fetch.rs` | 14 | 14 | 5 | 33 |
+| `crates/orca-tools/src/web_fetch.rs` | 13 | 15 | 5 | 33 |
 | `crates/orca-tools/src/web_search.rs` | 12 | 15 | 5 | 32 |
 | `tests/cli_contracts/acp_daemon.rs` | 0 | 0 | 9 | 9 |
 | `tests/cli_contracts/exec_jsonl.rs` | 0 | 0 | 24 | 24 |
@@ -82,7 +90,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `tests/runtime_contracts/shell_session_contract.rs` | 7 | 0 | 5 | 12 |
 | `tests/runtime_contracts/tool_contract.rs` | 3 | 0 | 14 | 17 |
 | `tests/workflow_contracts/script_engine_contract.rs` | 0 | 0 | 52 | 52 |
-| **Full files** | 161 | 172 | 1076 | 1409 |
+| **Full files** | 153 | 178 | 1078 | 1409 |
 | `crates/orca-mcp/src/http.rs` | 0 | 0 | 1 | 1 |
 | `crates/orca-mcp/src/oauth.rs` | 0 | 0 | 1 | 1 |
 | `crates/orca-runtime/src/child_agent_tests.rs` | 0 | 0 | 1 | 1 |
@@ -829,7 +837,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `multiple_background_sessions_keep_outputs_separate` | delete: CMD-I-006 |
 | `drop_joins_supervisor_and_kills_process_tree` | other: stopping |
 | `drop_process_tree_fixture_accepts_available_native_windows_shells` | other: stopping |
-| `drop_leaves_workspace_service_running` | delete: CMD-E-015 |
+| `drop_leaves_workspace_service_running` | keep: CMD-U-002 (output, cursors and task archives) |
 | `explicit_pages_replay_after_eof_and_service_restart` | keep: CMD-U-002 (output, cursors and task archives) |
 | `live_offset_reads_cannot_write_or_advance_stdin_cursor` | delete: CMD-I-006 |
 | `recovered_running_output_is_interrupted_and_storage_tampering_is_safe` | keep: CMD-U-002 (output, cursors and task archives) |
@@ -839,7 +847,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `no_deadline_leaves_the_process_running_past_the_yield` | delete: CMD-E-004 |
 | `cursor_reads_are_per_caller_and_idempotent` | keep: CMD-U-002 (output, cursors and task archives) |
 | `terminal_state_is_not_reopened_by_late_output` | keep: CMD-U-003 (completion notice ordering and failures) |
-| `background_tasks_lists_commands_that_outlive_their_call` | delete: CMD-E-004 |
+| `background_tasks_lists_commands_that_outlive_their_call` | keep: CMD-U-002 (output, cursors and task archives) |
 | `read_terminal_output_pages_by_offset` | delete: CMD-I-006 |
 | `a_quiet_full_pipe_page_waits_for_the_yield` | keep: CMD-U-002 (output, cursors and task archives) |
 | `a_full_page_waits_for_exit_or_more_output_without_consuming_the_next_byte` | keep: CMD-U-002 (output, cursors and task archives) |
@@ -848,7 +856,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `every_status_label_reads_back_as_its_status` | keep: CMD-U-002 (output, cursors and task archives) |
 | `a_user_stop_queues_a_notice_for_the_model` | keep: CMD-U-003 (completion notice ordering and failures) |
 | `a_user_stop_of_an_ended_command_keeps_its_notice` | keep: CMD-U-003 (completion notice ordering and failures) |
-| `terminal_drawer_fixtures_run_in_cmd_exe` | delete: X |
+| `terminal_drawer_fixtures_run_in_cmd_exe` | other: stopping |
 | `a_listed_command_survives_an_output_read_error` | keep: CMD-U-003 (completion notice ordering and failures) |
 
 ### `crates/orca-runtime/src/tool_invocation.rs`
@@ -1227,7 +1235,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `access_debug_redacts_the_key` | other: permissions and safety |
 | `deepseek_http_errors_map_to_readable_messages` | delete: CMD-I-012 |
 | `deepseek_fetch_posts_url_and_returns_markdown` | delete: CMD-I-012 |
-| `deepseek_fetch_without_content_is_a_failure` | delete: CMD-I-012 |
+| `deepseek_fetch_without_content_is_a_failure` | keep: CMD-U-006 (search and the DeepSeek client) |
 | `deepseek_redirects_are_not_followed` | other: permissions and safety |
 | `deepseek_error_messages_never_echo_the_key` | other: permissions and safety |
 | `deepseek_network_errors_say_what_went_wrong` | keep: CMD-U-006 (search and the DeepSeek client) |
@@ -1237,7 +1245,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `ocr_upload_reads_into_one_buffer` | delete: X |
 | `ocr_posts_multipart_file_and_purpose` | delete: CMD-I-015 |
 | `ocr_file_names_cannot_break_out_of_their_header` | keep: CMD-U-006 (search and the DeepSeek client) |
-| `ocr_pages_keep_their_order_and_say_when_one_is_cut_short` | delete: CMD-I-015 |
+| `ocr_pages_keep_their_order_and_say_when_one_is_cut_short` | keep: CMD-U-006 (search and the DeepSeek client) |
 | `ocr_numbers_pages_by_their_index` | delete: CMD-I-015 |
 | `ocr_reports_a_bare_string_error` | delete: CMD-I-015 |
 | `ocr_reports_a_result_that_never_came` | delete: CMD-I-015 |
@@ -1332,7 +1340,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `child_output_is_bounded_at_ingress_with_exact_omission_counts` | other: files |
 | `bounded_line_reader_caps_newline_free_stdout` | other: conversations on disk |
 | `bounded_line_collector_error_still_drains_and_reaps` | other: conversations on disk |
-| `inherited_pipe_descendant_cannot_extend_wait_past_deadline` | delete: CMD-E-007 |
+| `inherited_pipe_descendant_cannot_extend_wait_past_deadline` | delete: CMD-U-004 (`process.rs::escaped_session_descendant_cannot_extend_wait_past_deadline`) |
 | `escaped_session_descendant_cannot_extend_wait_past_deadline` | keep: CMD-U-004 (shell selection and process I/O) |
 | `escaped_pipe_holder_helper` | keep: CMD-U-004 (shell selection and process I/O) |
 | `reader_io_failure_is_returned` | keep: CMD-U-004 (shell selection and process I/O) |
@@ -1348,7 +1356,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | Test | Disposition |
 |---|---|
 | `in_workspace_links_still_read` | other: files |
-| `read_document_reads_a_pdf_through_ocr` | delete: CMD-I-015 |
+| `read_document_reads_a_pdf_through_ocr` | keep: CMD-U-006 (search and the DeepSeek client) |
 | `read_document_says_when_pages_are_missing` | delete: CMD-I-015 |
 | `read_document_reports_the_pages_deepseek_bills` | other: usage and cost |
 | `a_cached_read_is_not_billed` | other: usage and cost |
@@ -1376,7 +1384,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 
 | Test | Disposition |
 |---|---|
-| `a_large_mcp_result_is_saved_and_pointed_to` | delete: CMD-E-022 |
+| `a_large_mcp_result_is_saved_and_pointed_to` | other: permissions and safety |
 | `a_storage_failure_keeps_the_original_result` | keep: CMD-U-008 (spill previews and storage failures) |
 | `read_file_reads_a_spill_file_with_offset_and_limit` | delete: CMD-E-023 |
 | `grep_searches_a_spill_file` | delete: CMD-E-023 |
@@ -1500,7 +1508,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `fallback_output_starts_with_note_and_applies_prompt_filter` | delete: CMD-I-012 |
 | `cancelled_local_fetch_is_not_retried` | other: stopping |
 | `cancelling_during_the_deepseek_retry_cancels_the_fetch` | other: stopping |
-| `unreadable_page_notes_a_failed_retry` | delete: CMD-I-012 |
+| `unreadable_page_notes_a_failed_retry` | keep: CMD-U-005 (page handling and URL rules) |
 | `both_failures_are_reported_together` | delete: CMD-I-012 |
 | `a_page_from_deepseek_is_one_billed_fetch` | other: usage and cost |
 | `a_direct_page_is_not_billed` | other: usage and cost |
@@ -1682,7 +1690,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `shell_session_kill_preserves_already_exited_terminal_with_buffered_output` | other: stopping |
 | `shell_session_reaps_task_stop_requests` | delete: CMD-E-013 |
 | `shell_session_read_returns_incremental_output_without_waiting_for_exit` | delete: CMD-I-006 |
-| `shell_session_list_returns_running_shell_snapshots` | delete: CMD-E-004 |
+| `shell_session_list_returns_running_shell_snapshots` | delete: protocols (`shell/list`, covered by `server_tests.rs::shell_list_does_not_reap_command_exec_owned_shells` and `session_server_contract.rs::server_mode_lists_runtime_shell_sessions`) |
 | `shell_session_updates_description_for_list_snapshots` | delete: X |
 | `shell_session_terminate_all_preserves_natural_completion` | other: stopping |
 | `shell_session_pty_exposes_terminal_to_child_process` | delete: CMD-E-011 |

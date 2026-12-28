@@ -440,7 +440,7 @@ mod tests {
     use std::fs;
 
     use orca_core::approval_types::ActionKind;
-    use orca_core::tool_types::{ToolName, ToolStatus};
+    use orca_core::tool_types::{ToolName, ToolResultKind, ToolStatus};
     use serde_json::json;
 
     use super::*;
@@ -506,6 +506,42 @@ mod tests {
         request.raw_arguments = Some(r#"{"path":"linked.txt","pattern":"linked text"}"#.into());
         let result = crate::grep::execute(&request, cwd.path(), 4096);
         assert_eq!(result.output.as_deref(), Some("linked.txt:1:linked text"));
+    }
+
+    #[test]
+    fn read_document_reads_a_pdf_through_ocr() {
+        let cwd = workspace_with("report.pdf", b"%PDF-1.4 fixture");
+        let fixture = crate::test_http::serve(vec![ocr_reply(json!([
+            {
+                "index": 0,
+                "text": "<｜ref｜>Revenue<｜/ref｜><｜box｜>[[52, 40, 948, 96]]<｜/box｜>\nup 12%\n",
+                "finish_reason": "stop",
+            },
+            {"index": 1, "text": "Outlook", "finish_reason": "length"},
+            {"index": 2, "text": "", "finish_reason": "stop"},
+        ]))]);
+        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
+
+        let result = execute_or_cancel(
+            &read_request("ocr", r#"{"path":"report.pdf"}"#),
+            cwd.path(),
+            64 * 1024,
+            Some(&access),
+            || false,
+        );
+
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        assert_eq!(result.kind, ToolResultKind::Success);
+        assert_eq!(
+            result.output.as_deref(),
+            Some(
+                "[Text recognized by DeepSeek OCR from report.pdf: 3 page(s)]\n\
+                 \n--- Page 1 ---\nRevenue\nup 12%\n\
+                 \n--- Page 2 ---\nOutlook\n[page 2 was cut short: DeepSeek OCR stopped at its output limit]\n\
+                 \n--- Page 3 ---\n[no text on this page]\n"
+            )
+        );
+        assert_eq!(fixture.requests().len(), 1);
     }
 
     #[test]
