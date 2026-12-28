@@ -137,36 +137,58 @@ impl WorktreeGuard {
 /// one that is a link (on Windows also a junction) is refused, so the
 /// folder is the repository's own.
 fn worktree_folder(repo_root: &Path) -> io::Result<PathBuf> {
+    worktree_folder_with(repo_root, |_| {})
+}
+
+/// [`worktree_folder`], with `before_create` run on a missing folder just
+/// before it is made.
+fn worktree_folder_with(repo_root: &Path, before_create: impl Fn(&Path)) -> io::Result<PathBuf> {
     let project = orca_core::project_dirs::project_state_dir(repo_root);
     let worktrees = project.join("worktrees");
     for folder in [&project, &worktrees] {
-        match fs::symlink_metadata(folder) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing to make a subagent worktree: {} is a link",
-                        folder.display()
-                    ),
-                ));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!(
-                        "refusing to make a subagent worktree: {} is not a folder",
-                        folder.display()
-                    ),
-                ));
-            }
-            Ok(_) => {}
+        if !existing_folder(folder)? {
+            before_create(folder);
             // `create_dir` makes the folder itself and does not follow a
             // link put in its place meanwhile.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(folder)?,
-            Err(error) => return Err(error),
+            match fs::create_dir(folder) {
+                Ok(()) => {}
+                // Another subagent's worktree made it meanwhile: it is taken
+                // only when it is a real folder.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if !existing_folder(folder)? {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(worktrees)
+}
+
+/// Whether `folder`, looked at without following a link, is a folder:
+/// `false` when nothing is there, refused when it is a link (on Windows
+/// also a junction) or not a folder.
+fn existing_folder(folder: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(folder) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to make a subagent worktree: {} is a link",
+                folder.display()
+            ),
+        )),
+        Ok(metadata) if !metadata.is_dir() => Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!(
+                "refusing to make a subagent worktree: {} is not a folder",
+                folder.display()
+            ),
+        )),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// The worktree at `path`, resolved, when it lies inside the repository at
@@ -559,6 +581,29 @@ mod tests {
             !other.path().join(".risso").exists(),
             "nothing is made in the repository the path leads to now"
         );
+    }
+
+    /// Another subagent's worktree can make the folder between the look and
+    /// the making: it is looked at again, and taken only when it is a real
+    /// folder, never a link.
+    #[test]
+    fn a_worktree_folder_made_meanwhile_is_taken_only_when_it_is_a_real_folder() {
+        let repo = tempfile::tempdir().unwrap();
+        let made = worktree_folder_with(repo.path(), |folder| {
+            fs::create_dir(folder).unwrap();
+        })
+        .expect("a folder made meanwhile is taken");
+        assert_eq!(made, repo.path().join(".risso/worktrees"));
+        assert!(fs::symlink_metadata(&made).unwrap().is_dir());
+
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let error = worktree_folder_with(repo.path(), |folder| {
+            crate::runtime_normal_tool::link_folder_for_test(folder, outside.path());
+        })
+        .expect_err("a link made meanwhile is refused");
+        assert!(error.to_string().contains("is a link"), "{error}");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     /// A `worktrees` folder swapped for a link after it was checked, before
