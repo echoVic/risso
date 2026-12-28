@@ -40,7 +40,12 @@ pub(crate) fn git_metadata_write_for_bash(
         .get("workdir")
         .and_then(serde_json::Value::as_str)
         .map(Path::new);
-    let cwd = crate::runtime_normal_tool::resolve_workdir(workspace, workdir).ok()?;
+    let cwd = crate::runtime_normal_tool::resolve_workdir(
+        workspace,
+        config.tools.workspace_read_root.as_deref(),
+        workdir,
+    )
+    .ok()?;
     if classify_git_command(command, &cwd) != GitCommandClass::WritesMetadata {
         return None;
     }

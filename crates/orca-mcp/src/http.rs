@@ -49,6 +49,44 @@ pub fn blocking_client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|error| build_error(&error))
 }
 
+/// The redirects a client may follow when its requests carry headers of
+/// their own, such as the key an MCP server is configured with: only those
+/// that stay on the origin (scheme, host and port) the request went to.
+/// reqwest keeps such headers when a redirect leads to another host; it
+/// removes only `Authorization` and cookies. Ten redirects at most, as
+/// reqwest's default allows.
+pub fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.origin() == attempt.url().origin());
+        if !same_origin {
+            attempt.stop()
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// [`client`] following only [`same_origin_redirects`].
+pub fn same_origin_client() -> Result<reqwest::Client, String> {
+    client_builder()
+        .redirect(same_origin_redirects())
+        .build()
+        .map_err(|error| build_error(&error))
+}
+
+/// [`blocking_client`] following only [`same_origin_redirects`].
+pub fn same_origin_blocking_client() -> Result<reqwest::blocking::Client, String> {
+    blocking_client_builder()
+        .redirect(same_origin_redirects())
+        .build()
+        .map_err(|error| build_error(&error))
+}
+
 /// Why a client could not be built, for a message to the user: reqwest's
 /// error with each cause after it, so the reason survives ("builder error:
 /// unexpected error: No CA certificates were loaded from the system"). On
@@ -87,6 +125,90 @@ fn install_crypto_provider() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpListener;
+
+    /// Answers one request on `listener` with `response` and returns the
+    /// request it read.
+    fn answer_once(listener: TcpListener, response: String) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).expect("read the request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        })
+    }
+
+    fn redirect_to(location: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    /// An MCP server's configured headers, a key among them, never follow a
+    /// redirect to another origin; a redirect on the same origin is
+    /// followed as before.
+    #[test]
+    fn mcp_clients_follow_redirects_only_on_the_same_origin() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let served = answer_once(
+            server,
+            redirect_to(&format!(
+                "http://{}/collect",
+                elsewhere.local_addr().unwrap()
+            )),
+        );
+
+        let response = same_origin_blocking_client()
+            .unwrap()
+            .get(format!("{origin}/mcp"))
+            .header("x-api-key", "configured-key")
+            .send()
+            .expect("the redirect is answered, not followed");
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert!(served.join().unwrap().contains("x-api-key: configured-key"));
+        assert!(
+            matches!(elsewhere.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "the other origin must not be contacted"
+        );
+
+        let same = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", same.local_addr().unwrap());
+        let next = format!("{origin}/next");
+        let served = std::thread::spawn(move || {
+            let first = answer_once(same.try_clone().unwrap(), redirect_to(&next));
+            first.join().unwrap();
+            answer_once(
+                same,
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string(),
+            )
+            .join()
+            .unwrap()
+        });
+        let response = same_origin_blocking_client()
+            .unwrap()
+            .get(format!("{origin}/mcp"))
+            .send()
+            .expect("followed");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(served.join().unwrap().starts_with("GET /next "));
+    }
 
     #[test]
     fn a_build_error_keeps_the_cause_reqwest_gives() {

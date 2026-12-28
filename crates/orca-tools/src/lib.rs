@@ -15,11 +15,13 @@ pub mod external;
 mod external_source;
 pub mod file_admission;
 pub mod git;
+pub mod git_guard;
 pub mod glob;
 pub mod grep;
 pub mod list_files;
 mod ocr_disk_cache;
 pub mod process;
+mod protected_metadata;
 pub mod read_document;
 pub mod read_file;
 pub mod registry;
@@ -39,6 +41,7 @@ mod workspace_read;
 mod workspace_write;
 pub mod write_file;
 
+pub use protected_metadata::ProtectedMetadata;
 pub use workspace_read::{
     open_relative_file, open_root as open_workspace_root, open_workspace_file, read_relative_link,
 };
@@ -498,23 +501,49 @@ pub(crate) fn resolve_workspace_read_path(
     resolve_workspace_path_inner(cwd, target, false)
 }
 
-/// The resolved workspace that a `write_file` or `edit` call in `cwd` checks
-/// its target against and writes below.
-pub(crate) fn workspace_write_root(cwd: &Path) -> Result<PathBuf, String> {
-    cwd.canonicalize()
-        .map_err(|error| format!("cannot resolve cwd: {error}"))
+/// The resolved workspace that a `write_file`, `edit` or `bash` call in `cwd`
+/// checks its target against and writes below; see
+/// [`require_pinned_workspace`].
+pub fn workspace_write_root(cwd: &Path, pinned: Option<&Path>) -> Result<PathBuf, String> {
+    let root = cwd
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve cwd: {error}"))?;
+    require_pinned_workspace(&root, pinned)?;
+    Ok(root)
+}
+
+/// Refuses `root`, the workspace a write call resolved now, unless it is
+/// `pinned`, the one the session accepted, when there is one: the workspace
+/// folder may have been moved and a link put in its place since.
+pub fn require_pinned_workspace(root: &Path, pinned: Option<&Path>) -> Result<(), String> {
+    match pinned {
+        Some(pinned) if pinned != root => Err(workspace_moved(pinned)),
+        _ => Ok(()),
+    }
+}
+
+/// What a call is told when the workspace folder no longer resolves to
+/// `pinned`, the path the session accepted.
+pub fn workspace_moved(pinned: &Path) -> String {
+    format!(
+        "workspace path changed while Risso was running: {}",
+        pinned.display()
+    )
 }
 
 /// The file a write to `path` lands on, after `path` passed
-/// [`resolve_workspace_write_path`]: `path` with each link followed, a link
-/// whose target does not exist yet included (writing through it creates that
-/// target), and the folders and file still missing added as written. It must
-/// be inside `root`, the resolved workspace: a link that leads out of it,
-/// as the file or as a folder above it, is refused.
+/// [`resolve_workspace_write_path`] in `cwd`: `path` with each link followed,
+/// a link whose target does not exist yet included (writing through it
+/// creates that target), and the folders and file still missing added as
+/// written. It must be inside `root`, the resolved workspace: a link that
+/// leads out of it, as the file or as a folder above it, is refused. So is a
+/// file in a folder `protected` keeps read-only, through a link too.
 pub(crate) fn admitted_write_target(
+    cwd: &Path,
     root: &Path,
     path: &Path,
     requested: &str,
+    protected: &ProtectedMetadata,
 ) -> Result<WriteTarget, String> {
     let escape = || format!("path escapes workspace via symlink: {requested}");
     let reached = match canonical_through_missing(path) {
@@ -524,14 +553,14 @@ pub(crate) fn admitted_write_target(
             return Err(format!("cannot resolve path {requested}: {error}"));
         }
     };
-    if reached.starts_with(root) {
-        Ok(WriteTarget {
-            root: root.to_path_buf(),
-            path: reached,
-        })
-    } else {
-        Err(escape())
+    if !reached.starts_with(root) {
+        return Err(escape());
     }
+    protected.check(cwd, root, path, &reached, requested)?;
+    Ok(WriteTarget {
+        root: root.to_path_buf(),
+        path: reached,
+    })
 }
 
 /// Why [`canonical_through_missing`] gave no path.
@@ -1002,6 +1031,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs `write_file`, `edit` and `apply_patch` in a workspace that
+    /// `replace` swapped for a way to a folder outside after the session
+    /// accepted it: each is refused, and nothing outside is written.
+    fn writes_refuse_a_replaced_workspace(replace: impl FnOnce(&Path, &Path)) {
+        let fixture = workspace_tempdir().unwrap();
+        let cwd = fixture.path().join("workspace");
+        let outside = fixture.path().join("outside");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("notes.txt"), "outside\n").unwrap();
+        let accepted = cwd.canonicalize().unwrap();
+        fs::rename(&cwd, fixture.path().join("moved")).unwrap();
+        replace(&cwd, &outside);
+        let registry = registry::tool_registry_for_session(None, &[], true, Default::default());
+        let context = ToolContext::new(&cwd).with_workspace_read_root(Some(&accepted));
+        let patch =
+            "*** Begin Patch\n*** Update File: notes.txt\n@@\n-outside\n+planted\n*** End Patch";
+        for (name, arguments) in [
+            (
+                "write_file",
+                serde_json::json!({"path": "notes.txt", "content": "planted\n"}),
+            ),
+            (
+                "write_file",
+                serde_json::json!({"path": "new.txt", "content": "planted\n"}),
+            ),
+            (
+                "edit",
+                serde_json::json!({"path": "notes.txt", "old_text": "outside", "new_text": "planted"}),
+            ),
+            ("apply_patch", serde_json::json!({ "input": patch })),
+        ] {
+            let request = ToolRequest {
+                id: name.into(),
+                name: ToolName::plain(name),
+                action: ActionKind::Write,
+                target: None,
+                raw_arguments: Some(arguments.to_string()),
+            };
+
+            let result = registry.execute(&request, &context);
+
+            assert!(
+                result.error.as_deref().is_some_and(
+                    |error| error.contains("workspace path changed while Risso was running")
+                ),
+                "{name}: {result:?}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(outside.join("notes.txt")).unwrap(),
+            "outside\n"
+        );
+        assert!(!outside.join("new.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_refuse_a_workspace_replaced_by_a_link() {
+        writes_refuse_a_replaced_workspace(|cwd, outside| {
+            std::os::unix::fs::symlink(outside, cwd).unwrap();
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_writes_refuse_a_workspace_replaced_by_a_junction() {
+        writes_refuse_a_replaced_workspace(|cwd, outside| junction(cwd, outside));
     }
 
     #[cfg(windows)]

@@ -408,7 +408,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         Ok(coordinator) => coordinator,
         Err(error) => {
             let mut message = continuation_error("failed to initialize async continuation", &error);
-            let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+            let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
             append_worktree_outcome(&mut message, worktree.as_ref());
             let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, message, None);
             return 1;
@@ -443,7 +443,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         Ok(prepared) => prepared,
         Err(error) => {
             let mut message = continuation_error("failed to load async continuation", &error);
-            let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+            let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
             append_worktree_outcome(&mut message, worktree.as_ref());
             let message = match coordinator.fail_unstarted_worker(
                 &agent_id,
@@ -460,7 +460,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         }
     };
     if let Err(error) = restore_worker_agent(&mut config, &request, &prepared) {
-        let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+        let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
         let mut error = error;
         append_worktree_outcome(&mut error, worktree.as_ref());
         let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, error, None);
@@ -473,7 +473,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         Ok(lease) => lease,
         Err(error) => {
             let mut message = continuation_error("failed to acquire async continuation", &error);
-            let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+            let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
             append_worktree_outcome(&mut message, worktree.as_ref());
             let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, message, None);
             return 1;
@@ -491,7 +491,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
             Err(error) => {
                 let mut message =
                     continuation_error("failed to construct async continuation start", &error);
-                let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+                let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
                 append_worktree_outcome(&mut message, worktree.as_ref());
                 let projection = commit_async_terminal(
                     &coordinator,
@@ -581,7 +581,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         batch_id: format!("async-{agent_id}"),
         batch_size: 1,
     }) {
-        let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+        let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
         let mut message = format!("failed to publish async subagent start: {error}");
         append_worktree_outcome(&mut message, worktree.as_ref());
         let _ = task_registry.fail_with_usage_and_lease(&task_lease, &agent_id, message, None);
@@ -608,6 +608,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
             emitter: Arc::clone(&activity),
         }),
     );
+    let worktree_repository = worktree.as_ref().map(|worktree| worktree.repo_root.clone());
     let child = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut child_runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
             cwd: &child_cwd,
@@ -632,6 +633,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
                     >,
             ),
             turn_id: Some(child_turn_id),
+            worktree_repository: worktree_repository.as_deref(),
             executor: child_executor,
         });
         crate::agent_child::run_child_agent(&config, &child_request, &mut child_runtime)
@@ -644,7 +646,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
                 "Async subagent worker panicked after execution started: {}. Inspect external state before retrying.",
                 panic_payload_message(payload)
             );
-            let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+            let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
             append_worktree_outcome(&mut message, worktree.as_ref());
             let projection = match commit_async_terminal(
                 &coordinator,
@@ -709,7 +711,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
                     .clone()
             })
         });
-    let worktree = finish_async_worker_worktree(worktree, owns_worktree);
+    let worktree = finish_async_worker_worktree(worktree, owns_worktree, &config);
     let usage = usage_totals_if_non_empty(child_cost_tracker.totals());
     if child.status == RunStatus::Success {
         let mut output = child
@@ -1253,7 +1255,7 @@ fn launch_admitted_async_subagent(
     }
     request.model = child_config.model.as_option();
     let launch_worktree =
-        match prepare_async_launch_worktree(source.as_ref(), request.isolation, cwd) {
+        match prepare_async_launch_worktree(source.as_ref(), request.isolation, cwd, config) {
             Ok(worktree) => worktree,
             Err(error) => {
                 let _ = task_registry.fail(&agent_id, error.clone());
@@ -1559,6 +1561,7 @@ fn prepare_async_launch_worktree(
     source: Option<&PreparedContinuation>,
     isolation: SubagentIsolation,
     parent_cwd: &Path,
+    config: &RunConfig,
 ) -> Result<AsyncLaunchWorktree, String> {
     if let Some(source) = source {
         let child_cwd = PathBuf::from(&source.compatibility.effective_cwd);
@@ -1595,7 +1598,7 @@ fn prepare_async_launch_worktree(
             fresh_guard: None,
         }),
         SubagentIsolation::Worktree => {
-            let guard = WorktreeGuard::create(parent_cwd)
+            let guard = WorktreeGuard::create(parent_cwd, config)
                 .map_err(|error| format!("failed to create subagent worktree: {error}"))?;
             let child_cwd = guard.path().to_path_buf();
             let worker = Some(AsyncSubagentWorktree {
@@ -1730,12 +1733,10 @@ fn spawn_async_subagent_worker(
         worker_args.extend(["--base-url".to_string(), base_url.to_string()]);
     }
     if let Some(worktree) = worktree {
-        worker_args.extend([
-            "--worktree-repo-root".to_string(),
-            worktree.repo_root.to_string_lossy().into_owned(),
-            "--worktree-path".to_string(),
-            worktree.path.to_string_lossy().into_owned(),
-        ]);
+        worker_args.extend(worktree_arguments(
+            worktree,
+            config.tools.workspace_git_dir.as_deref(),
+        ));
     }
     #[cfg(windows)]
     {
@@ -1872,6 +1873,32 @@ fn spawn_async_subagent_worker_via_runner(
     Ok((child, process_job))
 }
 
+/// The worker's arguments that hand it its worktree: the repository and the
+/// worktree, and the repository folder the parent accepted with its
+/// workspace (`accepted_git_dir`), so that the worker's cleanup checks the
+/// repository as the parent's would. They travel on the worker's command
+/// line, which Risso sets when it starts the worker (on Windows through the
+/// runner's input pipe), where the session's sandboxed commands cannot
+/// change them.
+fn worktree_arguments(
+    worktree: &AsyncSubagentWorktree,
+    accepted_git_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut arguments = vec![
+        "--worktree-repo-root".to_string(),
+        worktree.repo_root.to_string_lossy().into_owned(),
+        "--worktree-path".to_string(),
+        worktree.path.to_string_lossy().into_owned(),
+    ];
+    if let Some(accepted) = accepted_git_dir {
+        arguments.extend([
+            "--worktree-accepted-git-dir".to_string(),
+            accepted.to_string_lossy().into_owned(),
+        ]);
+    }
+    arguments
+}
+
 #[cfg(not(windows))]
 fn prepare_async_subagent_worker_command(command: &mut ProcessCommand, agent_id: &str) {
     orca_tools::process::prepare_non_interactive_command(command);
@@ -1914,15 +1941,25 @@ pub(crate) fn usage_totals_if_non_empty(usage: UsageTotals) -> Option<UsageTotal
 fn finish_async_worker_worktree(
     worktree: Option<AsyncSubagentWorktree>,
     owns_worktree: bool,
+    config: &RunConfig,
 ) -> Option<crate::worktree::WorktreeOutcome> {
-    worktree.and_then(|worktree| {
+    worktree.map(|worktree| {
         if owns_worktree {
-            WorktreeGuard::finish_existing(worktree.repo_root, worktree.path).ok()
+            // A cleanup that is refused or fails keeps the worktree; it is
+            // reported as kept, with why, not left out.
+            let path = worktree.path.clone();
+            WorktreeGuard::finish_existing(worktree.repo_root, worktree.path, config)
+                .unwrap_or_else(|error| crate::worktree::WorktreeOutcome {
+                    path,
+                    preserved: true,
+                    kept_because: Some(error.to_string()),
+                })
         } else {
-            Some(crate::worktree::WorktreeOutcome {
+            crate::worktree::WorktreeOutcome {
                 path: worktree.path,
                 preserved: true,
-            })
+                kept_because: None,
+            }
         }
     })
 }
@@ -2925,6 +2962,88 @@ mod tests {
         worker.join().unwrap();
     }
 
+    /// A detached worker's worktree whose removal is refused is reported
+    /// as kept, with why, where its outcome is shown, instead of being left
+    /// out of the completion.
+    #[test]
+    fn a_refused_detached_cleanup_is_reported_as_preserved_with_its_reason() {
+        let _home = crate::history::isolated_test_orca_home();
+        let repo = tempfile::tempdir().expect("repo");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {}", args.join(" "));
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        let path = repo.path().join("worktree");
+        git(&["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+        // A sandboxed session that accepted no repository: the repository,
+        // in a folder its commands can write, is refused.
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.approval_mode = ApprovalMode::AutoEdit;
+
+        let outcome = finish_async_worker_worktree(
+            Some(AsyncSubagentWorktree {
+                repo_root: repo.path().to_path_buf(),
+                path: path.clone(),
+            }),
+            true,
+            &config,
+        )
+        .expect("the outcome is reported");
+
+        assert!(outcome.preserved);
+        let why = outcome.kept_because.clone().unwrap_or_default();
+        assert!(
+            why.contains("refusing to run git outside the sandbox"),
+            "{why}"
+        );
+        let mut shown = String::new();
+        crate::runtime_subagent_call::append_worktree_outcome(&mut shown, Some(&outcome));
+        assert!(shown.contains("Worktree preserved"), "{shown}");
+        assert!(shown.contains(&why), "{shown}");
+        assert!(path.exists());
+    }
+
+    /// The worker gets the repository folder the parent accepted with its
+    /// worktree, and none without one.
+    #[test]
+    fn the_worker_is_handed_the_accepted_repository_with_its_worktree() {
+        let worktree = AsyncSubagentWorktree {
+            repo_root: PathBuf::from("/work/repo"),
+            path: PathBuf::from("/work/repo/.risso/worktrees/subagent-1"),
+        };
+
+        assert_eq!(
+            worktree_arguments(&worktree, Some(Path::new("/work/repo/.git"))),
+            [
+                "--worktree-repo-root",
+                "/work/repo",
+                "--worktree-path",
+                "/work/repo/.risso/worktrees/subagent-1",
+                "--worktree-accepted-git-dir",
+                "/work/repo/.git",
+            ]
+        );
+        assert_eq!(worktree_arguments(&worktree, None).len(), 4);
+    }
+
     #[test]
     fn inherited_async_worktree_is_preserved() {
         let outcome = finish_async_worker_worktree(
@@ -2933,6 +3052,7 @@ mod tests {
                 path: PathBuf::from("/missing/inherited-worktree"),
             }),
             false,
+            &RunConfig::default(),
         )
         .expect("worktree outcome");
 

@@ -103,6 +103,19 @@ pub(crate) fn execute_runtime_normal_tool(
             };
         }
         ToolName::Bash => return execute_bash(invocation, context),
+        ToolName::GitStatus => {
+            return crate::git_status_tool::execute(
+                &invocation.request,
+                &invocation.config,
+                &invocation.cwd,
+                // As much as any tool result may hold, as the tool context
+                // gives other tools.
+                orca_tools::ToolContext::new(&invocation.cwd)
+                    .with_output_truncation(invocation.output_truncation)
+                    .max_output_bytes(),
+                || context.cancel.is_cancelled(),
+            );
+        }
         ToolName::TaskReadOutput => {
             return with_what_the_children_read(invocation, read_task_output(invocation));
         }
@@ -114,8 +127,19 @@ pub(crate) fn execute_runtime_normal_tool(
     }
 
     let cancelled = || context.cancel.is_cancelled();
+    // The write tools keep `.git`, `.agents` and `.codex` read-only where the
+    // session's commands run in the sandbox; only they need the decision.
+    let protected_metadata = match invocation.request.name {
+        ToolName::WriteFile | ToolName::Edit => crate::server::protected_metadata_for_writes(
+            &invocation.config,
+            &invocation.cwd,
+            context.permission_overlay.metadata_writable_directories(),
+        ),
+        _ => orca_tools::ProtectedMetadata::default(),
+    };
     let ctx = orca_tools::ToolContext::new(&invocation.cwd)
         .with_workspace_read_root(invocation.config.tools.workspace_read_root.as_deref())
+        .with_protected_metadata(protected_metadata)
         .with_output_truncation(invocation.output_truncation)
         .with_shell_timeout(Some(Duration::from_secs(
             invocation.effective_shell_timeout_secs(),
@@ -172,7 +196,15 @@ fn execute_bash(
     if command.is_empty() {
         return ToolResult::invalid_input(&invocation.request, "command must not be empty");
     }
-    let cwd = match resolve_workdir(&invocation.cwd, args.workdir.as_deref()) {
+    // A command runs only in the workspace the session accepted; the folder
+    // at its path may have been replaced since.
+    let pinned = invocation.config.tools.workspace_read_root.as_deref();
+    if pinned.is_some()
+        && let Err(error) = orca_tools::workspace_write_root(&invocation.cwd, pinned)
+    {
+        return ToolResult::failed_before_start(&invocation.request, error, None);
+    }
+    let cwd = match resolve_workdir(&invocation.cwd, pinned, args.workdir.as_deref()) {
         Ok(cwd) => cwd,
         Err(error) => return ToolResult::invalid_input(&invocation.request, error),
     };
@@ -992,13 +1024,26 @@ fn parse_arguments<T: for<'de> Deserialize<'de>>(
     serde_json::from_str(raw).map_err(|error| format!("invalid {tool_name} arguments: {error}"))
 }
 
-pub(crate) fn resolve_workdir(base: &Path, workdir: Option<&Path>) -> Result<PathBuf, String> {
-    let cwd = match workdir {
-        Some(workdir) if workdir.is_absolute() => workdir.to_path_buf(),
-        Some(workdir) => base.join(workdir),
+/// The folder a command of the session in `base` runs in: `workdir`, relative
+/// to the workspace when it is not absolute, or the workspace itself. With
+/// `pinned`, the resolved workspace the session accepted, `base` must still
+/// resolve to it, and the folder is found from it: the workspace folder may
+/// have been moved and a link put in its place since.
+pub(crate) fn resolve_workdir(
+    base: &Path,
+    pinned: Option<&Path>,
+    workdir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let root = match pinned {
+        Some(_) => orca_tools::workspace_write_root(base, pinned)?,
         None => base.to_path_buf(),
     };
-    let identity = orca_core::workspace_identity::WorkspaceIdentity::new(base)
+    let cwd = match workdir {
+        Some(workdir) if workdir.is_absolute() => workdir.to_path_buf(),
+        Some(workdir) => root.join(workdir),
+        None => root.clone(),
+    };
+    let identity = orca_core::workspace_identity::WorkspaceIdentity::new(&root)
         .map_err(|error| format!("invalid workspace root: {error:?}"))?;
     identity.resolve_cwd(&cwd).map_err(|error| match error {
         orca_core::workspace_identity::WorkspacePathError::OutsideWorkspace => {
@@ -1170,6 +1215,403 @@ pub(crate) fn execute_runtime_normal_tool_for_test(
     execute_runtime_normal_tool(&request_invocation, &mut context)
 }
 
+/// Runs `command` with the bash tool in `cwd`, in `workdir` below it when
+/// given, for a session with `config`, through a real terminal service whose
+/// tasks live in `tasks`. The command runs without a sandbox, so only the
+/// tool's own checks can stop it.
+#[cfg(test)]
+pub(crate) fn run_bash_for_test(
+    config: RunConfig,
+    cwd: &Path,
+    command: &str,
+    workdir: Option<&str>,
+    tasks: &Path,
+) -> ToolResult {
+    let registry = crate::tasks::TaskRegistry::new_persistent(
+        format!("bash-test-{}", uuid::Uuid::new_v4()),
+        tasks.to_path_buf(),
+    )
+    .expect("isolated task registry");
+    let mut invocation = crate::runtime_tool_call::tests::normal_invocation(
+        "bash-test",
+        orca_core::tool_types::InterruptSemantics::WaitForTerminal,
+    );
+    invocation.config = config;
+    invocation.config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+    invocation.config.execution_profile = orca_core::capability::ExecutionProfile::TrustedHost;
+    invocation.cwd = cwd.to_path_buf();
+    invocation.task_registry = Some(registry.clone());
+    invocation.terminal_service = Some(std::sync::Arc::new(
+        crate::terminal_service::TerminalService::new(registry),
+    ));
+    let mut arguments = serde_json::json!({ "command": command });
+    if let Some(workdir) = workdir {
+        arguments["workdir"] = workdir.into();
+    }
+    let request = orca_core::tool_types::ToolRequest {
+        id: "bash-test".to_string(),
+        name: ToolName::Bash,
+        action: orca_core::approval_types::ActionKind::Shell,
+        target: None,
+        raw_arguments: Some(arguments.to_string()),
+    };
+    execute_runtime_normal_tool_for_test(&invocation, &request)
+}
+
+/// Puts a link to the folder `target` at `link`: a symbolic link on Unix, a
+/// junction, which any user can make, on Windows.
+#[cfg(test)]
+pub(crate) fn link_folder_for_test(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("link the folder");
+    #[cfg(windows)]
+    {
+        // cmd takes a `/` in a path for the start of a switch, so both
+        // paths go to mklink with `\` only and without a `\\?\` prefix.
+        let native = |path: &Path| -> PathBuf {
+            let path: PathBuf = path.components().collect();
+            path.to_str()
+                .and_then(|text| orca_platform::fs::ordinary_windows_path(text).ok())
+                .map(|text| PathBuf::from(text.as_ref()))
+                .unwrap_or(path)
+        };
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/S", "/C", "mklink", "/J"])
+            .arg(native(link))
+            .arg(native(target))
+            .output()
+            .expect("run mklink");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// A command starts only in the workspace the session accepted. The folder
+/// at the workspace path can be moved, and a link to another folder put in
+/// its place, while Risso runs; a command then must not run there.
+#[cfg(test)]
+pub(crate) mod pinned_workspace_tests {
+    use std::path::PathBuf;
+
+    use orca_core::config::RunConfig;
+    use orca_core::tool_types::{ToolResult, ToolStatus};
+
+    use super::{link_folder_for_test, run_bash_for_test};
+
+    pub(crate) const MOVED: &str = "workspace path changed while Risso was running";
+
+    /// A resolved folder with an empty `workspace` folder in it, and a
+    /// session config that accepted that workspace.
+    pub(crate) fn accepted_workspace() -> (tempfile::TempDir, PathBuf, RunConfig) {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().canonicalize().unwrap().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        crate::command::config::accept_workspace(&mut config, &workspace).unwrap();
+        config.cwd = Some(workspace.clone());
+        (fixture, workspace, config)
+    }
+
+    /// Creates `file` with `echo`, which every shell the bash tool can run
+    /// understands.
+    fn create(file: &str) -> String {
+        format!("echo made > {file}")
+    }
+
+    fn assert_completed(result: &ToolResult) {
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+    }
+
+    #[test]
+    fn a_command_is_refused_when_the_workspace_was_replaced_by_a_link() {
+        let (fixture, workspace, config) = accepted_workspace();
+        let outside = workspace.with_file_name("outside");
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::rename(&workspace, workspace.with_file_name("moved")).unwrap();
+        link_folder_for_test(&workspace, &outside);
+        let tasks = fixture.path().join("tasks");
+
+        for workdir in [None, Some("sub")] {
+            let result = run_bash_for_test(
+                config.clone(),
+                &workspace,
+                &create("planted.txt"),
+                workdir,
+                &tasks,
+            );
+
+            assert_eq!(result.status, ToolStatus::Failed, "{workdir:?}: {result:?}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(MOVED)),
+                "{workdir:?}: {result:?}"
+            );
+        }
+        assert!(!outside.join("planted.txt").exists());
+        assert!(!outside.join("sub/planted.txt").exists());
+    }
+
+    #[test]
+    fn a_command_runs_in_the_accepted_workspace_and_its_folders() {
+        let (fixture, workspace, config) = accepted_workspace();
+        std::fs::create_dir(workspace.join("sub")).unwrap();
+        let tasks = fixture.path().join("tasks");
+
+        assert_completed(&run_bash_for_test(
+            config.clone(),
+            &workspace,
+            &create("top.txt"),
+            None,
+            &tasks,
+        ));
+        assert_completed(&run_bash_for_test(
+            config,
+            &workspace,
+            &create("nested.txt"),
+            Some("sub"),
+            &tasks,
+        ));
+
+        assert!(workspace.join("top.txt").exists());
+        assert!(workspace.join("sub/nested.txt").exists());
+    }
+
+    /// `git_status` takes the runtime's way, which checks the workspace and
+    /// runs git in the session's sandbox.
+    #[test]
+    fn git_status_is_refused_when_the_workspace_was_replaced_by_a_link() {
+        let (_fixture, workspace, config) = accepted_workspace();
+        let outside = workspace.with_file_name("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::rename(&workspace, workspace.with_file_name("moved")).unwrap();
+        link_folder_for_test(&workspace, &outside);
+        let mut invocation = crate::runtime_tool_call::tests::normal_invocation(
+            "git-status",
+            orca_core::tool_types::InterruptSemantics::WaitForTerminal,
+        );
+        invocation.config = config;
+        invocation.cwd = workspace.clone();
+        let request = orca_core::tool_types::ToolRequest {
+            id: "git-status".to_string(),
+            name: orca_core::tool_types::ToolName::GitStatus,
+            action: orca_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+
+        let result = super::execute_runtime_normal_tool_for_test(&invocation, &request);
+
+        assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(MOVED)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_child_agent_runs_commands_in_its_own_workspace() {
+        let (fixture, workspace, parent) = accepted_workspace();
+        let other = workspace.with_file_name("other");
+        std::fs::create_dir(&other).unwrap();
+        let tasks = fixture.path().join("tasks");
+
+        // In the parent's folder the child keeps the parent's workspace.
+        let mut child = parent.clone();
+        crate::command::config::inherit_workspace(&mut child, &parent, &workspace).unwrap();
+        assert_eq!(
+            child.tools.workspace_read_root,
+            parent.tools.workspace_read_root
+        );
+        assert_completed(&run_bash_for_test(
+            child,
+            &workspace,
+            &create("child.txt"),
+            None,
+            &tasks,
+        ));
+        // In another folder, a worktree for instance, it accepts that one.
+        let mut child = parent.clone();
+        crate::command::config::inherit_workspace(&mut child, &parent, &other).unwrap();
+        assert_eq!(
+            child.tools.workspace_read_root.as_deref(),
+            Some(other.as_path())
+        );
+        assert_completed(&run_bash_for_test(
+            child,
+            &other,
+            &create("child.txt"),
+            None,
+            &tasks,
+        ));
+
+        assert!(workspace.join("child.txt").exists());
+        assert!(other.join("child.txt").exists());
+    }
+}
+
+/// `write_file` and `edit` keep `.git`, `.agents` and `.codex` read-only
+/// where the session's commands run in the sandbox, which keeps them
+/// read-only, and write them where commands run without it.
+#[cfg(test)]
+mod protected_metadata_tests {
+    use std::path::{Path, PathBuf};
+
+    use orca_core::approval_types::{ActionKind, ApprovalMode};
+    use orca_core::capability::ExecutionProfile;
+    use orca_core::config::RunConfig;
+    use orca_core::tool_types::{
+        InterruptSemantics, ToolName, ToolRequest, ToolResult, ToolStatus,
+    };
+
+    use crate::protocol::{RequestFileSystemPermissions, RequestPermissionProfile};
+    use crate::runtime_permission::TurnPermissionOverlay;
+
+    /// A session in `mode` whose accepted workspace has `.git/config`,
+    /// `.agents/x` and `notes.txt`, each holding `original`.
+    fn session(mode: ApprovalMode) -> (tempfile::TempDir, PathBuf, RunConfig) {
+        let (fixture, workspace, mut config) = super::pinned_workspace_tests::accepted_workspace();
+        for file in [".git/config", ".agents/x", "notes.txt"] {
+            let path = workspace.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "original\n").unwrap();
+        }
+        config.approval_mode = mode;
+        config.execution_profile = ExecutionProfile::for_approval_mode(mode);
+        (fixture, workspace, config)
+    }
+
+    fn call(
+        config: &RunConfig,
+        workspace: &Path,
+        overlay: &TurnPermissionOverlay,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> ToolResult {
+        let mut invocation = crate::runtime_tool_call::tests::normal_invocation(
+            "write",
+            InterruptSemantics::WaitForTerminal,
+        );
+        invocation.config = config.clone();
+        invocation.cwd = workspace.to_path_buf();
+        invocation.permission_overlay = overlay.clone();
+        let request = ToolRequest {
+            id: "write".into(),
+            name: ToolName::plain(name),
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        };
+        super::execute_runtime_normal_tool_for_test(&invocation, &request)
+    }
+
+    fn write_file(path: &str) -> serde_json::Value {
+        serde_json::json!({"path": path, "content": "planted\n"})
+    }
+
+    fn edit(path: &str) -> serde_json::Value {
+        serde_json::json!({"path": path, "old_text": "original", "new_text": "planted"})
+    }
+
+    fn assert_refused(result: &ToolResult, folder: &str) {
+        assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+        assert!(
+            result.error.as_deref().is_some_and(
+                |error| error.contains(&format!("path is inside protected folder {folder}"))
+            ),
+            "{result:?}"
+        );
+    }
+
+    fn read(workspace: &Path, file: &str) -> String {
+        std::fs::read_to_string(workspace.join(file)).unwrap()
+    }
+
+    #[test]
+    fn protected_folders_stay_read_only_where_commands_run_in_the_sandbox() {
+        let _home = crate::history::isolated_test_orca_home();
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::Plan,
+        ] {
+            let (_fixture, workspace, config) = session(mode);
+            let overlay = TurnPermissionOverlay::default();
+
+            for (name, arguments, folder) in [
+                ("write_file", write_file(".git/config"), ".git"),
+                ("edit", edit(".git/config"), ".git"),
+                ("write_file", write_file(".git/hooks/pre-commit"), ".git"),
+                ("edit", edit(".agents/x"), ".agents"),
+            ] {
+                let result = call(&config, &workspace, &overlay, name, arguments);
+
+                assert_refused(&result, folder);
+            }
+            assert_eq!(read(&workspace, ".git/config"), "original\n", "{mode:?}");
+            assert_eq!(read(&workspace, ".agents/x"), "original\n", "{mode:?}");
+            assert!(
+                !workspace.join(".git/hooks/pre-commit").exists(),
+                "{mode:?}"
+            );
+            let ordinary = call(&config, &workspace, &overlay, "edit", edit("notes.txt"));
+            assert_eq!(
+                ordinary.status,
+                ToolStatus::Completed,
+                "{mode:?}: {ordinary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_folders_are_written_where_commands_run_without_the_sandbox() {
+        let (_fixture, workspace, config) = session(ApprovalMode::FullAuto);
+        let overlay = TurnPermissionOverlay::default();
+
+        for (name, arguments) in [
+            ("write_file", write_file(".git/hooks/pre-commit")),
+            ("edit", edit(".git/config")),
+        ] {
+            let result = call(&config, &workspace, &overlay, name, arguments);
+
+            assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        }
+        assert_eq!(read(&workspace, ".git/config"), "planted\n");
+        assert_eq!(read(&workspace, ".git/hooks/pre-commit"), "planted\n");
+    }
+
+    /// The grant `request_permissions` gives commands for the turn opens the
+    /// folder for the write tools too; the other folders stay closed.
+    #[test]
+    fn a_turn_grant_opens_a_protected_folder_for_the_write_tools() {
+        let _home = crate::history::isolated_test_orca_home();
+        let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit);
+        let mut overlay = TurnPermissionOverlay::default();
+        overlay.merge_permissions(&RequestPermissionProfile {
+            file_system: Some(RequestFileSystemPermissions {
+                write: Some(vec![workspace.join(".agents")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let granted = call(&config, &workspace, &overlay, "edit", edit(".agents/x"));
+        let refused = call(&config, &workspace, &overlay, "edit", edit(".git/config"));
+
+        assert_eq!(granted.status, ToolStatus::Completed, "{granted:?}");
+        assert_eq!(read(&workspace, ".agents/x"), "planted\n");
+        assert_refused(&refused, ".git");
+        assert_eq!(read(&workspace, ".git/config"), "original\n");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BashArgs, TaskWaitArgs, resolve_workdir, terminal_output_result};
@@ -1326,7 +1768,7 @@ mod tests {
         std::fs::create_dir_all(&base).expect("base");
         std::fs::create_dir_all(&outside).expect("outside");
 
-        let result = resolve_workdir(&base, Some(&outside));
+        let result = resolve_workdir(&base, None, Some(&outside));
 
         assert!(result.is_err(), "outside workdir must be rejected");
     }

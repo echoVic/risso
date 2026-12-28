@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -259,6 +259,34 @@ impl RuntimePermissionRequestHandler for AllowRequestedPermissions {
     }
 }
 
+/// The protected folders (`.git`, `.agents`, `.codex`) a
+/// `request_permissions` approval opened for writing in this process, in any
+/// turn. An approval holds for one turn, but what a command wrote in such a
+/// folder meanwhile stays, so git that Risso runs outside the sandbox keeps
+/// away from a repository whose git folder is among them for as long as the
+/// process runs (see [`crate::server::git_trust_for_cwd`]).
+static METADATA_OPENED_BY_APPROVALS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Records that an approval opened `folder` for writing.
+fn note_metadata_opened(folder: &Path) {
+    let mut opened = METADATA_OPENED_BY_APPROVALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !opened.iter().any(|known| known == folder) {
+        opened.push(folder.to_path_buf());
+    }
+}
+
+/// The protected folders a `request_permissions` approval opened for writing
+/// in this process so far.
+pub(crate) fn metadata_opened_by_approvals() -> Vec<PathBuf> {
+    METADATA_OPENED_BY_APPROVALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TurnPermissionOverlay {
     additional_working_directories: Vec<PathBuf>,
@@ -381,6 +409,7 @@ impl TurnPermissionOverlay {
             }
         }
         for root in &other.metadata_writable_directories {
+            note_metadata_opened(root);
             if !self.metadata_writable_directories.contains(root) {
                 self.metadata_writable_directories.push(root.clone());
             }
@@ -428,6 +457,7 @@ impl TurnPermissionOverlay {
             }
         }
         for root in &delta.metadata_writable_directories {
+            note_metadata_opened(root);
             if !self.metadata_writable_directories.contains(root) {
                 self.metadata_writable_directories.push(root.clone());
             }
@@ -473,10 +503,11 @@ impl TurnPermissionOverlay {
                     continue;
                 }
                 if orca_tools::sandbox::is_protected_metadata_root(root) {
-                    if orca_tools::sandbox::is_safe_metadata_writable_root(root)
-                        && !self.metadata_writable_directories.contains(root)
-                    {
-                        self.metadata_writable_directories.push(root.clone());
+                    if orca_tools::sandbox::is_safe_metadata_writable_root(root) {
+                        note_metadata_opened(root);
+                        if !self.metadata_writable_directories.contains(root) {
+                            self.metadata_writable_directories.push(root.clone());
+                        }
                     }
                 } else if !self.additional_working_directories.contains(root) {
                     self.additional_working_directories.push(root.clone());

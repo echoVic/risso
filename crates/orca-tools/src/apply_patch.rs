@@ -17,7 +17,7 @@ use crate::file_admission::{
     MAX_DIFF_OUTPUT_BYTES, MAX_EDIT_FILE_BYTES, build_file_change_preview_with_headers,
     read_utf8_reader_with_limit,
 };
-use crate::resolve_workspace_write_path;
+use crate::{ProtectedMetadata, resolve_workspace_write_path};
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_OPERATIONS: usize = 100;
@@ -215,17 +215,20 @@ pub(crate) struct PlannedOp {
 
 #[cfg(test)]
 fn preflight(patch: &Patch, cwd: &Path) -> Result<PreparedPatch, PatchError> {
-    preflight_or_cancel(patch, cwd, &|| false)
+    preflight_or_cancel(patch, cwd, None, &ProtectedMetadata::default(), &|| false)
 }
 
 fn preflight_or_cancel(
     patch: &Patch,
     cwd: &Path,
+    workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<PreparedPatch, PatchError> {
     let root = cwd
         .canonicalize()
         .map_err(|error| PatchError(format!("cannot resolve workspace: {error}")))?;
+    crate::require_pinned_workspace(&root, workspace).map_err(PatchError)?;
     let root_identity = VerifiedDirectory::open(&root)
         .and_then(|directory| directory.identity())
         .map_err(|error| PatchError(format!("cannot verify workspace: {error}")))?;
@@ -248,9 +251,10 @@ fn preflight_or_cancel(
                 return Err("patch cancelled".into());
             }
             let removes_source = matches!(op, PatchOp::Delete { .. }) || destination.is_some();
-            let mut target = resolve_target(cwd, &root, path, removes_source, &mut seen)?;
+            let mut target =
+                resolve_target(cwd, &root, path, removes_source, &mut seen, protected)?;
             let move_to = destination
-                .map(|dest| resolve_target(cwd, &root, dest, false, &mut seen))
+                .map(|dest| resolve_target(cwd, &root, dest, false, &mut seen, protected))
                 .transpose()?;
             if let Some(dest) = &move_to {
                 require_missing(dest)?;
@@ -319,12 +323,16 @@ fn preflight_or_cancel(
     })
 }
 
+/// Where an operation on `label` reads and writes: inside the workspace and,
+/// whether it writes, deletes or moves the file, outside the folders
+/// `protected` keeps read-only, through a link too.
 fn resolve_target(
     cwd: &Path,
     root: &Path,
     label: &str,
     removes_source: bool,
     seen: &mut HashSet<PathBuf>,
+    protected: &ProtectedMetadata,
 ) -> Result<PlannedTarget, String> {
     #[cfg(windows)]
     {
@@ -376,6 +384,7 @@ fn resolve_target(
             Err(error) => return Err(format!("cannot resolve {label}: {error}")),
         }
     };
+    protected.check(cwd, root, &path, &canonical, label)?;
     let verified = VerifiedDirectory::open(&directory).map_err(|error| error.to_string())?;
     let case_insensitive = verified.ignores_case(&directory);
     let key = path_key(&canonical, case_insensitive);
@@ -762,7 +771,32 @@ pub fn prepare(
     cwd: &Path,
     should_cancel: impl Fn() -> bool,
 ) -> Result<PreparedPatch, PatchError> {
-    preflight_or_cancel(&parse_request(request)?, cwd, &should_cancel)
+    prepare_in_workspace(
+        request,
+        cwd,
+        None,
+        &ProtectedMetadata::default(),
+        should_cancel,
+    )
+}
+
+/// [`prepare`] in a session that accepted `workspace`, the resolved workspace
+/// the patch is anchored at, keeping the folders `protected` names
+/// read-only.
+pub fn prepare_in_workspace(
+    request: &ToolRequest,
+    cwd: &Path,
+    workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
+    should_cancel: impl Fn() -> bool,
+) -> Result<PreparedPatch, PatchError> {
+    preflight_or_cancel(
+        &parse_request(request)?,
+        cwd,
+        workspace,
+        protected,
+        &should_cancel,
+    )
 }
 
 impl PreparedPatch {
@@ -833,9 +867,11 @@ impl PreparedPatch {
 pub(crate) fn execute(
     request: &ToolRequest,
     cwd: &Path,
+    workspace: Option<&Path>,
+    protected: &ProtectedMetadata,
     should_cancel: impl Fn() -> bool,
 ) -> ToolResult {
-    match prepare(request, cwd, &should_cancel) {
+    match prepare_in_workspace(request, cwd, workspace, protected, &should_cancel) {
         Ok(plan) => plan.commit(request, &should_cancel),
         Err(error) => ToolResult::failed(request, format!("patch preflight failed: {error}"), None),
     }
@@ -1583,6 +1619,8 @@ mod tests {
             let result = execute(
                 &request(&format!("*** Add File: {target}\n+x")),
                 dir.path(),
+                None,
+                &ProtectedMetadata::default(),
                 || false,
             );
             assert_eq!(
@@ -1658,7 +1696,13 @@ mod tests {
         fs::write(&original, "old\n").unwrap();
         fs::hard_link(&original, dir.path().join("a")).unwrap();
         for body in ["*** Update File: a\n@@\n-old\n+new", "*** Delete File: a"] {
-            let result = execute(&request(body), dir.path(), || false);
+            let result = execute(
+                &request(body),
+                dir.path(),
+                None,
+                &ProtectedMetadata::default(),
+                || false,
+            );
             assert!(
                 result
                     .error
@@ -1676,6 +1720,8 @@ mod tests {
         let result = execute(
             &request("*** Add File: café.txt\n+hi\n*** Add File: cafe\u{301}.txt\n+bye"),
             dir.path(),
+            None,
+            &ProtectedMetadata::default(),
             || false,
         );
         assert!(
@@ -1707,6 +1753,8 @@ mod tests {
         let result = execute(
             &request(&format!("*** Add File: fresh/{}\n+x", "a".repeat(256))),
             dir.path(),
+            None,
+            &ProtectedMetadata::default(),
             || false,
         );
         assert_eq!(result.status, orca_core::tool_types::ToolStatus::Failed);
@@ -1727,6 +1775,8 @@ mod tests {
         let result = execute(
             &request("*** Update File: a\n@@\n-x\n+\n*** End of File"),
             dir.path(),
+            None,
+            &ProtectedMetadata::default(),
             || false,
         );
         assert_eq!(result.status, orca_core::tool_types::ToolStatus::Completed);
@@ -1740,6 +1790,8 @@ mod tests {
         let result = execute(
             &request("*** Update File: a\n@@\n context"),
             dir.path(),
+            None,
+            &ProtectedMetadata::default(),
             || false,
         );
         assert!(
@@ -1778,7 +1830,13 @@ mod tests {
                 .join("\n"),
         );
         for (req, message) in [(oversized, "1 MiB"), (too_many, "100 operations")] {
-            let result = execute(&req, dir.path(), || false);
+            let result = execute(
+                &req,
+                dir.path(),
+                None,
+                &ProtectedMetadata::default(),
+                || false,
+            );
             assert!(result.error.as_deref().unwrap().contains(message));
             assert_eq!(dir.path().read_dir().unwrap().count(), 0);
         }
@@ -1793,7 +1851,13 @@ mod tests {
             fs::write(dir.path().join(file), &text).unwrap();
             body.push_str(&format!("\n*** Update File: {file}\n@@\n-first\n+new"));
         }
-        let result = execute(&request(&body), dir.path(), || false);
+        let result = execute(
+            &request(&body),
+            dir.path(),
+            None,
+            &ProtectedMetadata::default(),
+            || false,
+        );
         assert!(result.error.as_deref().unwrap().contains("64 MiB"));
         assert!(!dir.path().join("staged").exists());
     }
@@ -1806,7 +1870,13 @@ mod tests {
             "*** Add File: staged\n+x\n*** Update File: a\n@@\n{}-never\n+new",
             " abc\n".repeat(500)
         );
-        let result = execute(&request(&body), dir.path(), || false);
+        let result = execute(
+            &request(&body),
+            dir.path(),
+            None,
+            &ProtectedMetadata::default(),
+            || false,
+        );
         assert!(
             result
                 .error

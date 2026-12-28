@@ -293,6 +293,10 @@ pub(crate) struct ChildAgentRuntime<'a, W: io::Write> {
     /// owner. `None` is reserved for legacy/background paths that cannot
     /// safely prompt and therefore fail closed.
     pub turn_id: Option<TurnId>,
+    /// The repository whose worktree `cwd` is, for a child isolated in a
+    /// worktree: the child works there only when the worktree resolves
+    /// inside it.
+    pub worktree_repository: Option<&'a Path>,
     executor: ChildAgentExecutor<W>,
 }
 
@@ -316,6 +320,8 @@ pub(crate) struct ChildAgentRuntimeContext<'a, W: io::Write> {
     pub checkpoint_observer: Option<&'a dyn ChildAgentCheckpointSink>,
     pub permission_handler: Option<Arc<dyn RuntimePermissionRequestHandler + Send + Sync>>,
     pub turn_id: Option<TurnId>,
+    /// See [`ChildAgentRuntime::worktree_repository`].
+    pub worktree_repository: Option<&'a Path>,
     pub executor: ChildAgentExecutor<W>,
 }
 
@@ -338,6 +344,7 @@ impl<'a, W: io::Write> ChildAgentRuntime<'a, W> {
             provider_response_ingress: None,
             permission_handler: context.permission_handler,
             turn_id: context.turn_id,
+            worktree_repository: context.worktree_repository,
             executor: context.executor,
         }
     }

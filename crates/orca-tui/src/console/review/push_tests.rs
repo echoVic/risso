@@ -26,12 +26,21 @@ fn confirm(fixture: &mut ReviewFixture, visible: bool) {
     );
 }
 
+/// git in the bare `remote`, named explicitly: Risso's reads take no bare
+/// repository they only find by searching.
+fn remote_git(remote: &Path, args: &[&str]) -> crate::git_command::GitCommandResult {
+    let git_dir = format!("--git-dir={}", remote.display());
+    let args: Vec<&str> = std::iter::once(git_dir.as_str())
+        .chain(args.iter().copied())
+        .collect();
+    git(remote, &args).unwrap()
+}
+
 fn tip(remote: &Path, branch: &str) -> Option<String> {
-    let output = git(
+    let output = remote_git(
         remote,
         &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-    )
-    .unwrap();
+    );
     output
         .success
         .then(|| String::from_utf8(output.stdout).unwrap())
@@ -231,8 +240,7 @@ fn confirming_pushes_the_branch() {
     );
     assert!(tip(remote.path(), "review-test").is_none());
     assert!(
-        git(remote.path(), &["tag", "--list"])
-            .unwrap()
+        remote_git(remote.path(), &["tag", "--list"])
             .stdout
             .is_empty()
     );
@@ -688,12 +696,12 @@ fn escape_reports_the_updated_destination_and_refreshes_review() {
     fixture.seed("notes.txt", "push this commit\n");
     let head = fixture.git(&["rev-parse", "HEAD"]);
     let second = tempfile::tempdir().unwrap();
-    for args in [
-        &["init", "--bare", "-q"][..],
-        &["config", "core.hooksPath", "hooks"],
-    ] {
-        assert!(git(second.path(), args).unwrap().success);
-    }
+    assert!(
+        git(second.path(), &["init", "--bare", "-q"])
+            .unwrap()
+            .success
+    );
+    assert!(remote_git(second.path(), &["config", "core.hooksPath", "hooks"]).success);
     let hook = second.path().join("hooks/pre-receive");
     std::fs::write(&hook, "#!/bin/sh\ntouch push-blocked\nsleep 10\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();

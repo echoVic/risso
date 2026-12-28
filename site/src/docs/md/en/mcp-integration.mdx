@@ -76,6 +76,12 @@ A remote server authenticates one of three ways:
   server, or one already using a static header or `--bearer-token-env-var`,
   since neither uses OAuth.
 
+Risso follows a redirect from a remote server only when it stays on the
+server's origin (scheme, host and port), also for the requests it sends while it
+finds out how to log in, so the headers configured for a server, such as a key,
+are sent only to that server. Give the address the
+server answers at, not one that redirects to another origin.
+
 The options are saved as keys of the server's entry, which you can also
 write by hand:
 

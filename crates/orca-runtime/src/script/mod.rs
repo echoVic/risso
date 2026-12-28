@@ -152,6 +152,7 @@ fn run_script<W: io::Write>(context: RunScriptContext<'_, W>) -> ToolResult {
     let wall_clock = script_wall_clock(settings.timeout_secs);
     let executor = ReadOnlyToolExecutor {
         cwd,
+        config,
         workspace_read_root: config.tools.workspace_read_root.as_deref(),
         mcp_registry,
         cancel,
@@ -312,6 +313,8 @@ pub fn script_wall_clock(timeout_secs: u64) -> Duration {
 /// read-only batch: no extra roots, no external tools, the read-only profile.
 struct ReadOnlyToolExecutor<'a> {
     cwd: &'a Path,
+    /// The session's settings: `git_status` runs in the sandbox they give.
+    config: &'a RunConfig,
     workspace_read_root: Option<&'a Path>,
     mcp_registry: &'a McpRegistry,
     cancel: &'a CancelToken,
@@ -322,6 +325,15 @@ struct ReadOnlyToolExecutor<'a> {
 impl ScriptToolExecutor for ReadOnlyToolExecutor<'_> {
     fn execute(&self, request: ToolRequest) -> ToolResult {
         let cancelled = || self.stopped();
+        if request.name == orca_core::tool_types::ToolName::GitStatus {
+            return crate::git_status_tool::execute(
+                &request,
+                self.config,
+                self.cwd,
+                SCRIPT_TOOL_OUTPUT_BYTES,
+                cancelled,
+            );
+        }
         let context = orca_tools::ToolContext::new(self.cwd)
             .with_workspace_read_root(self.workspace_read_root)
             .with_output_truncation(ToolOutputTruncation::bytes(SCRIPT_TOOL_OUTPUT_BYTES))
@@ -357,6 +369,45 @@ mod tests {
         assert!(error.contains("ran longer than"), "{error}");
         let (_, kept) = error.split_once("Logged before it was stopped:\n").unwrap();
         assert_eq!(kept.len(), 12_000);
+    }
+
+    /// A script's `tools.git_status()` takes the runtime's way, which checks
+    /// the workspace and runs git in the session's sandbox.
+    #[test]
+    fn a_script_s_git_status_is_refused_when_the_workspace_was_replaced() {
+        let (_fixture, workspace, config) =
+            crate::runtime_normal_tool::pinned_workspace_tests::accepted_workspace();
+        let outside = workspace.with_file_name("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::rename(&workspace, workspace.with_file_name("moved")).unwrap();
+        crate::runtime_normal_tool::link_folder_for_test(&workspace, &outside);
+        let cancel = CancelToken::new();
+        let mcp = McpRegistry::default();
+        let executor = ReadOnlyToolExecutor {
+            cwd: &workspace,
+            config: &config,
+            workspace_read_root: config.tools.workspace_read_root.as_deref(),
+            mcp_registry: &mcp,
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+
+        let result = executor.execute(ToolRequest {
+            id: "git".to_string(),
+            name: orca_core::tool_types::ToolName::GitStatus,
+            action: orca_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        });
+
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error
+                    .contains(crate::runtime_normal_tool::pinned_workspace_tests::MOVED)),
+            "{result:?}"
+        );
     }
 
     use super::*;

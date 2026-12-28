@@ -108,7 +108,9 @@ pub(crate) fn canonicalize_config_path(path: &Path) -> std::io::Result<PathBuf> 
 }
 
 pub(crate) fn accept_workspace(config: &mut RunConfig, cwd: &Path) -> std::io::Result<()> {
-    config.tools.workspace_read_root = Some(cwd.canonicalize()?);
+    let root = cwd.canonicalize()?;
+    config.tools.workspace_git_dir = orca_tools::git_guard::own_git_dir(&root);
+    config.tools.workspace_read_root = Some(root);
     Ok(())
 }
 
@@ -139,9 +141,40 @@ pub(crate) fn inherit_workspace(
         && let Some(root) = &accepted.tools.workspace_read_root
     {
         config.tools.workspace_read_root = Some(root.clone());
+        config
+            .tools
+            .workspace_git_dir
+            .clone_from(&accepted.tools.workspace_git_dir);
     } else {
         accept_workspace(config, cwd)?;
     }
+    config.cwd = Some(cwd.to_path_buf());
+    config
+        .workflows
+        .user_directory
+        .clone_from(&accepted.workflows.user_directory);
+    Ok(())
+}
+
+/// [`inherit_workspace`] for a child isolated in the worktree at `cwd`, of
+/// the repository at `repo_root`: the child's workspace is the worktree
+/// where it resolves, accepted only when that is inside the repository and
+/// the repository holds the parent's workspace (see
+/// [`crate::worktree::worktree_inside_repository`]). This holds even when
+/// a link was swapped in after the worktree was made and checked.
+pub(crate) fn accept_worktree_workspace(
+    config: &mut RunConfig,
+    accepted: &RunConfig,
+    cwd: &Path,
+    repo_root: &Path,
+) -> std::io::Result<()> {
+    let root = crate::worktree::worktree_inside_repository(
+        cwd,
+        repo_root,
+        accepted.tools.workspace_read_root.as_deref(),
+    )?;
+    config.tools.workspace_git_dir = orca_tools::git_guard::own_git_dir(&root);
+    config.tools.workspace_read_root = Some(root);
     config.cwd = Some(cwd.to_path_buf());
     config
         .workflows
@@ -519,6 +552,50 @@ output = 2.0
         assert_eq!(next.runtime_workspace_roots, None);
         assert_eq!(next.model.as_deref(), config.model.as_deref());
         assert_eq!(next.approval_mode, config.approval_mode);
+    }
+
+    /// A subagent in a worktree is pinned to the worktree where it resolves,
+    /// only when that is inside the repository holding the parent's
+    /// workspace; a worktree that resolves elsewhere, or a repository that
+    /// no longer holds the parent's workspace, is refused.
+    #[test]
+    fn a_worktree_workspace_is_accepted_only_inside_its_repository() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let worktrees = repo.path().join(".risso/worktrees");
+        std::fs::create_dir_all(worktrees.join("subagent-inside")).unwrap();
+        std::fs::create_dir(outside.path().join("subagent-outside")).unwrap();
+        crate::runtime_normal_tool::link_folder_for_test(&worktrees.join("linked"), outside.path());
+        let mut parent = RunConfig {
+            cwd: Some(repo.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        accept_workspace(&mut parent, repo.path()).unwrap();
+
+        let inside = worktrees.join("subagent-inside");
+        let mut child = parent.clone();
+        accept_worktree_workspace(&mut child, &parent, &inside, repo.path()).unwrap();
+        assert_eq!(
+            child.tools.workspace_read_root,
+            Some(inside.canonicalize().unwrap())
+        );
+        assert_eq!(child.cwd.as_deref(), Some(inside.as_path()));
+
+        let linked = worktrees.join("linked/subagent-outside");
+        let mut child = parent.clone();
+        let error = accept_worktree_workspace(&mut child, &parent, &linked, repo.path())
+            .expect_err("a worktree that resolves outside is refused");
+        assert!(
+            error.to_string().contains("outside the repository"),
+            "{error}"
+        );
+
+        let mut elsewhere = parent.clone();
+        accept_workspace(&mut elsewhere, outside.path()).unwrap();
+        let mut child = elsewhere.clone();
+        let error = accept_worktree_workspace(&mut child, &elsewhere, &inside, repo.path())
+            .expect_err("a repository without the parent's workspace is refused");
+        assert!(error.to_string().contains("no longer holds"), "{error}");
     }
 
     #[test]

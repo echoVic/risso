@@ -251,6 +251,29 @@ parent's effort. When you resume a custom agent, an effort set by its file or by
 the call that started it still applies. Otherwise a resumed child uses the
 effort in the resume call, or the parent's.
 
+With `isolation: "worktree"`, the `subagent` tool runs the child in a detached
+git worktree of the repository, made in its `.risso/worktrees` folder
+(`.orca/worktrees` in a project that has only `.orca`). Risso removes the
+worktree when `git status` shows no change in it and keeps it otherwise. Files
+git ignores do not count: output the child wrote only to ignored files is
+removed with the worktree, so have the child save such output elsewhere. When
+Risso cannot remove a worktree, the subagent's result says it was kept and why.
+Making and removing it runs git outside the sandbox, without the repository's
+hooks. Where commands run in the sandbox (by default in `suggest` and
+`auto-edit`), Risso does none of this in a folder you have not trusted, and the
+`subagent` call fails there. Otherwise it does this only in the workspace's own
+repository, while the folder that holds it is one the session's commands cannot
+write, or in a repository outside every folder they can write. A repository
+whose configuration file has a second name (a hard link), or whose configuration
+reads or includes a file in a folder those commands can write, does not qualify,
+and neither does a repository in a temporary folder, such as one made with
+`mktemp -d`, or one whose `.git` the permission profile in use opens for
+writing or a `request_permissions` approval opened at any point while Risso
+runs, the workspace's own included: the `subagent` call fails instead, and a
+worktree made before such a grant is kept when its subagent finishes. The git
+Risso runs for this is the first `git` on `PATH` in a folder outside every
+folder those commands can write; when there is none, the call fails too.
+
 ## Credentials
 
 Prefer an environment variable:
@@ -300,6 +323,8 @@ TOML settings to catch it before a task run.
 1. Brave, when the `BRAVE_SEARCH_API_KEY` environment variable is set.
 2. DeepSeek's Search API, when Risso runs against the official DeepSeek endpoint (see below).
 3. Exa, which needs no key. Exa also answers when a DeepSeek search fails, and the result says so.
+
+With `BRAVE_SEARCH_API_KEY` set, the key goes only to the Brave Search API: a redirect from it fails the search with its status instead of being followed.
 
 `web_fetch` always requests the page from your machine first. On the official DeepSeek endpoint, a failed request is tried again through DeepSeek's Fetch API, and the result begins with a line saying so. A page whose body has no readable text, such as an app shell that only renders with JavaScript, also counts as a failure. The second try runs on DeepSeek's servers, which follow redirects by their own rules. There is no second try when:
 

@@ -389,7 +389,7 @@
       "git-write-terminal-fixture",
       "crates/orca-tui/src/git_command.rs",
       "unix_std_api",
-      2,
+      3,
       "windows-test-portability"
     ],
     [
@@ -439,6 +439,20 @@
       "crates/orca-runtime/src/irreversible_command.rs",
       "unix_std_api",
       2,
+      "windows-test-portability"
+    ],
+    [
+      "bash-pinned-workspace-link-fixture",
+      "crates/orca-runtime/src/runtime_normal_tool.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "tools-protected-metadata-link-fixture",
+      "crates/orca-tools/src/protected_metadata.rs",
+      "unix_std_api",
+      3,
       "windows-test-portability"
     ],
     [
@@ -837,7 +851,14 @@
       "tools-test-unix-fixture",
       "crates/orca-tools/src/lib.rs",
       "unix_std_api",
-      2,
+      3,
+      "windows-test-portability"
+    ],
+    [
+      "git-guard-program-fixture",
+      "crates/orca-tools/src/git_guard.rs",
+      "unix_std_api",
+      1,
       "windows-test-portability"
     ],
     [
@@ -1005,7 +1026,7 @@
       "e2e-files-unix-links",
       "tests/e2e/files.rs",
       "unix_std_api",
-      1,
+      2,
       "windows-test-portability"
     ],
     [
@@ -1117,7 +1138,7 @@
       "sandbox-unix-api",
       "crates/orca-tools/src/sandbox/mod.rs",
       "unix_std_api",
-      3,
+      4,
       "windows-sandbox-plan"
     ],
     [

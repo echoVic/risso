@@ -187,6 +187,7 @@ fn shell_session_writes_process_output_to_task_output_store() {
 
     let handle = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script(
                 "printf stdout; printf stderr >&2; read -r _ || true",
                 "[Console]::Out.Write('stdout'); [Console]::Out.Flush(); [Console]::Error.Write('stderr'); [Console]::Error.Flush(); $null = [Console]::In.ReadLine()",
@@ -247,6 +248,7 @@ fn shell_session_evicts_completed_process_output_from_task_output_store() {
 
     let handle = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script("printf done", "[Console]::Out.Write('done')"),
             argv: None,
             cwd: cwd.path().to_path_buf(),
@@ -278,6 +280,7 @@ fn shell_session_evicts_completed_process_output_when_read_observes_exit() {
 
     let handle = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script("printf done", "[Console]::Out.Write('done')"),
             argv: None,
             cwd: cwd.path().to_path_buf(),
@@ -319,6 +322,7 @@ fn shell_session_reap_completed_removes_process_output_from_task_output_store() 
 
     let handle = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script("printf listed", "[Console]::Out.Write('listed')"),
             argv: None,
             cwd: cwd.path().to_path_buf(),
@@ -364,6 +368,7 @@ fn shell_session_evicts_stopped_process_output_from_task_output_store() {
 
     let handle = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script(
                 "printf running; sleep 5",
                 "[Console]::Out.Write('running'); [Console]::Out.Flush(); Start-Sleep -Seconds 5",
@@ -413,6 +418,7 @@ fn shell_session_reports_when_retained_output_omits_prefix() {
 
     let handle = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script(
                 "printf 'first\\nlast\\n'",
                 "[Console]::Out.Write(\"first`nlast`n\")",
@@ -447,6 +453,7 @@ fn persistent_shell_archives_large_live_output_and_reopens_after_completion() {
     let started = Instant::now();
     let handle = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: platform_shell_script(
                 "head -c 9437184 /dev/zero | tr '\\000' x; printf err >&2",
                 "[Console]::Out.Write(('x' * 9437184)); [Console]::Error.Write('err')",
@@ -516,6 +523,7 @@ fn persistent_shell_rejects_unsafe_archive_before_starting_process() {
     let mut manager = RuntimeShellSessionManager::new(registry);
     let error = manager
         .spawn(ShellSessionCommand {
+            pinned_root: None,
             command: "printf launched > marker".to_string(),
             argv: None,
             cwd: cwd.path().to_path_buf(),
@@ -548,6 +556,7 @@ fn shell_task_registry_override_owns_archive_even_with_same_session_id() {
     let handle = manager
         .spawn_with_task_registry(
             ShellSessionCommand {
+                pinned_root: None,
                 command: platform_shell_script("printf scoped", "[Console]::Out.Write('scoped')"),
                 argv: None,
                 cwd: cwd.path().to_path_buf(),

@@ -865,6 +865,7 @@ mod tests {
             RuntimeShellSessionManager::with_output_store(task_registry, output_store);
         let handle = shell_sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: platform_shell_script(
                     "printf first; sleep 0.2; printf later; sleep 0.2",
                     "[Console]::Out.Write('first'); Start-Sleep -Milliseconds 200; [Console]::Out.Write('later'); Start-Sleep -Milliseconds 200",
@@ -951,6 +952,7 @@ mod tests {
         let mut shell_sessions = RuntimeShellSessionManager::new(task_registry);
         let handle = shell_sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: platform_shell_script(
                     "printf ab; sleep 0.2; printf cd; sleep 0.2",
                     "[Console]::Out.Write('ab'); Start-Sleep -Milliseconds 200; [Console]::Out.Write('cd'); Start-Sleep -Milliseconds 200",
@@ -1045,6 +1047,7 @@ mod tests {
             RuntimeShellSessionManager::with_output_store(task_registry, output_store);
         let handle = shell_sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: platform_shell_script(
                     "printf abcdef; sleep 0.2",
                     "[Console]::Out.Write('abcdef'); Start-Sleep -Milliseconds 200",
@@ -1115,6 +1118,7 @@ mod tests {
             RuntimeShellSessionManager::with_output_store(task_registry, output_store);
         let handle = shell_sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: platform_shell_script(
                     "printf abcdef >&2; sleep 0.2",
                     "[Console]::Error.Write('abcdef'); Start-Sleep -Milliseconds 200",
@@ -1189,6 +1193,7 @@ mod tests {
             RuntimeShellSessionManager::with_output_store(task_registry, output_store);
         let handle = shell_sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: platform_shell_script(
                     "printf abcdef; sleep 0.2",
                     "[Console]::Out.Write('abcdef'); Start-Sleep -Milliseconds 200",
@@ -1262,6 +1267,7 @@ mod tests {
         let mut shell_sessions = RuntimeShellSessionManager::new(task_registry);
         let handle = shell_sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: platform_shell_script("printf denied", "[Console]::Out.Write('denied')"),
                 argv: None,
                 cwd: cwd.path().to_path_buf(),
@@ -1333,6 +1339,7 @@ mod tests {
         let mut shell_sessions = RuntimeShellSessionManager::new(task_registry);
         let handle = shell_sessions
             .spawn(ShellSessionCommand {
+                pinned_root: None,
                 command: platform_shell_script(
                     "printf listed-complete",
                     "[Console]::Out.Write('listed-complete')",

@@ -402,7 +402,7 @@ pub(crate) fn should_run_readonly_batch(
     max_read_parallel: usize,
     tool_request: &ToolRequest,
 ) -> bool {
-    !is_goal_control_tool(tool_request)
+    !stays_out_of_the_read_batch(tool_request)
         && orca_tools::should_run_readonly_batch(max_read_parallel, tool_request)
 }
 
@@ -414,17 +414,20 @@ pub(crate) fn collect_readonly_batch(
     let end = orca_tools::collect_readonly_batch(max_read_parallel, tool_requests, start);
     tool_requests[start..end]
         .iter()
-        .position(is_goal_control_tool)
+        .position(stays_out_of_the_read_batch)
         .map(|offset| start + offset)
         .unwrap_or(end)
 }
 
-fn is_goal_control_tool(request: &ToolRequest) -> bool {
+/// Reads the runtime runs on the normal tool path: the goal control tools,
+/// and `git_status`, which runs git in the session's sandbox.
+fn stays_out_of_the_read_batch(request: &ToolRequest) -> bool {
     matches!(
         request.name,
         orca_core::tool_types::ToolName::GetGoal
             | orca_core::tool_types::ToolName::CreateGoal
             | orca_core::tool_types::ToolName::UpdateGoal
+            | orca_core::tool_types::ToolName::GitStatus
     )
 }
 
@@ -1091,6 +1094,32 @@ mod tests {
             auto_memory: false,
             agent_memory: false,
         }
+    }
+
+    /// `git_status` runs git in the session's sandbox on the normal tool
+    /// path, never in a read batch.
+    #[test]
+    fn git_status_stays_out_of_read_batches() {
+        let git_status = ToolRequest {
+            id: "git".to_string(),
+            name: ToolName::GitStatus,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let read = ToolRequest {
+            id: "read".to_string(),
+            name: ToolName::ReadFile,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(json!({"path": "a.txt"}).to_string()),
+        };
+
+        assert!(!should_run_readonly_batch(4, &git_status));
+        assert_eq!(
+            collect_readonly_batch(4, &[read.clone(), git_status.clone(), read], 0),
+            1
+        );
     }
 
     #[test]

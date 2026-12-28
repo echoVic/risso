@@ -216,6 +216,7 @@ fn shell_policy_refusal(
             exclude_slash_tmp,
         } => orca_tools::sandbox::workspace_write_policy_refusal(
             &WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
                 command: "true",
                 cwd,
                 readable_roots: &sandbox.additional_readable_roots,
@@ -235,6 +236,7 @@ fn shell_policy_refusal(
             allow_global_read,
         } => orca_tools::sandbox::read_only_policy_refusal(
             &ReadOnlySandboxCommandContext {
+                pinned_root: None,
                 command: "true",
                 cwd,
                 readable_roots: &sandbox.additional_readable_roots,

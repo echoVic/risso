@@ -833,6 +833,31 @@ fn request(name: ToolName, raw_arguments: &str) -> ToolRequest {
     }
 }
 
+/// `git_status` runs where the runtime decides: in the session's sandbox
+/// when its commands get one. A caller that bypassed the runtime gets a
+/// refusal, as for `bash`, instead of git run on the host.
+#[test]
+fn git_status_is_refused_outside_the_runtime() {
+    let repo = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .status()
+        .expect("git init");
+    assert!(init.success());
+
+    let result = default_tool_registry().execute(
+        &request(ToolName::GitStatus, "{}"),
+        &ToolContext::new(repo.path()),
+    );
+
+    assert_eq!(result.status, orca_core::tool_types::ToolStatus::Failed);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("git_status must be executed by the runtime")
+    );
+}
+
 #[test]
 fn registry_rejects_arguments_that_do_not_match_tool_schema() {
     let registry = default_tool_registry();

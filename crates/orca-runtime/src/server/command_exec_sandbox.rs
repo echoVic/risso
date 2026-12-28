@@ -68,6 +68,98 @@ pub fn bash_sandbox_for_cwd(
     )
 }
 
+/// Whether `write_file`, `edit` and `apply_patch` in `cwd` may write in
+/// `.git`, `.agents` and `.codex`: exactly where the sandbox a bash command
+/// there gets lets it. Commands without the sandbox (`full-auto`) may; in
+/// every sandbox the folders are read-only except those granted for writing
+/// by the permission profile or, for the turn, by `request_permissions`
+/// (`turn_grants`). A sandbox that cannot be decided keeps them read-only.
+pub(crate) fn protected_metadata_for_writes(
+    config: &RunConfig,
+    cwd: &Path,
+    turn_grants: &[PathBuf],
+) -> orca_tools::ProtectedMetadata {
+    match bash_sandbox_for_cwd(config, cwd) {
+        Ok(sandbox) if sandbox.mode == ShellSandboxMode::DangerFullAccess => {
+            orca_tools::ProtectedMetadata::Writable
+        }
+        Ok(sandbox) => {
+            let mut granted = sandbox.metadata_writable_roots;
+            for folder in turn_grants {
+                if !granted.contains(folder) {
+                    granted.push(folder.clone());
+                }
+            }
+            orca_tools::ProtectedMetadata::ReadOnly { granted }
+        }
+        Err(_) => orca_tools::ProtectedMetadata::default(),
+    }
+}
+
+/// What git may run in outside the sandbox for a session with `config` in
+/// `cwd`: the repository the workspace had when the session accepted it, or
+/// one outside every folder the session's commands can write; nothing in a
+/// folder the person has not trusted, where the folder trust gate applies;
+/// and nothing whose git folder a grant opened for those commands to write:
+/// the permission profile in use, or a `request_permissions` approval in
+/// this process, whose turn may be over while what was written stays.
+/// Commands without a sandbox can write anywhere, so then nothing is
+/// narrowed; a sandbox that cannot be decided counts as one.
+pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::git_guard::GitTrust {
+    // A folder the person has not trusted may have come with its
+    // repository, so where its sandbox applies no git runs outside it.
+    let folder_untrusted = should_apply_folder_trust_gate(
+        config.approval_mode,
+        &protocol::CommandExecOptions::default(),
+        config.active_permission_profile.as_ref(),
+    ) && !orca_core::config::folder_trust::is_trusted(cwd);
+    let accepted_git_dir = config
+        .tools
+        .workspace_git_dir
+        .clone()
+        .filter(|_| !folder_untrusted);
+    let sandbox = bash_sandbox_for_cwd(config, cwd).ok();
+    if sandbox
+        .as_ref()
+        .is_some_and(|sandbox| sandbox.mode == ShellSandboxMode::DangerFullAccess)
+    {
+        return orca_tools::git_guard::GitTrust {
+            accepted_git_dir,
+            writable_roots: None,
+            folder_untrusted: false,
+            opened_metadata: Vec::new(),
+        };
+    }
+    // As many folders as a command of the session can write, and more: the
+    // workspace, the temporary folders, and every folder granted.
+    let mut roots = vec![cwd.to_path_buf()];
+    roots.extend(config.tools.workspace_read_root.clone());
+    roots.extend(
+        config
+            .additional_working_directories
+            .iter()
+            .map(|directory| directory.path.clone()),
+    );
+    roots.extend(config.runtime_workspace_roots.iter().flatten().cloned());
+    roots.extend(orca_tools::git_guard::temporary_roots());
+    let mut opened_metadata = crate::runtime_permission::metadata_opened_by_approvals();
+    if let Some(sandbox) = sandbox {
+        roots.extend(sandbox.additional_writable_roots);
+        for folder in &sandbox.metadata_writable_roots {
+            if !opened_metadata.contains(folder) {
+                opened_metadata.push(folder.clone());
+            }
+        }
+    }
+    roots.extend(opened_metadata.iter().cloned());
+    orca_tools::git_guard::GitTrust {
+        accepted_git_dir,
+        writable_roots: Some(roots),
+        folder_untrusted,
+        opened_metadata,
+    }
+}
+
 pub(crate) fn command_exec_sandbox_mode(
     config: &RunConfig,
     options: &protocol::CommandExecOptions,
@@ -807,5 +899,226 @@ mod folder_trust_tests {
         )
         .expect_err("external sandbox must not degrade to host execution");
         assert!(error.contains("external sandbox policy"));
+    }
+}
+
+/// The write tools keep `.git`, `.agents` and `.codex` read-only exactly
+/// where a bash command in the same folder gets a sandbox.
+#[cfg(test)]
+mod write_tool_tests {
+    use orca_core::config::ActivePermissionProfile;
+    use orca_tools::ProtectedMetadata;
+
+    use super::*;
+
+    fn config(mode: ApprovalMode, profile: Option<&str>) -> RunConfig {
+        let mut config = crate::command::config::assemble_run_config(
+            crate::command::config::RunConfigRequest::new(
+                "0.0.0-test",
+                std::env::current_dir().expect("cwd"),
+            ),
+            orca_core::config::file::FileConfig::default(),
+        )
+        .expect("test config");
+        config.approval_mode = mode;
+        config.active_permission_profile = profile.map(|id| ActivePermissionProfile {
+            id: id.to_string(),
+            extends: None,
+        });
+        config
+    }
+
+    #[test]
+    fn protected_folders_follow_the_sandbox_a_command_gets() {
+        let _home = crate::history::isolated_test_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let read_only = ProtectedMetadata::ReadOnly {
+            granted: Vec::new(),
+        };
+
+        for (mode, profile, expected) in [
+            (ApprovalMode::Suggest, None, read_only.clone()),
+            (ApprovalMode::AutoEdit, None, read_only.clone()),
+            (ApprovalMode::Plan, None, read_only.clone()),
+            (ApprovalMode::FullAuto, None, ProtectedMetadata::Writable),
+            // A permission profile decides the sandbox, whatever the mode.
+            (
+                ApprovalMode::FullAuto,
+                Some(":workspace"),
+                read_only.clone(),
+            ),
+            (
+                ApprovalMode::FullAuto,
+                Some(":read-only"),
+                read_only.clone(),
+            ),
+            (
+                ApprovalMode::AutoEdit,
+                Some(":danger-full-access"),
+                ProtectedMetadata::Writable,
+            ),
+            // A sandbox that cannot be decided keeps them read-only.
+            (
+                ApprovalMode::FullAuto,
+                Some("no-such-profile"),
+                read_only.clone(),
+            ),
+        ] {
+            assert_eq!(
+                protected_metadata_for_writes(&config(mode, profile), cwd.path(), &[]),
+                expected,
+                "{mode:?} with {profile:?}"
+            );
+        }
+    }
+
+    /// git outside the sandbox is kept to repositories the commands could
+    /// not have made: in a sandbox it knows what they can write and which
+    /// repository the workspace had when accepted.
+    #[test]
+    fn git_trust_follows_the_sandbox_a_command_gets() {
+        let _home = crate::history::isolated_test_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let workspace = cwd.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join(".git")).unwrap();
+        let mut sandboxed = config(ApprovalMode::AutoEdit, None);
+        crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
+
+        orca_core::config::folder_trust::set_trust_with_config_dir(
+            &workspace,
+            crate::history::isolated_test_orca_home(),
+            orca_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+
+        let trust = git_trust_for_cwd(&sandboxed, &workspace);
+
+        assert!(!trust.folder_untrusted);
+        assert_eq!(trust.accepted_git_dir, Some(workspace.join(".git")));
+        let roots = trust.writable_roots.expect("a sandbox has writable roots");
+        assert!(roots.contains(&workspace), "{roots:?}");
+        assert!(roots.contains(&std::env::temp_dir()), "{roots:?}");
+        let mut unconfined = sandboxed;
+        unconfined.approval_mode = ApprovalMode::FullAuto;
+        assert_eq!(
+            git_trust_for_cwd(&unconfined, &workspace).writable_roots,
+            None
+        );
+    }
+
+    /// In a folder the person has not trusted, a session whose commands run
+    /// in its sandbox runs no git outside the sandbox: its repository may
+    /// have come with the folder. Without a sandbox nothing changes.
+    #[test]
+    fn git_trust_runs_no_host_git_for_a_folder_that_is_not_trusted() {
+        let _home = crate::history::isolated_test_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let workspace = cwd.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join(".git")).unwrap();
+        let mut sandboxed = config(ApprovalMode::AutoEdit, None);
+        crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
+
+        let trust = git_trust_for_cwd(&sandboxed, &workspace);
+
+        assert!(trust.folder_untrusted);
+        assert_eq!(trust.accepted_git_dir, None);
+        let mut unconfined = sandboxed;
+        unconfined.approval_mode = ApprovalMode::FullAuto;
+        assert!(!git_trust_for_cwd(&unconfined, &workspace).folder_untrusted);
+    }
+
+    /// The git folders a grant opened for the session's commands to write
+    /// count for git outside the sandbox: one the permission profile in use
+    /// opens, and one a `request_permissions` approval opened, also once the
+    /// turn it was given for is over, since what the commands wrote there
+    /// stays.
+    #[test]
+    fn git_trust_counts_the_git_folders_a_grant_opened() {
+        let _home = crate::history::isolated_test_orca_home();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let session = |name: &str| {
+            let workspace = root.join(name);
+            std::fs::create_dir_all(workspace.join(".git")).unwrap();
+            orca_core::config::folder_trust::set_trust_with_config_dir(
+                &workspace,
+                crate::history::isolated_test_orca_home(),
+                orca_core::config::folder_trust::TrustLevel::Trusted,
+            )
+            .unwrap();
+            let mut sandboxed = config(ApprovalMode::AutoEdit, None);
+            crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
+            (workspace, sandboxed)
+        };
+
+        let (plain, plain_config) = session("plain");
+        let opened = git_trust_for_cwd(&plain_config, &plain).opened_metadata;
+        assert!(!opened.contains(&plain.join(".git")), "{opened:?}");
+
+        let (profiled, mut profiled_config) = session("profiled");
+        profiled_config.permission_profiles.insert(
+            "metadata".to_string(),
+            orca_core::config::PermissionProfileConfig {
+                extends: Some(":workspace".to_string()),
+                filesystem: HashMap::from([(
+                    profiled.join(".git"),
+                    orca_core::config::PermissionProfileFileAccess::Write,
+                )])
+                .into(),
+                ..Default::default()
+            },
+        );
+        profiled_config.active_permission_profile = Some(ActivePermissionProfile {
+            id: "metadata".to_string(),
+            extends: None,
+        });
+        let opened = git_trust_for_cwd(&profiled_config, &profiled).opened_metadata;
+        assert!(opened.contains(&profiled.join(".git")), "{opened:?}");
+
+        let (approved, approved_config) = session("approved");
+        let mut overlay = crate::runtime_permission::TurnPermissionOverlay::default();
+        overlay.merge_permissions(&protocol::RequestPermissionProfile {
+            file_system: Some(protocol::RequestFileSystemPermissions {
+                read: None,
+                write: Some(vec![approved.join(".git")]),
+                entries: None,
+            }),
+            network: None,
+        });
+        drop(overlay);
+        let trust = git_trust_for_cwd(&approved_config, &approved);
+        assert!(
+            trust.opened_metadata.contains(&approved.join(".git")),
+            "{:?}",
+            trust.opened_metadata
+        );
+        let roots = trust.writable_roots.expect("a sandbox has writable roots");
+        assert!(roots.contains(&approved.join(".git")), "{roots:?}");
+    }
+
+    #[test]
+    fn the_turn_grants_open_protected_folders_inside_the_sandbox() {
+        let _home = crate::history::isolated_test_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let grants = [cwd.path().join(".agents")];
+
+        assert_eq!(
+            protected_metadata_for_writes(
+                &config(ApprovalMode::AutoEdit, None),
+                cwd.path(),
+                &grants
+            ),
+            ProtectedMetadata::ReadOnly {
+                granted: grants.to_vec()
+            }
+        );
+        assert_eq!(
+            protected_metadata_for_writes(
+                &config(ApprovalMode::FullAuto, None),
+                cwd.path(),
+                &grants
+            ),
+            ProtectedMetadata::Writable
+        );
     }
 }

@@ -106,6 +106,7 @@ fn runtime<'a>(
         checkpoint_observer: None,
         permission_handler: None,
         turn_id: None,
+        worktree_repository: None,
         executor,
     })
 }
@@ -151,11 +152,68 @@ fn child_runtime_retains_owned_permission_handler() {
         checkpoint_observer: None,
         permission_handler: Some(handler),
         turn_id: Some(TurnId::new()),
+        worktree_repository: None,
         executor: noop_child_executor::<Cursor<Vec<u8>>>,
     });
 
     assert!(runtime.permission_handler.is_some());
     assert!(runtime.turn_id.is_some());
+}
+
+/// A child isolated in a worktree starts only where the worktree resolves
+/// inside its repository: one that resolves elsewhere, through a link put
+/// on the way to it, is refused before the child runs.
+#[test]
+fn a_child_whose_worktree_resolves_outside_its_repository_is_refused() {
+    let repo = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".risso")).unwrap();
+    crate::runtime_normal_tool::link_folder_for_test(
+        &repo.path().join(".risso/worktrees"),
+        outside.path(),
+    );
+    std::fs::create_dir(outside.path().join("subagent-child")).unwrap();
+    let cwd = repo.path().join(".risso/worktrees/subagent-child");
+    let mut parent = config(None);
+    parent.cwd = Some(repo.path().to_path_buf());
+    crate::command::config::accept_workspace(&mut parent, repo.path()).unwrap();
+    let instructions = ProjectInstructions::default();
+    let memory = MemoryBlock::default();
+    let mcp_registry = McpRegistry::default();
+    let hooks = HookRunner::new(Vec::new());
+    let cancel = CancelToken::new();
+    let mut events = EventFactory::new("worktree-outside".to_string());
+    let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+    let mut runtime = ChildAgentRuntime::new(ChildAgentRuntimeContext {
+        cwd: &cwd,
+        events: &mut events,
+        sink: &mut sink,
+        instructions: &instructions,
+        memory: &memory,
+        mcp_registry: &mcp_registry,
+        hooks: &hooks,
+        cancel: &cancel,
+        lifecycle: None,
+        task_registry: None,
+        root_task_id: None,
+        child_task_id: None,
+        checkpoint_observer: None,
+        permission_handler: None,
+        turn_id: None,
+        worktree_repository: Some(repo.path()),
+        executor: crate::agent_loop::execute_child_agent_loop::<Cursor<Vec<u8>>>,
+    });
+    let request =
+        ChildAgentRequest::new("inspect".to_string(), SubagentType::General, None, 1, false);
+
+    let error = runtime
+        .execute(&parent, &request, &mut CostTracker::new(None))
+        .expect_err("refused");
+
+    assert!(
+        error.to_string().contains("outside the repository"),
+        "{error}"
+    );
 }
 
 fn child_loop_setup(runtime_config: &RunConfig) -> ChildAgentLoopSetup {

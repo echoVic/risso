@@ -257,7 +257,15 @@ pub(crate) fn execute_child_agent_loop<W: io::Write>(
     child_cost_tracker: &mut CostTracker,
 ) -> io::Result<ChildAgentResult> {
     let mut child_config = config.clone();
-    crate::command::config::inherit_workspace(&mut child_config, config, runtime.cwd)?;
+    match runtime.worktree_repository {
+        Some(repository) => crate::command::config::accept_worktree_workspace(
+            &mut child_config,
+            config,
+            runtime.cwd,
+            repository,
+        )?,
+        None => crate::command::config::inherit_workspace(&mut child_config, config, runtime.cwd)?,
+    }
     let config = &child_config;
     let fallback_task_registry;
     let task_registry = if let Some(task_registry) = runtime.task_registry {
