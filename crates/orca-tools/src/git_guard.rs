@@ -375,12 +375,37 @@ fn git_home_from(
 /// and returns where it leads. Each name on the way that lies in a folder
 /// the session's commands can write, outside the repository's own git
 /// folder `git_dir`, is refused: they could put another file or link in its
-/// place before git reads it again.
+/// place before git reads it again. A link is followed through its target
+/// the same way, name by name, so a name inside the target is checked too,
+/// up to [`MAX_LINKS`] links.
 fn follow_checked(path: &Path, roots: &[PathBuf], git_dir: &Path) -> Result<PathBuf, String> {
-    let mut current = PathBuf::new();
+    let mut links = 0;
+    follow_from(PathBuf::new(), path, roots, git_dir, path, &mut links)
+}
+
+/// How many links [`follow_checked`] follows, as many as the system does.
+const MAX_LINKS: usize = 40;
+
+/// [`follow_checked`] of `path` from the folder `current`, counting the
+/// links followed in `links`; `read` is the path git reads, for the refusal.
+fn follow_from(
+    mut current: PathBuf,
+    path: &Path,
+    roots: &[PathBuf],
+    git_dir: &Path,
+    read: &Path,
+    links: &mut usize,
+) -> Result<PathBuf, String> {
     for component in path.components() {
         match component {
-            Component::Prefix(_) | Component::RootDir => current.push(component),
+            // An absolute path, a link's target among them, starts again.
+            Component::Prefix(_) => current = PathBuf::from(component.as_os_str()),
+            Component::RootDir => {
+                if !is_bare_prefix(&current) {
+                    current = PathBuf::new();
+                }
+                current.push(component);
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 current.pop();
@@ -390,15 +415,43 @@ fn follow_checked(path: &Path, roots: &[PathBuf], git_dir: &Path) -> Result<Path
                 if !entry.starts_with(git_dir) && inside_any(&current, roots) {
                     return Err(format!(
                         "refusing to run git outside the sandbox: the repository's configuration reads {}, through {}, which this session's commands can change",
-                        path.display(),
+                        read.display(),
                         entry.display()
                     ));
                 }
-                current = resolved(&entry);
+                let is_link = std::fs::symlink_metadata(&entry)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink());
+                current = if is_link {
+                    *links += 1;
+                    if *links > MAX_LINKS {
+                        return Err(format!(
+                            "refusing to run git outside the sandbox: the repository's configuration reads {}, through more than {MAX_LINKS} links",
+                            read.display()
+                        ));
+                    }
+                    let target = std::fs::read_link(&entry).map_err(|error| {
+                        format!(
+                            "refusing to run git outside the sandbox: cannot read the link {}: {error}",
+                            entry.display()
+                        )
+                    })?;
+                    // A relative target starts in the link's folder.
+                    follow_from(current, &target, roots, git_dir, read, links)?
+                } else {
+                    // Not a link: only its spelling is settled here.
+                    entry.canonicalize().unwrap_or(entry)
+                };
             }
         }
     }
     Ok(current)
+}
+
+/// Whether `path` is only a Windows prefix (`C:`, `\\?\C:`): the root
+/// that follows it stays on that drive.
+fn is_bare_prefix(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::Prefix(_))) && components.next().is_none()
 }
 
 /// The name git has on the search path.
@@ -809,6 +862,77 @@ mod tests {
         let error = assert_refused(confined(own_git_dir(&repo), &[&repo]).repository(&repo));
 
         assert!(error.contains("alias.gitconfig"), "{error}");
+    }
+
+    /// A link on the way to a configuration file is followed one name at a
+    /// time: a name inside its target that lies in a folder the commands can
+    /// write is refused too, though the whole chain ends outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_through_a_writable_folder_to_configuration_outside_is_refused() {
+        let (fixture, repo) = repository();
+        let safe = fixture.path().join("safe");
+        std::fs::create_dir(&safe).unwrap();
+        std::fs::write(safe.join("shared.gitconfig"), "[user]\n\tname = shared\n").unwrap();
+        // repo/pass -> safe, and safe/alias -> repo/pass/shared.gitconfig
+        crate::tests::symlink(&safe, repo.join("pass")).unwrap();
+        crate::tests::symlink(
+            repo.join("pass").join("shared.gitconfig"),
+            safe.join("alias.gitconfig"),
+        )
+        .unwrap();
+        git(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "include.path",
+                &git_path(&safe.join("alias.gitconfig")),
+            ],
+        );
+
+        let error = assert_refused(confined(own_git_dir(&repo), &[&repo]).repository(&repo));
+
+        assert!(error.contains("pass"), "{error}");
+        let direct = confined(own_git_dir(&repo), &[&repo]);
+        git(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "--replace-all",
+                "include.path",
+                &git_path(&safe.join("shared.gitconfig")),
+            ],
+        );
+        let read = direct.repository(&repo);
+        assert!(read.is_ok(), "{read:?}");
+    }
+
+    /// Links that lead round in a circle end the walk with a refusal, also
+    /// behind a conditional include git does not read now (git refuses such
+    /// a loop itself when it reads the include).
+    #[cfg(unix)]
+    #[test]
+    fn configuration_behind_a_link_loop_is_refused() {
+        let (fixture, repo) = repository();
+        let one = fixture.path().join("one.gitconfig");
+        let two = fixture.path().join("two.gitconfig");
+        crate::tests::symlink(&two, &one).unwrap();
+        crate::tests::symlink(&one, &two).unwrap();
+        git(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "includeIf.gitdir:/nowhere/.path",
+                &git_path(&one),
+            ],
+        );
+
+        let error = assert_refused(confined(own_git_dir(&repo), &[&repo]).repository(&repo));
+
+        assert!(error.contains("links"), "{error}");
     }
 
     /// An include whose file sets nothing, or does not exist yet, is still a
