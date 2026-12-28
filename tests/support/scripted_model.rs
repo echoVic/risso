@@ -334,7 +334,9 @@ impl Reply {
     }
 
     /// Returning `Some` asks for another observation. `None` plays the final
-    /// answer. Start the timeout at the first poll, after earlier script entries.
+    /// answer. The condition must hold within 30 seconds, counted from the first
+    /// poll (after earlier script entries); otherwise the reply panics with the
+    /// condition and the poll count.
     pub fn poll_until(
         condition: &'static str,
         mut poll: impl FnMut(&Request, usize) -> Option<Reply> + Send + 'static,

@@ -920,6 +920,10 @@ fn cmd_e_014_only_unobserved_background_exits_are_announced_after_tool_results()
     };
     let failed = notice_for(&a, "failed", "3", format!("A{:08191}", 3));
     assert!(failed.contains("Inspect the output before continuing"));
+    assert!(
+        !failed.contains("earlier byte"),
+        "A's exact 8 KiB needs no omission note"
+    );
     let completed = notice_for(&b, "completed", "0", format!("B{:08191}", 0));
     assert!(completed.contains("[1 earlier byte"));
     assert!(completed.contains("task_read_output"));

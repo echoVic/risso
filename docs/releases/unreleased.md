@@ -14,5 +14,5 @@
 ## Compatibility
 
 - The changed `task_read_output` description changes the cached request prefix once for every session after upgrading.
-- Pipe commands the model starts now have closed stdin. A background command kept alive by reading stdin (for example, `read` or `cat`) exits immediately. Use `sleep` to keep a command running or a PTY for input (`terminal: "pty"` in `bash`, `tty: true` in `command/exec`).
+- Pipe commands the model starts now have closed stdin. A background command kept alive by reading stdin (for example, `read` or `cat`) exits immediately. Use `sleep` to keep a command running or a PTY for input (`terminal: "pty"` in `bash`).
 - The harness contract documents the numeric bounds, and the harness contract and JSONL page document `tool.output.delta`.
