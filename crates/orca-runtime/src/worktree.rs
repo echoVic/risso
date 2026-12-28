@@ -549,6 +549,24 @@ mod tests {
         }
     }
 
+    /// A session whose commands run in the sandbox of a folder the person
+    /// has not trusted gets no worktree: making one would run git, and with
+    /// it the repository's configuration, outside the sandbox. Nothing is
+    /// made.
+    #[test]
+    fn no_worktree_is_made_in_a_folder_that_is_not_trusted() {
+        let _home = crate::history::isolated_test_orca_home();
+        let repo = committed_repository();
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.approval_mode = orca_core::approval_types::ApprovalMode::AutoEdit;
+        crate::command::config::accept_workspace(&mut config, repo.path()).unwrap();
+
+        let error = WorktreeGuard::create(repo.path(), &config).expect_err("refused");
+
+        assert!(error.to_string().contains("not trusted"), "{error}");
+        assert!(!repo.path().join(".risso").exists(), "nothing is made");
+    }
+
     /// A repository the session accepted, in a folder its commands can
     /// write, could have its path given to another folder between the check
     /// and git: it gets no worktree, and nothing is made in it.
@@ -561,6 +579,7 @@ mod tests {
         let trust = GitTrust {
             accepted_git_dir: orca_tools::git_guard::own_git_dir(&repo),
             writable_roots: Some(vec![fixture.path().to_path_buf()]),
+            folder_untrusted: false,
         };
 
         let config = crate::runtime_tool_call::tests::test_config();
@@ -700,6 +719,7 @@ mod tests {
         let trust = GitTrust {
             accepted_git_dir: None,
             writable_roots: Some(vec![repo.path().to_path_buf()]),
+            folder_untrusted: false,
         };
 
         let config = crate::runtime_tool_call::tests::test_config();

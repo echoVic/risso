@@ -98,11 +98,23 @@ pub(crate) fn protected_metadata_for_writes(
 
 /// What git may run in outside the sandbox for a session with `config` in
 /// `cwd`: the repository the workspace had when the session accepted it, or
-/// one outside every folder the session's commands can write. Commands
-/// without a sandbox can write anywhere, so then nothing is narrowed; a
-/// sandbox that cannot be decided counts as one.
+/// one outside every folder the session's commands can write; nothing in a
+/// folder the person has not trusted, where the folder trust gate applies.
+/// Commands without a sandbox can write anywhere, so then nothing is
+/// narrowed; a sandbox that cannot be decided counts as one.
 pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::git_guard::GitTrust {
-    let accepted_git_dir = config.tools.workspace_git_dir.clone();
+    // A folder the person has not trusted may have come with its
+    // repository, so where its sandbox applies no git runs outside it.
+    let folder_untrusted = should_apply_folder_trust_gate(
+        config.approval_mode,
+        &protocol::CommandExecOptions::default(),
+        config.active_permission_profile.as_ref(),
+    ) && !orca_core::config::folder_trust::is_trusted(cwd);
+    let accepted_git_dir = config
+        .tools
+        .workspace_git_dir
+        .clone()
+        .filter(|_| !folder_untrusted);
     let sandbox = bash_sandbox_for_cwd(config, cwd).ok();
     if sandbox
         .as_ref()
@@ -111,6 +123,7 @@ pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::g
         return orca_tools::git_guard::GitTrust {
             accepted_git_dir,
             writable_roots: None,
+            folder_untrusted: false,
         };
     }
     // As many folders as a command of the session can write, and more: the
@@ -132,6 +145,7 @@ pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::g
     orca_tools::git_guard::GitTrust {
         accepted_git_dir,
         writable_roots: Some(roots),
+        folder_untrusted,
     }
 }
 
@@ -959,8 +973,16 @@ mod write_tool_tests {
         let mut sandboxed = config(ApprovalMode::AutoEdit, None);
         crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
 
+        orca_core::config::folder_trust::set_trust_with_config_dir(
+            &workspace,
+            crate::history::isolated_test_orca_home(),
+            orca_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+
         let trust = git_trust_for_cwd(&sandboxed, &workspace);
 
+        assert!(!trust.folder_untrusted);
         assert_eq!(trust.accepted_git_dir, Some(workspace.join(".git")));
         let roots = trust.writable_roots.expect("a sandbox has writable roots");
         assert!(roots.contains(&workspace), "{roots:?}");
@@ -971,6 +993,27 @@ mod write_tool_tests {
             git_trust_for_cwd(&unconfined, &workspace).writable_roots,
             None
         );
+    }
+
+    /// In a folder the person has not trusted, a session whose commands run
+    /// in its sandbox runs no git outside the sandbox: its repository may
+    /// have come with the folder. Without a sandbox nothing changes.
+    #[test]
+    fn git_trust_runs_no_host_git_for_a_folder_that_is_not_trusted() {
+        let _home = crate::history::isolated_test_orca_home();
+        let cwd = tempfile::tempdir().unwrap();
+        let workspace = cwd.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join(".git")).unwrap();
+        let mut sandboxed = config(ApprovalMode::AutoEdit, None);
+        crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
+
+        let trust = git_trust_for_cwd(&sandboxed, &workspace);
+
+        assert!(trust.folder_untrusted);
+        assert_eq!(trust.accepted_git_dir, None);
+        let mut unconfined = sandboxed;
+        unconfined.approval_mode = ApprovalMode::FullAuto;
+        assert!(!git_trust_for_cwd(&unconfined, &workspace).folder_untrusted);
     }
 
     #[test]

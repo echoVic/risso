@@ -60,6 +60,10 @@ pub struct GitTrust {
     /// without a sandbox and can write anywhere, so nothing here is
     /// narrower than what they can do already.
     pub writable_roots: Option<Vec<PathBuf>>,
+    /// The folder is one the person has not trusted, in a session whose
+    /// commands run in its sandbox: its repository may have come with it,
+    /// so no git runs outside the sandbox for it.
+    pub folder_untrusted: bool,
 }
 
 /// A repository git may run in outside the sandbox: the git program that
@@ -92,6 +96,12 @@ impl GitTrust {
 
     /// [`GitTrust::repository`] with git looked up on the search path `path`.
     fn repository_on(&self, cwd: &Path, path: Option<&OsStr>) -> Result<TrustedRepository, String> {
+        if self.folder_untrusted {
+            return Err(format!(
+                "refusing to run git outside the sandbox: {} is in a folder that is not trusted, so its repository's configuration does not run outside the sandbox; trust the folder to give a subagent its own worktree",
+                cwd.display()
+            ));
+        }
         let program = git_program_in(path, self.writable_roots.as_deref().unwrap_or_default())?;
         let mut command = guarded_command(&program, cwd);
         command.args([
@@ -622,6 +632,7 @@ mod tests {
         GitTrust {
             accepted_git_dir: accepted,
             writable_roots: Some(writable.iter().map(|root| root.to_path_buf()).collect()),
+            folder_untrusted: false,
         }
     }
 
@@ -704,6 +715,23 @@ mod tests {
         );
 
         assert!(error.contains("own .git folder"), "{error}");
+    }
+
+    /// In a folder the person has not trusted no git runs outside the
+    /// sandbox at all: the refusal comes before git is even looked up.
+    #[test]
+    fn no_git_runs_outside_the_sandbox_for_a_folder_that_is_not_trusted() {
+        let (fixture, repo) = repository();
+        let nowhere = fixture.path().join("no-git-here");
+        std::fs::create_dir(&nowhere).unwrap();
+        let untrusted = GitTrust {
+            folder_untrusted: true,
+            ..confined(own_git_dir(&repo), &[&repo])
+        };
+
+        let error = assert_refused(untrusted.repository_on(&repo, Some(&search_path(&[&nowhere]))));
+
+        assert!(error.contains("not trusted"), "{error}");
     }
 
     #[test]
