@@ -1733,12 +1733,10 @@ fn spawn_async_subagent_worker(
         worker_args.extend(["--base-url".to_string(), base_url.to_string()]);
     }
     if let Some(worktree) = worktree {
-        worker_args.extend([
-            "--worktree-repo-root".to_string(),
-            worktree.repo_root.to_string_lossy().into_owned(),
-            "--worktree-path".to_string(),
-            worktree.path.to_string_lossy().into_owned(),
-        ]);
+        worker_args.extend(worktree_arguments(
+            worktree,
+            config.tools.workspace_git_dir.as_deref(),
+        ));
     }
     #[cfg(windows)]
     {
@@ -1873,6 +1871,32 @@ fn spawn_async_subagent_worker_via_runner(
         return Err(error);
     }
     Ok((child, process_job))
+}
+
+/// The worker's arguments that hand it its worktree: the repository and the
+/// worktree, and the repository folder the parent accepted with its
+/// workspace (`accepted_git_dir`), so that the worker's cleanup checks the
+/// repository as the parent's would. They travel on the worker's command
+/// line, which Risso sets when it starts the worker (on Windows through the
+/// runner's input pipe), where the session's sandboxed commands cannot
+/// change them.
+fn worktree_arguments(
+    worktree: &AsyncSubagentWorktree,
+    accepted_git_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut arguments = vec![
+        "--worktree-repo-root".to_string(),
+        worktree.repo_root.to_string_lossy().into_owned(),
+        "--worktree-path".to_string(),
+        worktree.path.to_string_lossy().into_owned(),
+    ];
+    if let Some(accepted) = accepted_git_dir {
+        arguments.extend([
+            "--worktree-accepted-git-dir".to_string(),
+            accepted.to_string_lossy().into_owned(),
+        ]);
+    }
+    arguments
 }
 
 #[cfg(not(windows))]
@@ -2997,6 +3021,29 @@ mod tests {
         assert!(shown.contains("Worktree preserved"), "{shown}");
         assert!(shown.contains(&why), "{shown}");
         assert!(path.exists());
+    }
+
+    /// The worker gets the repository folder the parent accepted with its
+    /// worktree, and none without one.
+    #[test]
+    fn the_worker_is_handed_the_accepted_repository_with_its_worktree() {
+        let worktree = AsyncSubagentWorktree {
+            repo_root: PathBuf::from("/work/repo"),
+            path: PathBuf::from("/work/repo/.risso/worktrees/subagent-1"),
+        };
+
+        assert_eq!(
+            worktree_arguments(&worktree, Some(Path::new("/work/repo/.git"))),
+            [
+                "--worktree-repo-root",
+                "/work/repo",
+                "--worktree-path",
+                "/work/repo/.risso/worktrees/subagent-1",
+                "--worktree-accepted-git-dir",
+                "/work/repo/.git",
+            ]
+        );
+        assert_eq!(worktree_arguments(&worktree, None).len(), 4);
     }
 
     #[test]
