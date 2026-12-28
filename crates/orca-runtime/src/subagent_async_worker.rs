@@ -1921,11 +1921,22 @@ fn finish_async_worker_worktree(
 ) -> Option<crate::worktree::WorktreeOutcome> {
     worktree.and_then(|worktree| {
         if owns_worktree {
-            WorktreeGuard::finish_existing(worktree.repo_root, worktree.path, config).ok()
+            // A cleanup that is refused or fails keeps the worktree; it is
+            // reported as kept, with why, not left out.
+            let path = worktree.path.clone();
+            Some(
+                WorktreeGuard::finish_existing(worktree.repo_root, worktree.path, config)
+                    .unwrap_or_else(|error| crate::worktree::WorktreeOutcome {
+                        path,
+                        preserved: true,
+                        kept_because: Some(error.to_string()),
+                    }),
+            )
         } else {
             Some(crate::worktree::WorktreeOutcome {
                 path: worktree.path,
                 preserved: true,
+                kept_because: None,
             })
         }
     })
@@ -2927,6 +2938,65 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         worker.join().unwrap();
+    }
+
+    /// A detached worker's worktree whose removal is refused is reported
+    /// as kept, with why, where its outcome is shown, instead of being left
+    /// out of the completion.
+    #[test]
+    fn a_refused_detached_cleanup_is_reported_as_preserved_with_its_reason() {
+        let _home = crate::history::isolated_test_orca_home();
+        let repo = tempfile::tempdir().expect("repo");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {}", args.join(" "));
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        let path = repo.path().join("worktree");
+        git(&["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+        // A sandboxed session that accepted no repository: the repository,
+        // in a folder its commands can write, is refused.
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.approval_mode = ApprovalMode::AutoEdit;
+
+        let outcome = finish_async_worker_worktree(
+            Some(AsyncSubagentWorktree {
+                repo_root: repo.path().to_path_buf(),
+                path: path.clone(),
+            }),
+            true,
+            &config,
+        )
+        .expect("the outcome is reported");
+
+        assert!(outcome.preserved);
+        let why = outcome.kept_because.clone().unwrap_or_default();
+        assert!(
+            why.contains("refusing to run git outside the sandbox"),
+            "{why}"
+        );
+        let mut shown = String::new();
+        crate::runtime_subagent_call::append_worktree_outcome(&mut shown, Some(&outcome));
+        assert!(shown.contains("Worktree preserved"), "{shown}");
+        assert!(shown.contains(&why), "{shown}");
+        assert!(path.exists());
     }
 
     #[test]

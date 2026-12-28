@@ -14,6 +14,9 @@ const WORKTREE_GIT_RETAINED_BYTES: usize = 64 * 1024;
 pub struct WorktreeOutcome {
     pub path: PathBuf,
     pub preserved: bool,
+    /// Why the worktree was kept although it may have no changes: its
+    /// removal was refused or failed. Shown with the outcome.
+    pub kept_because: Option<String>,
 }
 
 #[derive(Debug)]
@@ -244,6 +247,7 @@ fn finish_in(
     Ok(WorktreeOutcome {
         path,
         preserved: dirty,
+        kept_because: None,
     })
 }
 

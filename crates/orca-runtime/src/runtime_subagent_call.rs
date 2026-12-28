@@ -2698,6 +2698,7 @@ impl SyncWorktreeExecution {
             Self::Inherited(binding) => Ok(Some(WorktreeOutcome {
                 path: PathBuf::from(binding.path),
                 preserved: true,
+                kept_because: None,
             })),
         }
     }
@@ -3506,6 +3507,9 @@ pub(crate) fn append_worktree_outcome(output: &mut String, outcome: Option<&Work
             "\n\nWorktree {status}: {}",
             outcome.path.display()
         ));
+        if let Some(why) = &outcome.kept_because {
+            output.push_str(&format!(" (not removed: {why})"));
+        }
     }
 }
 

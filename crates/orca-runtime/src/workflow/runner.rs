@@ -357,6 +357,7 @@ impl WorkflowChildWorktree {
             Self::Inherited(binding) => Ok(Some(WorktreeOutcome {
                 path: PathBuf::from(binding.path),
                 preserved: true,
+                kept_because: None,
             })),
         }
     }
@@ -367,10 +368,12 @@ impl WorkflowChildWorktree {
             Self::Fresh(guard) => Some(WorktreeOutcome {
                 path: guard.path().to_path_buf(),
                 preserved: true,
+                kept_because: None,
             }),
             Self::Inherited(binding) => Some(WorktreeOutcome {
                 path: PathBuf::from(binding.path),
                 preserved: true,
+                kept_because: None,
             }),
         }
     }
@@ -3297,6 +3300,9 @@ fn append_worktree_outcome(output: &mut String, outcome: Option<&WorktreeOutcome
             "\n\nWorktree {status}: {}",
             outcome.path.display()
         ));
+        if let Some(why) = &outcome.kept_because {
+            output.push_str(&format!(" (not removed: {why})"));
+        }
     }
 }
 
