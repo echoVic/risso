@@ -9,8 +9,8 @@ use orca_tools::{TEST_BRAVE_ORIGIN, TEST_DEEPSEEK_WEB_ORIGIN, TEST_EXA_ORIGIN};
 use serde_json::{Value, json};
 
 use crate::command_tools::{
-    assert_waited, call, command_id, command_result, error, failed_command, listed_status, output,
-    result, run, task_id, tool_text, truncated_page, unused_port,
+    assert_page_cut, assert_waited, call, command_id, command_result, error, failed_command,
+    listed_status, output, result, run, spill_dir, task_id, tool_text, truncated_page, unused_port,
 };
 use crate::risso::{TEST_KEY, TestEnv, platform_command};
 use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, saved_result_tokens};
@@ -618,25 +618,6 @@ fn cmd_i_010_fetched_pages_have_distinct_markers_only_in_the_model_messages() {
     );
 }
 
-fn assert_page_cut(request: &Request, original: &str, limit: usize) {
-    let result = tool_text(request);
-    let page = result
-        .strip_suffix("\n[output truncated]")
-        .expect("truncation notice");
-    let (head, tail) = page
-        .split_once("\n[... tool output micro-compacted ...]\n")
-        .expect("omission between the two ends");
-    assert!(!head.is_empty() && original.starts_with(head));
-    assert!(!tail.is_empty() && original.ends_with(tail));
-    // Rounding the two ends down to complete UTF-8 characters can leave
-    // a few bytes unused. A smaller cap must not pass as the requested one.
-    assert!(
-        (limit - 7..=limit).contains(&page.len()),
-        "got {} bytes with limit {limit}",
-        page.len()
-    );
-}
-
 #[test]
 fn cmd_i_011_fetch_uses_the_smaller_of_100000_bytes_and_the_output_limit() {
     let head = format!("首{}", "开".repeat(16_665));
@@ -1218,14 +1199,7 @@ fn cmd_i_017_fetch_saves_only_above_12500_tokens() {
             .run();
         run.expect(0, "success");
         let requests = model.finish();
-        let session = run.completed()["session_id"]
-            .as_str()
-            .expect("saved session");
-        let dir = env
-            .home()
-            .join("session-results")
-            .join(session)
-            .join("spill");
+        let dir = spill_dir(&env, &run);
         if should_save {
             let path = Path::new(
                 requests[1]

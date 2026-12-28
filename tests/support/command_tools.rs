@@ -3,12 +3,13 @@
 
 use std::borrow::Cow;
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::inspect::messages;
-use crate::risso::TestEnv;
+use crate::risso::{ExecRun, TestEnv};
 use crate::scripted_model::{Reply, Request, ScriptedModel, calls};
 
 pub fn call(id: &str, name: &str, args: Value) -> Reply {
@@ -46,6 +47,35 @@ pub fn error(request: &Request) -> &str {
 /// The model's tool text without the external-data lines.
 pub fn tool_text(request: &Request) -> Cow<'_, str> {
     orca_core::external_content::unmark(request.last_tool_content().expect("tool result"))
+}
+
+pub fn assert_page_cut(request: &Request, original: &str, limit: usize) {
+    let result = tool_text(request);
+    let page = result
+        .strip_suffix("\n[output truncated]")
+        .expect("truncation notice");
+    let (head, tail) = page
+        .split_once("\n[... tool output micro-compacted ...]\n")
+        .expect("omission between the two ends");
+    assert!(!head.is_empty() && original.starts_with(head));
+    assert!(!tail.is_empty() && original.ends_with(tail));
+    // Rounding the two ends down to complete UTF-8 characters can leave
+    // a few bytes unused. A smaller cap must not pass as the requested one.
+    assert!(
+        (limit - 7..=limit).contains(&page.len()),
+        "got {} bytes with limit {limit}",
+        page.len()
+    );
+}
+
+pub fn spill_dir(env: &TestEnv, run: &ExecRun) -> PathBuf {
+    let session = run.completed()["session_id"]
+        .as_str()
+        .expect("saved session");
+    env.home()
+        .join("session-results")
+        .join(session)
+        .join("spill")
 }
 
 /// Drop the listener before the direct fetch so the connection is refused.
