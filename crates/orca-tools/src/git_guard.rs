@@ -64,6 +64,13 @@ pub struct GitTrust {
     /// commands run in its sandbox: its repository may have come with it,
     /// so no git runs outside the sandbox for it.
     pub folder_untrusted: bool,
+    /// Protected folders (`.git` and the like) a permission profile or a
+    /// `request_permissions` approval opened for the session's commands to
+    /// write. A repository whose git folders lie in one, or hold one, is
+    /// refused, the workspace's own as accepted too: they could have changed
+    /// its configuration, and the exception for the workspace's own holds
+    /// only while the sandbox keeps its git folder read-only.
+    pub opened_metadata: Vec<PathBuf>,
 }
 
 /// A repository git may run in outside the sandbox: the git program that
@@ -84,8 +91,9 @@ impl GitTrust {
     /// the sandbox. In a session whose commands run in a sandbox that is the
     /// workspace's own repository as it was when the session accepted the
     /// workspace, or one whose folder the session's commands cannot write;
-    /// every configuration file git reads for it is inside that folder or
-    /// outside what the commands can write; and a configuration file in the
+    /// no grant opened its git folders for them to write; every
+    /// configuration file git reads for it is inside that folder or outside
+    /// what the commands can write; and a configuration file in the
     /// repository's git folders has no other name, a hard link through
     /// which it could be changed. Otherwise the commands could have made the
     /// repository, or changed what it runs.
@@ -136,6 +144,9 @@ impl GitTrust {
         let Some(roots) = &self.writable_roots else {
             return Ok(repository);
         };
+        // A git folder opened for the commands to write is theirs to change,
+        // so the exception below for the workspace's own does not hold.
+        self.refuse_opened(&repository)?;
         let roots: Vec<PathBuf> = roots.iter().map(|root| resolved(root)).collect();
         let git_dir = resolved(&repository.git_dir);
         let accepted = self.accepted_git_dir.as_deref().map(resolved);
@@ -196,6 +207,34 @@ impl GitTrust {
             }
         }
         Ok(repository)
+    }
+
+    /// Refuses `repository` when a grant opened one of its git folders for
+    /// the session's commands to write ([`GitTrust::opened_metadata`]): git
+    /// runs outside the sandbox for it only while they could not have
+    /// changed its configuration. [`GitTrust::repository`] checks this, and
+    /// it is checked again before git runs for a repository found earlier,
+    /// since a grant can come in between.
+    pub fn refuse_opened(&self, repository: &TrustedRepository) -> Result<(), String> {
+        if self.writable_roots.is_none() {
+            return Ok(());
+        }
+        let dirs = [
+            resolved(&repository.git_dir),
+            resolved(&repository.common_dir),
+        ];
+        match self.opened_metadata.iter().find(|folder| {
+            let folder = resolved(folder);
+            dirs.iter()
+                .any(|dir| dir.starts_with(&folder) || folder.starts_with(dir))
+        }) {
+            Some(folder) => Err(format!(
+                "refusing to run git outside the sandbox: a permission profile or a request_permissions approval opened {} for this session's commands to write, so they could have changed the configuration of the repository at {}",
+                folder.display(),
+                repository.git_dir.display()
+            )),
+            None => Ok(()),
+        }
     }
 }
 
@@ -719,6 +758,7 @@ mod tests {
             accepted_git_dir: accepted,
             writable_roots: Some(writable.iter().map(|root| root.to_path_buf()).collect()),
             folder_untrusted: false,
+            opened_metadata: Vec::new(),
         }
     }
 
@@ -801,6 +841,46 @@ mod tests {
         );
 
         assert!(error.contains("own .git folder"), "{error}");
+    }
+
+    /// A git folder a permission profile or a `request_permissions` approval
+    /// opened for the session's commands to write is theirs to change: its
+    /// repository is refused, the workspace's own as accepted too, and so is
+    /// a linked worktree whose git folder lies in it. Without such a grant
+    /// both are used.
+    #[test]
+    fn a_repository_whose_git_folder_a_grant_opened_is_refused() {
+        let (_fixture, repo) = repository();
+        let linked = repo.with_file_name("linked");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", &git_path(&linked)],
+        );
+        let opened = vec![repo.join(".git")];
+
+        let error = assert_refused(
+            GitTrust {
+                opened_metadata: opened.clone(),
+                ..confined(own_git_dir(&repo), &[&repo])
+            }
+            .repository(&repo),
+        );
+
+        assert!(
+            error.contains("request_permissions approval opened"),
+            "{error}"
+        );
+        assert_refused(
+            GitTrust {
+                opened_metadata: opened,
+                ..confined(None, &[&linked])
+            }
+            .repository(&linked),
+        );
+        let accepted = confined(own_git_dir(&repo), &[&repo]).repository(&repo);
+        assert!(accepted.is_ok(), "{accepted:?}");
+        let from_linked = confined(None, &[&linked]).repository(&linked);
+        assert!(from_linked.is_ok(), "{from_linked:?}");
     }
 
     /// In a folder the person has not trusted no git runs outside the

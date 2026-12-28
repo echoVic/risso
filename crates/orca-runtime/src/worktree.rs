@@ -291,13 +291,20 @@ const GITDIR_FILE_BYTES: u64 = 4096;
 /// `repository` otherwise. Its status is read as `git_status` reads one for
 /// a session with `config`, in the sandbox the session's commands get, with
 /// `admin_dir`, the git folder the repository keeps for the worktree, named
-/// explicitly.
+/// explicitly. Refused, keeping the worktree, once a grant has opened the
+/// repository's git folders for the session's commands to write.
 fn finish_in(
     repository: &TrustedRepository,
     admin_dir: &Path,
     path: PathBuf,
     config: &RunConfig,
 ) -> io::Result<WorktreeOutcome> {
+    // A grant can have come since the repository was checked. git runs for
+    // it below on the host, and on Windows the check runs in a sandbox that
+    // lets the network through, so only while none has.
+    crate::server::git_trust_for_cwd(config, &path)
+        .refuse_opened(repository)
+        .map_err(io::Error::other)?;
     let named = crate::git_status_tool::NamedRepository {
         program: &repository.program,
         git_dir: admin_dir,
@@ -647,6 +654,42 @@ mod tests {
         }
     }
 
+    /// A grant that opens the repository's git folder for the session's
+    /// commands after a worktree of it was made, such as a
+    /// `request_permissions` approval, keeps git outside the sandbox away
+    /// from the repository when the worktree is finished: the finish is
+    /// refused, and the worktree is kept.
+    #[test]
+    fn a_worktree_whose_repository_a_grant_opened_since_is_kept() {
+        let _home = crate::history::isolated_test_orca_home();
+        let repo = committed_repository();
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.approval_mode = orca_core::approval_types::ApprovalMode::AutoEdit;
+        trust_on_windows(repo.path());
+        let guard = WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &config)
+            .expect("worktree");
+        let path = guard.path().to_path_buf();
+        let mut overlay = crate::runtime_permission::TurnPermissionOverlay::default();
+        overlay.merge_permissions(&crate::protocol::RequestPermissionProfile {
+            file_system: Some(crate::protocol::RequestFileSystemPermissions {
+                read: None,
+                write: Some(vec![repo.path().join(".git")]),
+                entries: None,
+            }),
+            network: None,
+        });
+
+        let error = guard.finish().expect_err("refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("request_permissions approval opened"),
+            "{error}"
+        );
+        assert!(path.join("tracked.txt").exists(), "the worktree is kept");
+    }
+
     /// A worktree known only from records, as a detached worker knows its
     /// own, is removed only after its repository passes the check again:
     /// in a sandboxed session a repository in a temporary folder (which the
@@ -749,6 +792,7 @@ mod tests {
             accepted_git_dir: orca_tools::git_guard::own_git_dir(&repo),
             writable_roots: Some(vec![fixture.path().to_path_buf()]),
             folder_untrusted: false,
+            opened_metadata: Vec::new(),
         };
 
         let config = crate::runtime_tool_call::tests::test_config();
@@ -880,6 +924,42 @@ mod tests {
         );
     }
 
+    /// A repository whose git folder a permission profile or a
+    /// `request_permissions` approval opened for the session's commands to
+    /// write gets no worktree, the workspace's own as accepted too: they
+    /// could have changed its configuration, which git would run outside the
+    /// sandbox. It is refused before git adds anything, and nothing is made;
+    /// without such a grant the worktree is made.
+    #[test]
+    fn no_worktree_is_made_for_a_repository_whose_git_folder_a_grant_opened() {
+        let repo = committed_repository();
+        let accepted = GitTrust {
+            accepted_git_dir: orca_tools::git_guard::own_git_dir(repo.path()),
+            writable_roots: Some(vec![repo.path().to_path_buf()]),
+            folder_untrusted: false,
+            opened_metadata: Vec::new(),
+        };
+        let opened = GitTrust {
+            opened_metadata: vec![repo.path().join(".git")],
+            ..accepted.clone()
+        };
+        let config = crate::runtime_tool_call::tests::test_config();
+
+        let error =
+            WorktreeGuard::create_with_trust(repo.path(), &opened, &config).expect_err("refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("request_permissions approval opened"),
+            "{error}"
+        );
+        assert!(!repo.path().join(".risso").exists(), "nothing is made");
+        let guard = WorktreeGuard::create_with_trust(repo.path(), &accepted, &config)
+            .expect("no grant opened the git folder");
+        assert!(guard.path().join("tracked.txt").exists());
+    }
+
     /// A session whose commands run in a sandbox gets no worktree of a
     /// repository they could have made: one that was not there when the
     /// session accepted the workspace.
@@ -890,6 +970,7 @@ mod tests {
             accepted_git_dir: None,
             writable_roots: Some(vec![repo.path().to_path_buf()]),
             folder_untrusted: false,
+            opened_metadata: Vec::new(),
         };
 
         let config = crate::runtime_tool_call::tests::test_config();

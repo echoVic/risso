@@ -558,6 +558,7 @@ mod tests {
             accepted_git_dir: None,
             writable_roots: Some(vec![workspace.clone()]),
             folder_untrusted: false,
+            opened_metadata: Vec::new(),
         };
         let accepted = orca_tools::git_guard::GitTrust {
             accepted_git_dir: orca_tools::git_guard::own_git_dir(&workspace),
