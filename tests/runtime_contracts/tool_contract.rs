@@ -54,7 +54,32 @@ fn read_file_emits_tool_request_and_completed_events() {
 #[test]
 fn git_status_emits_completed_tool_event() {
     let _guard = tool_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    // On Windows git cannot start in the sandbox of a folder that is not
+    // trusted, so git_status runs there in a trusted repository.
+    #[cfg(windows)]
+    let _trusted = {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(project.path())
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        orca_core::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            orca_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .expect("trust the project");
+        command
+            .current_dir(project.path())
+            .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME");
+        (home, project)
+    };
+    let output = command
         .args([
             "exec",
             "--output-format",

@@ -4,6 +4,14 @@
 //! file system monitor, hooks, content filters) runs with no more access than
 //! the session's commands. Where those run without a sandbox, git runs on the
 //! host, with the options of [`orca_tools::git::STATUS_ARGS`].
+//!
+//! On Windows git cannot start in the AppContainer the sandbox uses without
+//! network access: git opens the NUL device on every start, and an
+//! AppContainer cannot open it. There git runs in the restricted-token
+//! sandbox instead, which keeps writes to the session's writable folders but
+//! does not isolate the network. The strict read-only sandbox of a folder
+//! that is not trusted needs the AppContainer to keep its reads narrow, so
+//! there `git_status` is refused.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -22,6 +30,14 @@ use crate::shell_session::{
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// An empty configuration file on every platform.
 const NO_GLOBAL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Whether git runs in a sandbox that lets the network through: only on
+/// Windows, where the sandbox that isolates the network (an AppContainer)
+/// cannot start git, as the module says.
+const GIT_SANDBOX_NETWORK: bool = cfg!(windows);
+
+/// Why `git_status` is refused in the strict read-only sandbox on Windows.
+pub(crate) const WINDOWS_STRICT_SANDBOX_REFUSAL: &str = "git_status cannot run on Windows in the sandbox of a folder you have not trusted: git needs the NUL device, which that sandbox cannot open. Trust the folder to use git_status there.";
 
 /// Where `git status` runs.
 #[derive(Debug)]
@@ -46,20 +62,24 @@ pub(crate) fn status_launch(
         .map_err(|error| format!("cannot decide the sandbox git status runs in: {error}"))?;
     let sandbox_mode = match sandbox.mode {
         ShellSandboxMode::DangerFullAccess => return Ok(StatusLaunch::Host(root)),
-        // git status needs no network.
+        // git status needs no network; see GIT_SANDBOX_NETWORK for Windows.
         ShellSandboxMode::WorkspaceWrite {
             exclude_tmpdir_env_var,
             exclude_slash_tmp,
             ..
         } => ShellSandboxMode::WorkspaceWrite {
-            network_access: false,
+            network_access: GIT_SANDBOX_NETWORK,
             exclude_tmpdir_env_var,
             exclude_slash_tmp,
         },
         ShellSandboxMode::ReadOnly {
+            allow_global_read: false,
+            ..
+        } if cfg!(windows) => return Err(WINDOWS_STRICT_SANDBOX_REFUSAL.to_string()),
+        ShellSandboxMode::ReadOnly {
             allow_global_read, ..
         } => ShellSandboxMode::ReadOnly {
-            network_access: false,
+            network_access: GIT_SANDBOX_NETWORK,
             allow_global_read,
         },
     };
@@ -324,12 +344,14 @@ mod tests {
     #[test]
     fn git_status_runs_in_the_sandbox_the_session_commands_get() {
         let _home = crate::history::isolated_test_orca_home();
+        // Without network, except on Windows (see GIT_SANDBOX_NETWORK).
+        let network_access = super::GIT_SANDBOX_NETWORK;
         let read_only = |allow_global_read| ShellSandboxMode::ReadOnly {
-            network_access: false,
+            network_access,
             allow_global_read,
         };
         let workspace_write = ShellSandboxMode::WorkspaceWrite {
-            network_access: false,
+            network_access,
             exclude_tmpdir_env_var: false,
             exclude_slash_tmp: false,
         };
@@ -359,7 +381,16 @@ mod tests {
                     extends: None,
                 });
 
-            let launch = status_launch(&config, &workspace, None).unwrap();
+            let launch = status_launch(&config, &workspace, None);
+            if cfg!(windows) && expected == Some(read_only(false)) {
+                assert_eq!(
+                    launch.unwrap_err(),
+                    super::WINDOWS_STRICT_SANDBOX_REFUSAL,
+                    "{mode:?}"
+                );
+                continue;
+            }
+            let launch = launch.unwrap();
 
             match (launch, expected) {
                 (StatusLaunch::Host(root), None) => assert_eq!(root, workspace),
@@ -378,6 +409,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// On Windows git_status reports the status from the sandbox of a folder
+    /// the person trusts, and is refused in a folder that is not trusted,
+    /// whose sandbox cannot start git.
+    #[cfg(windows)]
+    #[test]
+    fn git_status_on_windows_runs_in_a_trusted_folder_and_is_refused_in_another() {
+        let _home = crate::history::isolated_test_orca_home();
+        let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit, true);
+        assert!(matches!(
+            status_launch(&config, &workspace, None).unwrap(),
+            StatusLaunch::Sandboxed(_)
+        ));
+
+        let trusted = execute(&request(), &config, &workspace, 64 * 1024, || false);
+
+        assert_eq!(output(&trusted), " M tracked.txt\n");
+        let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit, false);
+        let untrusted = execute(&request(), &config, &workspace, 64 * 1024, || false);
+        assert_eq!(untrusted.status, ToolStatus::Failed, "{untrusted:?}");
+        assert_eq!(
+            untrusted.error.as_deref(),
+            Some(super::WINDOWS_STRICT_SANDBOX_REFUSAL)
+        );
     }
 
     #[cfg(unix)]

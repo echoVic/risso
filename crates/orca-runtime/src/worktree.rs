@@ -356,6 +356,20 @@ mod tests {
         repo
     }
 
+    /// On Windows, trusts `folder` in the test home: git cannot start in
+    /// the sandbox of a folder that is not trusted there, so a worktree's
+    /// status is read only in a trusted one (see `crate::git_status_tool`).
+    fn trust_on_windows(folder: &Path) {
+        if cfg!(windows) {
+            orca_core::config::folder_trust::set_trust_with_config_dir(
+                folder,
+                crate::history::isolated_test_orca_home(),
+                orca_core::config::folder_trust::TrustLevel::Trusted,
+            )
+            .unwrap();
+        }
+    }
+
     /// Makes `folder` a repository with one commit.
     fn commit_repository_in(folder: &Path) {
         let git = |args: &[&str]| {
@@ -395,6 +409,7 @@ mod tests {
             let repo = committed_repository();
             let mut config = crate::runtime_tool_call::tests::test_config();
             config.approval_mode = mode;
+            trust_on_windows(repo.path());
 
             let clean =
                 WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &config)
@@ -430,6 +445,7 @@ mod tests {
                 let repo = committed_repository();
                 let mut config = crate::runtime_tool_call::tests::test_config();
                 config.approval_mode = mode;
+                trust_on_windows(repo.path());
                 let changed =
                     WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &config)
                         .expect("worktree");
