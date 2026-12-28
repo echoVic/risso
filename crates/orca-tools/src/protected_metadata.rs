@@ -433,6 +433,34 @@ mod tests {
         );
     }
 
+    /// The same holds when `.git` is a link to such a file: git follows the
+    /// link and reads the folder on its `gitdir:` line.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_a_linked_git_file_names_is_protected() {
+        let (_fixture, workspace) = workspace();
+        fs::remove_dir_all(workspace.join(".git")).unwrap();
+        fs::create_dir(workspace.join("metadata")).unwrap();
+        fs::write(workspace.join("metadata/config"), "original\n").unwrap();
+        fs::write(
+            workspace.join("gitfile"),
+            format!("gitdir: {}\n", workspace.join("metadata").display()),
+        )
+        .unwrap();
+        crate::tests::symlink("gitfile", workspace.join(".git")).unwrap();
+        let context = ToolContext::new(&workspace);
+
+        for (name, arguments) in [write_file("metadata/config"), edit("metadata/config")] {
+            let result = call(name, arguments, &context);
+
+            assert_refused(&result, ".git");
+        }
+        assert_eq!(
+            fs::read_to_string(workspace.join("metadata/config")).unwrap(),
+            "original\n"
+        );
+    }
+
     /// Where commands run without the sandbox, as in `full-auto`, the write
     /// tools may write the protected folders too.
     #[test]

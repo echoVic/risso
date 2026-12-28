@@ -269,11 +269,12 @@ fn has_one_name(file: &Path) -> Result<bool, String> {
 }
 
 /// The folder `root`'s own `.git` resolves to, as git finds it: the `.git`
-/// folder, or the folder a `.git` file names on its `gitdir:` line. `None`
-/// when there is none.
+/// folder, or the folder a `.git` file names on its `gitdir:` line, also
+/// when `.git` is a link to such a file (git follows it, and takes a
+/// relative `gitdir:` from `root`). `None` when there is none.
 pub fn own_git_dir(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
-    let metadata = std::fs::symlink_metadata(&dot_git).ok()?;
+    let metadata = std::fs::metadata(&dot_git).ok()?;
     if metadata.is_file() {
         let named = read_git_file(&dot_git)?;
         let named = if named.is_absolute() {
@@ -731,6 +732,22 @@ mod tests {
 
         let error = assert_refused(trust.repository(&worktree));
         assert!(error.contains("hard link"), "{error}");
+    }
+
+    /// A `.git` that links to a `.git` file leads where the file says, as
+    /// git follows it, a relative `gitdir:` taken from the workspace.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_link_to_a_git_file_names_the_repository_folder() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let real = fixture.path().join("real-git");
+        let workspace = fixture.path().join("workspace");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("gitfile"), "gitdir: ../real-git\n").unwrap();
+        crate::tests::symlink("gitfile", workspace.join(".git")).unwrap();
+
+        assert_eq!(own_git_dir(&workspace), Some(real));
     }
 
     #[test]
