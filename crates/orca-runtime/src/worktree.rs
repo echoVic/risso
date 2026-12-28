@@ -26,6 +26,9 @@ pub struct WorktreeGuard {
     /// The repository the worktree was made in, as [`GitTrust::repository`]
     /// checked it then: the worktree is removed in it.
     repository: TrustedRepository,
+    /// The git folder that repository keeps for the worktree: its status is
+    /// read with it named explicitly.
+    admin_dir: PathBuf,
     /// The settings of the session that asked for the worktree: its status
     /// is read in the sandbox they give.
     config: Box<RunConfig>,
@@ -92,10 +95,18 @@ impl WorktreeGuard {
             }
             return Err(error);
         }
+        let admin_dir = match worktree_admin_dir(&repository, &path) {
+            Ok(admin_dir) => admin_dir,
+            Err(error) => {
+                let _ = remove_worktree(&repository, &path);
+                return Err(error);
+            }
+        };
         Ok(Self {
             repo_root,
             path,
             repository,
+            admin_dir,
             config: Box::new(config.clone()),
         })
     }
@@ -112,10 +123,11 @@ impl WorktreeGuard {
         let Self {
             path,
             repository,
+            admin_dir,
             config,
             ..
         } = self;
-        finish_in(&repository, path, &config)
+        finish_in(&repository, &admin_dir, path, &config)
     }
 
     /// [`WorktreeGuard::finish`] for a worktree known only from records, as
@@ -130,7 +142,8 @@ impl WorktreeGuard {
         let repository = crate::server::git_trust_for_cwd(config, &path)
             .repository(&repo_root)
             .map_err(io::Error::other)?;
-        finish_in(&repository, path, config)
+        let admin_dir = worktree_admin_dir(&repository, &path)?;
+        finish_in(&repository, &admin_dir, path, config)
     }
 }
 
@@ -232,15 +245,63 @@ pub(crate) fn worktree_inside_repository(
     Ok(worktree)
 }
 
+/// The git folder `repository` keeps for the worktree at `path`, among
+/// `<common git folder>/worktrees`: the one whose `gitdir` file names
+/// `path`'s `.git`. It is found from the repository's side, which the
+/// session's sandboxed commands cannot write; the `.git` file in the
+/// worktree, which they can, is not read.
+fn worktree_admin_dir(repository: &TrustedRepository, path: &Path) -> io::Result<PathBuf> {
+    use std::io::Read;
+
+    let worktree = path.canonicalize()?;
+    for entry in fs::read_dir(repository.common_dir.join("worktrees"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let admin_dir = entry.path();
+        let mut named = String::new();
+        let read = fs::File::open(admin_dir.join("gitdir"))
+            .and_then(|file| file.take(GITDIR_FILE_BYTES).read_to_string(&mut named));
+        if read.is_err() {
+            continue;
+        }
+        let named = PathBuf::from(named.trim());
+        if named.file_name() == Some(std::ffi::OsStr::new(".git"))
+            && named.parent().and_then(|folder| folder.canonicalize().ok())
+                == Some(worktree.clone())
+        {
+            return Ok(admin_dir);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "found no git folder the repository keeps for the worktree at {}",
+            path.display()
+        ),
+    ))
+}
+
+/// The most of a worktree's `gitdir` file read to find the folder it names.
+const GITDIR_FILE_BYTES: u64 = 4096;
+
 /// Keeps the worktree at `path` when it has changes and removes it from
 /// `repository` otherwise. Its status is read as `git_status` reads one for
-/// a session with `config`: in the sandbox the session's commands get.
+/// a session with `config`, in the sandbox the session's commands get, with
+/// `admin_dir`, the git folder the repository keeps for the worktree, named
+/// explicitly.
 fn finish_in(
     repository: &TrustedRepository,
+    admin_dir: &Path,
     path: PathBuf,
     config: &RunConfig,
 ) -> io::Result<WorktreeOutcome> {
-    let dirty = crate::git_status_tool::worktree_has_changes(config, &path)?;
+    let named = crate::git_status_tool::NamedRepository {
+        git_dir: admin_dir,
+        common_dir: &repository.common_dir,
+    };
+    let dirty = crate::git_status_tool::worktree_has_changes(config, &path, &named)?;
     if !dirty {
         remove_worktree(repository, &path)?;
     }
@@ -478,6 +539,59 @@ mod tests {
         );
     }
 
+    /// A worktree's status is read from the git folder the repository keeps
+    /// for it, not through the `.git` file in the worktree, which the
+    /// subagent's commands can rewrite: pointing that file at a clean
+    /// repository does not hide the worktree's changes.
+    #[test]
+    fn a_rewritten_git_file_does_not_hide_a_worktree_s_changes() {
+        let _home = crate::history::isolated_test_orca_home();
+        for mode in [
+            orca_core::approval_types::ApprovalMode::FullAuto,
+            orca_core::approval_types::ApprovalMode::AutoEdit,
+        ] {
+            let repo = committed_repository();
+            let mut config = crate::runtime_tool_call::tests::test_config();
+            config.approval_mode = mode;
+            trust_on_windows(repo.path());
+            let changed =
+                WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &config)
+                    .expect("worktree");
+            std::fs::write(changed.path().join("tracked.txt"), "two\n").unwrap();
+            // A clean repository whose tracked.txt says what the worktree's
+            // says now.
+            let decoy = committed_repository();
+            std::fs::write(decoy.path().join("tracked.txt"), "two\n").unwrap();
+            let commit = Command::new("git")
+                .current_dir(decoy.path())
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qam",
+                    "two",
+                ])
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .unwrap();
+            assert!(commit.success());
+            let decoy_git_dir = decoy.path().join(".git").display().to_string();
+            std::fs::write(
+                changed.path().join(".git"),
+                format!("gitdir: {}\n", decoy_git_dir.replace('\\', "/")),
+            )
+            .unwrap();
+
+            let outcome = changed.finish().expect("finish the worktree");
+
+            assert!(outcome.preserved, "{mode:?}");
+            assert!(outcome.path.join("tracked.txt").exists(), "{mode:?}");
+        }
+    }
+
     /// A worktree known only from records, as a detached worker knows its
     /// own, is removed only after its repository passes the check again:
     /// in a sandboxed session a repository in a temporary folder (which the
@@ -698,6 +812,7 @@ mod tests {
             program: PathBuf::from("/usr/bin/git"),
             git_dir: PathBuf::from("/repo/.git"),
             work_tree: PathBuf::from("/repo"),
+            common_dir: PathBuf::from("/repo/.git"),
         };
 
         let command = repository.command(&add_worktree_args("/repo/.risso/worktrees/w"));

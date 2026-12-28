@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -21,10 +22,27 @@ pub fn status_or_cancel(
     max_bytes: usize,
     should_cancel: impl Fn() -> bool,
 ) -> ToolResult {
+    run_status(
+        request,
+        cwd,
+        STATUS_ARGS.iter().map(OsString::from).collect(),
+        max_bytes,
+        should_cancel,
+    )
+}
+
+/// Runs git status with `arguments` in `cwd` on the host.
+fn run_status(
+    request: &ToolRequest,
+    cwd: &Path,
+    arguments: Vec<OsString>,
+    max_bytes: usize,
+    should_cancel: impl Fn() -> bool,
+) -> ToolResult {
     if should_cancel() {
         return ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None);
     }
-    let mut command = status_command(cwd);
+    let mut command = status_command(cwd, arguments);
     crate::process::prepare_non_interactive_command(&mut command);
     let retained_bytes = max_bytes.clamp(
         MIN_GIT_STATUS_RETAINED_BYTES,
@@ -139,13 +157,49 @@ pub fn status_command_line() -> String {
         .join(" ")
 }
 
-/// `git status --short` in `cwd`; see [`STATUS_ARGS`]. git finds the
-/// repository from `cwd`: the variables that would point it at another
-/// one ([`crate::git_guard::GIT_REPOSITORY_ENV`]) are cleared.
-fn status_command(cwd: &Path) -> Command {
+/// [`STATUS_ARGS`] naming the git folder and the work tree explicitly
+/// (`--git-dir`, `--work-tree`), so git consults no `.git` in the work tree.
+/// The paths go to git in the spelling it takes
+/// ([`crate::git_guard::for_git`]).
+pub fn status_args_naming(git_dir: &Path, work_tree: &Path) -> Vec<OsString> {
+    let (options, subcommand) = STATUS_ARGS.split_at(STATUS_ARGS.len() - 2);
+    let mut arguments: Vec<OsString> = options.iter().map(OsString::from).collect();
+    let mut git_dir_argument = OsString::from("--git-dir=");
+    git_dir_argument.push(crate::git_guard::for_git(git_dir));
+    let mut work_tree_argument = OsString::from("--work-tree=");
+    work_tree_argument.push(crate::git_guard::for_git(work_tree));
+    arguments.push(git_dir_argument);
+    arguments.push(work_tree_argument);
+    arguments.extend(subcommand.iter().map(OsString::from));
+    arguments
+}
+
+/// [`status_or_cancel`] for the repository named by `git_dir` and
+/// `work_tree` ([`status_args_naming`]), run in `cwd`.
+pub fn status_naming_or_cancel(
+    request: &ToolRequest,
+    cwd: &Path,
+    git_dir: &Path,
+    work_tree: &Path,
+    max_bytes: usize,
+    should_cancel: impl Fn() -> bool,
+) -> ToolResult {
+    run_status(
+        request,
+        cwd,
+        status_args_naming(git_dir, work_tree),
+        max_bytes,
+        should_cancel,
+    )
+}
+
+/// `git` with `arguments` in `cwd`; see [`STATUS_ARGS`]. git finds the
+/// repository from `cwd` or the arguments: the variables that would point
+/// it at another one ([`crate::git_guard::GIT_REPOSITORY_ENV`]) are cleared.
+fn status_command(cwd: &Path, arguments: Vec<OsString>) -> Command {
     let mut command = Command::new("git");
     command
-        .args(STATUS_ARGS)
+        .args(arguments)
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -182,12 +236,44 @@ mod tests {
         assert_eq!(result.error.as_deref(), Some("git_status was cancelled"));
     }
 
+    /// A status run that names its repository passes the git folder and the
+    /// work tree before the subcommand, so no `.git` in the work tree is
+    /// consulted.
+    #[test]
+    fn a_status_run_can_name_its_repository() {
+        let arguments: Vec<_> = status_args_naming(
+            Path::new("/repo/.git/worktrees/w"),
+            Path::new("/repo/.risso/worktrees/w"),
+        )
+        .into_iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+
+        assert_eq!(
+            arguments,
+            [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "safe.bareRepository=explicit",
+                "--git-dir=/repo/.git/worktrees/w",
+                "--work-tree=/repo/.risso/worktrees/w",
+                "status",
+                "--short"
+            ]
+        );
+    }
+
     /// git runs outside the sandbox here, so a program the repository's own
     /// config names must not start: the file system monitor hook, and the
     /// hooks a write of the index runs. The output stays the same.
     #[test]
     fn git_status_turns_off_the_programs_a_repository_can_name() {
-        let command = status_command(Path::new("."));
+        let command = status_command(
+            Path::new("."),
+            STATUS_ARGS.iter().map(OsString::from).collect(),
+        );
 
         let arguments: Vec<_> = command
             .get_args()

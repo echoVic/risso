@@ -74,6 +74,9 @@ pub struct TrustedRepository {
     pub program: PathBuf,
     pub git_dir: PathBuf,
     pub work_tree: PathBuf,
+    /// The git folder its linked worktrees share (`--git-common-dir`),
+    /// resolved: where git keeps a worktree's own folder.
+    pub common_dir: PathBuf,
 }
 
 impl GitTrust {
@@ -120,11 +123,15 @@ impl GitTrust {
         };
         // The folder a linked worktree shares with its repository, printed
         // relative to `cwd` or absolute.
-        let common_dir = lines.next().map(|common| resolved(&cwd.join(common)));
+        let common_dir = lines.next().map_or_else(
+            || resolved(Path::new(git_dir)),
+            |common| resolved(&cwd.join(common)),
+        );
         let repository = TrustedRepository {
             program,
             git_dir: PathBuf::from(git_dir),
             work_tree: PathBuf::from(work_tree),
+            common_dir: common_dir.clone(),
         };
         let Some(roots) = &self.writable_roots else {
             return Ok(repository);
@@ -141,7 +148,7 @@ impl GitTrust {
             }
             accepted_path_is_kept(&git_dir, &resolved(&repository.work_tree), &roots)?;
         }
-        let git_dirs: Vec<PathBuf> = std::iter::once(git_dir.clone()).chain(common_dir).collect();
+        let git_dirs: Vec<PathBuf> = vec![git_dir.clone(), common_dir];
         let check = |written: &Path| -> Result<PathBuf, String> {
             let file = follow_checked(written, &roots, &git_dir)?;
             if !file.starts_with(&git_dir) && inside_any(&file, &roots) {
@@ -1046,6 +1053,7 @@ mod tests {
             program: PathBuf::from("/usr/bin/git"),
             git_dir: PathBuf::from("/repo/.git"),
             work_tree: PathBuf::from("/repo"),
+            common_dir: PathBuf::from("/repo/.git"),
         };
 
         let command = repository.command(&["status", "--short"]);

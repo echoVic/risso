@@ -55,13 +55,14 @@ fn read_file_emits_tool_request_and_completed_events() {
 fn git_status_emits_completed_tool_event() {
     let _guard = tool_cli_test_guard();
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
-    // On Windows git cannot start in the sandbox of a folder that is not
-    // trusted, so git_status runs there in a trusted repository, with the
-    // sandbox set up for it as the setup helper would.
+    // On Windows git_status runs only for a repository the session accepted,
+    // in a folder the person trusts, outside the temporary folders the
+    // session's commands can write; the sandbox is set up for it as the
+    // setup helper would.
     #[cfg(windows)]
     let _trusted = {
         let home = tempfile::tempdir().expect("home");
-        let project = tempfile::tempdir().expect("project");
+        let project = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("project");
         let init = Command::new("git")
             .args(["init", "-q"])
             .current_dir(project.path())

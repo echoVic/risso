@@ -49,6 +49,32 @@ pub(crate) enum StatusLaunch {
     Sandboxed(Box<ShellSessionCommand>),
 }
 
+/// On Windows git runs in a sandbox that lets the network through (see the
+/// module), so `git_status` runs there only for a repository git may run in
+/// outside the sandbox ([`orca_tools::git_guard::GitTrust::repository`]):
+/// the workspace's own `.git` as accepted, or one outside what the
+/// session's commands can write, with none of its configuration reached
+/// through such a folder. A repository those commands could have made or
+/// changed is refused.
+pub(crate) fn networked_sandbox_check(
+    trust: &orca_tools::git_guard::GitTrust,
+    root: &Path,
+) -> Result<(), String> {
+    trust.repository(root).map(drop).map_err(|reason| {
+        format!(
+            "git_status cannot run on Windows for this repository, since git runs there in a sandbox that lets the network through: {reason}"
+        )
+    })
+}
+
+/// A repository a status run names explicitly, so git consults no `.git` in
+/// the folder it runs in: the git folder the repository keeps for a
+/// worktree, and the git folder its worktrees share.
+pub(crate) struct NamedRepository<'a> {
+    pub git_dir: &'a Path,
+    pub common_dir: &'a Path,
+}
+
 /// Where `git status` in `cwd` runs for a session with `config`. With
 /// `pinned`, the resolved workspace the session accepted, `cwd` must still
 /// resolve to it.
@@ -56,6 +82,17 @@ pub(crate) fn status_launch(
     config: &RunConfig,
     cwd: &Path,
     pinned: Option<&Path>,
+) -> Result<StatusLaunch, String> {
+    launch(config, cwd, pinned, None)
+}
+
+/// [`status_launch`], naming the repository explicitly when `named` is
+/// given (a worktree's status).
+fn launch(
+    config: &RunConfig,
+    cwd: &Path,
+    pinned: Option<&Path>,
+    named: Option<&NamedRepository<'_>>,
 ) -> Result<StatusLaunch, String> {
     let root = orca_tools::workspace_write_root(cwd, pinned)?;
     let sandbox = crate::server::bash_sandbox_for_cwd(config, &root)
@@ -83,7 +120,25 @@ pub(crate) fn status_launch(
             allow_global_read,
         },
     };
-    let command_line = orca_tools::git::status_command_line();
+    // A named repository is the worktree's own, as the repository it was
+    // made in keeps it; anything else must be one git may run in.
+    if GIT_SANDBOX_NETWORK && named.is_none() {
+        networked_sandbox_check(&crate::server::git_trust_for_cwd(config, &root), &root)?;
+    }
+    let arguments: Vec<String> = match named {
+        Some(named) => orca_tools::git::status_args_naming(named.git_dir, &root)
+            .into_iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect(),
+        None => orca_tools::git::STATUS_ARGS
+            .iter()
+            .map(|argument| (*argument).to_string())
+            .collect(),
+    };
+    let command_line = std::iter::once("git".to_string())
+        .chain(arguments.iter().map(|argument| shell_quoted(argument)))
+        .collect::<Vec<_>>()
+        .join(" ");
     // The read-only sandbox of a folder that is not trusted reads only the
     // workspace and the system's folders. git also reads the repository the
     // workspace is in, which can start above it or keep its git folder
@@ -108,7 +163,11 @@ pub(crate) fn status_launch(
             "GIT_CONFIG_GLOBAL".to_string(),
             Some(NO_GLOBAL_CONFIG.to_string()),
         );
-        for folder in repository_read_roots(&root) {
+        let folders = match named {
+            Some(named) => vec![named.git_dir.to_path_buf(), named.common_dir.to_path_buf()],
+            None => repository_read_roots(&root),
+        };
+        for folder in folders {
             if !readable.contains(&folder) {
                 readable.push(folder);
             }
@@ -118,9 +177,8 @@ pub(crate) fn status_launch(
         pinned_root: pinned.map(Path::to_path_buf),
         command: command_line.clone(),
         argv: Some(
-            std::iter::once("git")
-                .chain(orca_tools::git::STATUS_ARGS)
-                .map(str::to_string)
+            std::iter::once("git".to_string())
+                .chain(arguments)
                 .collect(),
         ),
         cwd: root,
@@ -184,9 +242,29 @@ pub(crate) fn execute(
     }
 }
 
-/// Whether the worktree at `path` has changes, as `git status` in it says,
-/// run as the `git_status` tool runs for a session with `config`.
-pub(crate) fn worktree_has_changes(config: &RunConfig, path: &Path) -> io::Result<bool> {
+/// `argument` for a POSIX shell: as it is when it needs no quoting, in
+/// single quotes otherwise.
+fn shell_quoted(argument: &str) -> String {
+    let plain = !argument.is_empty()
+        && argument
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_.,=/:@%+".contains(character));
+    if plain {
+        argument.to_string()
+    } else {
+        format!("'{}'", argument.replace('\'', "'\\''"))
+    }
+}
+
+/// Whether the worktree at `path` has changes, as `git status` says when it
+/// is run as the `git_status` tool runs for a session with `config`, with
+/// the repository named explicitly (`named`): the worktree's own `.git`
+/// file, which its subagent's commands can rewrite, is not consulted.
+pub(crate) fn worktree_has_changes(
+    config: &RunConfig,
+    path: &Path,
+    named: &NamedRepository<'_>,
+) -> io::Result<bool> {
     let request = ToolRequest {
         id: "worktree-status".to_string(),
         name: orca_core::tool_types::ToolName::GitStatus,
@@ -194,10 +272,15 @@ pub(crate) fn worktree_has_changes(config: &RunConfig, path: &Path) -> io::Resul
         target: None,
         raw_arguments: None,
     };
-    let result = match status_launch(config, path, None).map_err(io::Error::other)? {
-        StatusLaunch::Host(root) => {
-            orca_tools::git::status_or_cancel(&request, &root, usize::MAX, || false)
-        }
+    let result = match launch(config, path, None, Some(named)).map_err(io::Error::other)? {
+        StatusLaunch::Host(root) => orca_tools::git::status_naming_or_cancel(
+            &request,
+            &root,
+            named.git_dir,
+            &root,
+            usize::MAX,
+            || false,
+        ),
         StatusLaunch::Sandboxed(command) => orca_tools::git::status_result(
             &request,
             run_sandboxed(*command, &|| false)?,
@@ -411,22 +494,89 @@ mod tests {
         }
     }
 
-    /// On Windows git_status reports the status from the sandbox of a folder
-    /// the person trusts, and is refused in a folder that is not trusted,
-    /// whose sandbox cannot start git.
+    /// On Windows git runs in a sandbox that lets the network through, so
+    /// only for a repository git may run in outside the sandbox: not for one
+    /// the session's commands could have made, such as one planted where
+    /// none was when the session accepted the workspace.
+    #[test]
+    fn the_networked_sandbox_takes_only_a_repository_the_session_could_not_have_made() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().canonicalize().unwrap().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        git(&workspace, &["init", "-q"]);
+        let planted = orca_tools::git_guard::GitTrust {
+            accepted_git_dir: None,
+            writable_roots: Some(vec![workspace.clone()]),
+            folder_untrusted: false,
+        };
+        let accepted = orca_tools::git_guard::GitTrust {
+            accepted_git_dir: orca_tools::git_guard::own_git_dir(&workspace),
+            ..planted.clone()
+        };
+
+        let refused = super::networked_sandbox_check(&planted, &workspace);
+
+        let error = refused.expect_err("a repository the commands could have made");
+        assert!(error.contains("cannot run on Windows"), "{error}");
+        assert_eq!(
+            super::networked_sandbox_check(&accepted, &workspace),
+            Ok(())
+        );
+    }
+
+    /// On Windows git_status reports the status of a repository the session
+    /// accepted, in a folder the person trusts; it is refused for one
+    /// planted after the session started, and in a folder that is not
+    /// trusted, whose sandbox cannot start git.
     #[cfg(windows)]
     #[test]
-    fn git_status_on_windows_runs_in_a_trusted_folder_and_is_refused_in_another() {
+    fn git_status_on_windows_runs_only_for_an_accepted_repository() {
         let _home = crate::history::isolated_test_orca_home();
+        // Outside the temporary folders, which the session's commands can
+        // write: a repository there could be swapped.
+        let target = std::env::current_exe().unwrap();
+        let fixture = tempfile::tempdir_in(target.parent().unwrap().parent().unwrap()).unwrap();
+        let workspace = fixture.path().canonicalize().unwrap();
+        git(&workspace, &["init", "-q"]);
+        std::fs::write(workspace.join("tracked.txt"), "one\n").unwrap();
+        git(&workspace, &["add", "tracked.txt"]);
+        git(
+            &workspace,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        std::fs::write(workspace.join("tracked.txt"), "two\n").unwrap();
+        set_trust_with_config_dir(
+            &workspace,
+            crate::history::isolated_test_orca_home(),
+            TrustLevel::Trusted,
+        )
+        .unwrap();
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.approval_mode = ApprovalMode::AutoEdit;
+        crate::command::config::accept_workspace(&mut config, &workspace).unwrap();
+        config.cwd = Some(workspace.clone());
+
+        let accepted = execute(&request(), &config, &workspace, 64 * 1024, || false);
+
+        assert_eq!(output(&accepted), " M tracked.txt\n");
         let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit, true);
-        assert!(matches!(
-            status_launch(&config, &workspace, None).unwrap(),
-            StatusLaunch::Sandboxed(_)
-        ));
-
-        let trusted = execute(&request(), &config, &workspace, 64 * 1024, || false);
-
-        assert_eq!(output(&trusted), " M tracked.txt\n");
+        let planted = execute(&request(), &config, &workspace, 64 * 1024, || false);
+        assert_eq!(planted.status, ToolStatus::Failed, "{planted:?}");
+        assert!(
+            planted
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("cannot run on Windows")),
+            "{planted:?}"
+        );
         let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit, false);
         let untrusted = execute(&request(), &config, &workspace, 64 * 1024, || false);
         assert_eq!(untrusted.status, ToolStatus::Failed, "{untrusted:?}");
