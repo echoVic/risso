@@ -10,16 +10,16 @@ Each row gives the owning block, the retained unit subject, or the primary repla
 
 | Scope | Delete | Keep | Other | Total |
 |---|---:|---:|---:|---:|
-| Provisional rows after review | 153 | 163 | 336 | 652 |
+| Provisional rows after review | 154 | 162 | 336 | 652 |
 | Remaining tests in the same scan | 0 | 15 | 742 | 757 |
 | Release supplement | 0 | 0 | 114 | 114 |
-| All rows | 153 | 178 | 1192 | 1523 |
+| All rows | 154 | 177 | 1192 | 1523 |
 
-128 deletions have an E2E or interface case ID, two cite surviving tests directly and 23 have `X`. The unit rows include ten regression tests added while implementing list B and six restored by ruling R27.
+129 deletions have an E2E or interface case ID, two cite surviving tests directly and 23 have `X`. The unit rows include ten regression tests added while implementing list B and six restored after review.
 
 ## Changes to provisional deletions
 
-The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/03-commands-web.break-it.md), only this test observed the lifetime lost on reload. CMD-E-015 uses a process-local registry.
+CMD-E-015 now uses `--save-history` to exercise the persistent registry. On 2026-12-29 it caught [cmd-26](../../../testing/cases/03-commands-web.break-it.md) on `5795c1e08` when the service stopped ticking after exec exited. It replaces the disk refresh test.
 
 - **keep: CMD-U-002 (output, cursors and task archives)** — The terminal service reads by task ID after session expiry and replays explicit pages across a restart. The output store reopens 9 MiB of live output and chooses between two archive roots with the same session ID. CMD-I-006 reads from one live service. This covers `persistent_shell_archives_large_live_output_and_reopens_after_completion`, `shell_task_registry_override_owns_archive_even_with_same_session_id`, `archived_output_is_readable_by_task_id_after_the_session_expires`, `explicit_pages_replay_after_eof_and_service_restart`.
 - **keep: CMD-U-003 (completion notice ordering and failures)** — These tests place an exit just before a tool boundary, stop an already finished command before its notice arrives, or read a cursor before the turn commits. CMD-E-014 exercises ordinary delivery and suppression. This covers `stopping_an_already_finished_command_withdraws_its_notice`, `a_command_that_exited_before_the_boundary_is_delivered_there`, `reading_at_an_explicit_cursor_leaves_the_notice_for_the_commit`.
@@ -59,7 +59,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `crates/orca-runtime/src/task_output/persistence.rs` | 1 | 14 | 1 | 16 |
 | `crates/orca-runtime/src/task_owner.rs` | 0 | 1 | 0 | 1 |
 | `crates/orca-runtime/src/task_view.rs` | 2 | 1 | 10 | 13 |
-| `crates/orca-runtime/src/tasks_tests.rs` | 6 | 2 | 133 | 141 |
+| `crates/orca-runtime/src/tasks_tests.rs` | 7 | 1 | 133 | 141 |
 | `crates/orca-runtime/src/terminal_service.rs` | 23 | 30 | 11 | 64 |
 | `crates/orca-runtime/src/tool_invocation.rs` | 0 | 0 | 42 | 42 |
 | `crates/orca-runtime/src/tool_router.rs` | 1 | 3 | 19 | 23 |
@@ -90,7 +90,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `tests/runtime_contracts/shell_session_contract.rs` | 7 | 0 | 5 | 12 |
 | `tests/runtime_contracts/tool_contract.rs` | 3 | 0 | 14 | 17 |
 | `tests/workflow_contracts/script_engine_contract.rs` | 0 | 0 | 52 | 52 |
-| **Full files** | 153 | 178 | 1078 | 1409 |
+| **Full files** | 154 | 177 | 1078 | 1409 |
 | `crates/orca-mcp/src/http.rs` | 0 | 0 | 1 | 1 |
 | `crates/orca-mcp/src/oauth.rs` | 0 | 0 | 1 | 1 |
 | `crates/orca-runtime/src/child_agent_tests.rs` | 0 | 0 | 1 | 1 |
@@ -757,7 +757,7 @@ The disk refresh test stays under CMD-U-002. In [cmd-26](../../../testing/cases/
 | `a_finished_child_is_not_steerable_and_says_what_to_do_instead` | other: subagents |
 | `an_empty_message_and_an_unknown_task_are_refused` | other: subagents |
 | `a_child_that_never_reads_its_queue_is_bounded` | other: subagents |
-| `a_workspace_lifetime_survives_a_refresh_from_disk` | keep: CMD-U-002 (output, cursors and task archives) |
+| `a_workspace_lifetime_survives_a_refresh_from_disk` | delete: CMD-E-015 |
 | `reading_a_lifetime_never_panics` | delete: X |
 | `a_terminal_task_cannot_change_its_lifetime` | delete: X |
 | `task_summary_reports_ownership` | other: conversations on disk |

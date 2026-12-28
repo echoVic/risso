@@ -511,7 +511,14 @@ Built-in tools:
 | `grep` | read | In-process byte regex search with line numbers and path-ordered pages. Returns `(no matches)` for an empty search. |
 | `git_status` | read | Runs `git status --short` in the session's sandbox |
 | `web_search` | network | Searches the web for current information |
-| `bash` | shell | Executes via `sh -c` under the active approval policy and sandbox |
+| `web_fetch` | network | Fetches an HTTP or HTTPS URL as readable text, extracting the main body of HTML pages and optionally filtering sections by `prompt` |
+| `read_document` | network | Uploads a workspace PDF, Word document, PowerPoint file or image to DeepSeek OCR (billed per page). Returns the recognized text and reuses cached results on rereads. |
+| `bash` | shell | Starts a fresh shell under the active approval policy and sandbox. Use the resolved shell named in the environment (a POSIX shell on Unix, PowerShell or `cmd.exe` by default on Windows). |
+| `task_list` | read | Lists background commands, workflows and subagents in the current session |
+| `task_read_output` | read | Reads a page of task output. An explicit cursor counts bytes for commands and characters for other tasks and leaves the read position unchanged. Without a cursor, commands resume at their own position and advance it. Other tasks start at 0. |
+| `task_send_input` | write | Sends `chars` to a command started by `bash` with `terminal: "pty"`. Set `eof: true` to close input, with or without a final write. |
+| `task_wait` | read | Waits for one or more tasks to finish or change state. A timeout returns their current state and leaves them running. |
+| `task_stop` | write | Requests that a running background task stop. Accepts `task_id` or the deprecated alias `shell_id`. |
 | `edit` | write | Exact text replacement under the active approval policy and sandbox |
 | `write_file` | write | Creates or overwrites a file under the active approval policy and sandbox |
 | `subagent` | agent | Runs a synchronous child agent with `description` and `prompt`, returning the child summary |

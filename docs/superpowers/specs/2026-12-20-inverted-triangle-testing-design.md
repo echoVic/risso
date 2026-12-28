@@ -331,8 +331,8 @@ after the new tests exist and before any old test is deleted.
    breakages themselves are not committed.
 7. What the pilot learned about running the check (2026-12-27). It applied
    the breakages with a shell runner and sorted the results with a Python
-   classifier, both kept outside the repository; block 2 decides whether
-   they move under `scripts/`. One breakage took about two minutes of
+   classifier. Both now live in `scripts/break-it/` (2026-12-28).
+   During the pilot one breakage took about two minutes of
    machine time (a build and four suites). The runner patched the shared
    worktree instead of a scratch one; no commit was contaminated, but
    later blocks keep to step 2. A breakage the agent cannot write is
@@ -679,23 +679,25 @@ the table above). See [the report](../../testing/block-2-report.md).
   | CI runner | Commit | Tests | `e2e` | `interface` | Both | List B |
   |---|---|---:|---:|---:|---:|---:|
   | Linux | `f80707fe1` | 166 | 117.594 | 64.733 | 182.327 | 65.735 |
-  | Windows x64 | `0b92fd410` | 155 | 108.607 | 72.421 | 181.028 | 72.329 |
-  | Windows arm64 | `0b92fd410` | 155 | 117.504 | 81.939 | 199.443 | 80.679 |
+  | Windows x64 | `f80707fe1` | 155 | 143.784 | 97.912 | 241.696 | 93.252 |
+  | Windows arm64 | `f80707fe1` | 155 | 123.953 | 97.406 | 221.359 | 86.661 |
   | macOS | `e6249677a` | 164 | 139.752 | 59.297 | 199.049 | 84.562 |
 
   The Linux sum exceeded three minutes. The tests ran in parallel over
   about 91.4 seconds by the job timestamps. The macOS job took 66.562
   seconds of wall time before CMD-E-025 and FILE-E-028 were added. On a
-  developer's Mac all 166 tests passed 20 times in a row with zero retries,
-  averaging 21.095 seconds per run (19.832 to 21.776). Nine runs reported
-  a total of ten leaky passes.
-- **Old tests**. Of 1,523 tests reviewed, 1,192 belong to other blocks,
-  178 stay under list B's unit subjects (including ten new regression tests)
-  and 153 were deleted. The deletion and restorations removed 5,059 lines
-  and added 150 in 33 files, a net reduction of 4,909 lines.
-- **Break-it**. E2E cases caught 21 of 26 breakages, interface cases caught
-  four more and one required a named unit subject. No tests were added
-  outside the lists for blocks 0 and 1 since the pilot merged at `3ab8ddd65`.
+  developer's Mac all 166 tests at `f80707fe1` passed 20 times in a row
+  with zero retries, averaging 21.095 seconds per run (19.832 to 21.776).
+  Nine runs reported a total of ten leaky passes.
+- **Old tests** (updated 2026-12-29). Of 1,523 tests reviewed, 1,192 belong
+  to other blocks, 177 stay under list B's unit subjects (including ten new
+  regression tests) and 154 were deleted. The deletion and restorations
+  removed 5,082 lines and added 150 in 33 files, a net reduction of 4,932 lines.
+- **Break-it** (updated 2026-12-29). With `--save-history`, CMD-E-015 caught
+  the lost workspace lifetime on reload and replaced the disk refresh unit
+  test. E2E cases caught 22 of 26 breakages and interface cases caught the
+  other four. No tests were added outside the lists for blocks 0 and 1
+  since the pilot merged at `3ab8ddd65`.
 
 ## Facts the plan must confirm first
 

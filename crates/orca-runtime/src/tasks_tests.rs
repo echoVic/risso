@@ -4034,29 +4034,6 @@ fn a_child_that_never_reads_its_queue_is_bounded() {
 }
 
 #[test]
-fn a_workspace_lifetime_survives_a_refresh_from_disk() {
-    // It was set in memory only, so the next read of the session's
-    // task file (the relay poll lists tasks every 50ms) put back
-    // `Task`, and closing the session stopped the service anyway.
-    let temp = tempfile::tempdir().unwrap();
-    let registry =
-        TaskRegistry::new_persistent("session-1".to_string(), temp.path().join("tasks")).unwrap();
-    let service = registry.create_subagent("dev server".to_string(), None);
-    registry.mark_running(&service.id).unwrap();
-
-    assert!(registry.mark_task_lifetime(&service.id, TaskLifetime::Workspace));
-    let _ = registry.list();
-    assert_eq!(
-        registry.get(&service.id).map(|task| task.lifetime),
-        Some(TaskLifetime::Workspace)
-    );
-    assert_eq!(
-        registry.lifetime(&service.id),
-        Some(TaskLifetime::Workspace)
-    );
-}
-
-#[test]
 fn task_summary_reports_ownership() {
     let registry = TaskRegistry::new("lifetime-summary".to_string());
     let child = registry.create_subagent("service".to_string(), None);
