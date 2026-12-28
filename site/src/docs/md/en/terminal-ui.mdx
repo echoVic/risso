@@ -558,6 +558,8 @@ New worktrees are created from `HEAD` under `<root>/.risso/worktrees/<name>` (wi
 
 On the **Branches** tab, choose a branch to run a clean `git switch`, or select `New branch` to create and switch with `git switch -c`. Branch switching is refused while a turn is running, another client is attached, the target branch is checked out in another worktree, or uncommitted changes conflict with the switch.
 
+The terminal UI runs its own git commands, such as those of Work location and Review, outside the sandbox. It runs the first `git` on `PATH` in a folder outside the workspace and the temporary folders, never one inside them.
+
 ## Quitting
 
 `Ctrl+C` twice, while no turn runs, quits: Risso stops every stdio MCP server,

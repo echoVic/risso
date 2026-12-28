@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.8";
+export const releaseVersion = "v0.6.9";
 
 export const releases = [
+  {
+    version: "v0.6.9",
+    date: "2026-12-28",
+    title: ".git stays read-only, git_status runs in the sandbox",
+    body: "In suggest and auto-edit, write_file, edit and apply_patch now keep .git, .agents and .codex read-only, as the sandbox does for commands, and commands and writes stay in the workspace folder Risso accepted when it started. git_status runs git in the same sandbox as commands, and Risso makes a subagent's worktree only in the workspace's own repository or one the session's commands cannot change. web_search no longer follows a redirect from the Brave Search API, and the headers configured for an MCP server are sent only to that server.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.9",
+  },
   {
     version: "v0.6.8",
     date: "2026-12-27",

@@ -360,6 +360,8 @@ Risso 请服务器填好这个 prompt，把返回的内容当作你的消息发�
 
 在 **Branches** 标签页中，可以选择已有分支执行干净的 `git switch`，或选择 `New branch` 通过 `git switch -c` 新建并切换分支。当前有回复正在运行、存在其他附加客户端、目标分支已在其他 worktree 检出，或未提交改动与切换冲突时，切换会被拒绝。
 
+终端界面自己的 git 命令（比如工作位置和 Review 用到的）在沙箱外运行。它运行 `PATH` 上第一个位于工作区和临时文件夹之外的 `git`，从不运行这些文件夹里的 git。
+
 ## 退出
 
 没有轮次在运行时，连按两次 `Ctrl+C` 退出：Risso 结束所有 stdio MCP 服务器，保存会话，恢复终端，然后打印这个会话的 `risso --resume <SESSION_ID>` 命令，通过旧命令启动时则打印 `orca --resume <SESSION_ID>`。

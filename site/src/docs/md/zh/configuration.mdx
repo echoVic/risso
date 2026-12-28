@@ -197,6 +197,12 @@ Search the repository and report the paths you find.
 fork 子代理始终使用父代理的推理强度。续跑自定义代理时，代理文件或启动调用设置的推理强度仍然有效。
 其他情况下，续跑的子代理使用续跑调用里给出的推理强度，没有给出时使用父代理的。
 
+传入 `isolation: "worktree"` 时，`subagent` 工具让子代理在仓库的一个分离（detached）git worktree 里工作，它建在仓库的 `.risso/worktrees` 文件夹里（项目里只有 `.orca` 时建在 `.orca/worktrees`）。
+子代理什么都没改时，Risso 会移除这个 worktree，否则保留。创建和移除它都在沙箱外运行 git，并且不运行仓库的 hook。
+在命令跑在沙箱里的地方，比如 `suggest` 和 `auto-edit`，Risso 只在两种仓库里这样做：工作区自己的仓库，并且装着它的文件夹是会话里的命令写不了的；或者位于这些命令能写的所有文件夹之外的仓库。
+配置文件有第二个名字（硬链接）的仓库不算，临时文件夹里的仓库（比如用 `mktemp -d` 建的）也不算，这时 `subagent` 调用会失败。
+为此运行的 git 是 `PATH` 上第一个位于这些命令能写的所有文件夹之外的 `git`；找不到时调用同样会失败。
+
 ## 凭据
 
 优先使用环境变量：
@@ -243,6 +249,8 @@ export RISSO_API_KEY="sk-..."
 1. Brave：设置了环境变量 `BRAVE_SEARCH_API_KEY` 时使用。
 2. DeepSeek 的 Search API：Risso 连接的是 DeepSeek 官方 endpoint 时使用（见下文）。
 3. Exa：不需要 key。DeepSeek 搜索失败时也由 Exa 补上，结果里会写明。
+
+设置了 `BRAVE_SEARCH_API_KEY` 时，key 只会发往 Brave Search API：它返回的重定向不会被跟随，搜索会以重定向的状态码失败。
 
 `web_fetch` 总是先从你的机器直接请求页面。连接的是 DeepSeek 官方 endpoint 时，直接请求失败会改用 DeepSeek 的 Fetch API 再试一次，结果第一行会写明这一点。正文里没有可读文字的页面（比如只靠 JavaScript 渲染的应用外壳）也算失败。第二次请求在 DeepSeek 的服务器上进行，按它自己的规则跟随重定向。以下情况不会再试：
 
