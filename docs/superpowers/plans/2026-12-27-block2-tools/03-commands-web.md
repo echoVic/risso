@@ -21,11 +21,12 @@
 | CMD-E-003 | 模型不给 `yield_time_ms`，跑一个 2 秒后输出并退出的命令；用 `terminal: "pty"` 跑一个 3 秒后才结束的命令；给 `yield_time_ms: 500` 跑一个 3 秒的命令 | 第一个在同一次调用里就交回 completed 和输出，不用再等；pty 那个至少 1 秒后返回 running；给了 500 的那个至少 0.5 秒后返回 running | exec | #63 | |
 | CMD-E-004 | 模型用 `yield_time_ms: 0` 启动一个等工作区里出现 `go` 才写 `done.txt` 并退出的命令；接着用 task_list 看它；再写出 `go`；再 task_wait 等它 | 第一次立刻返回 running，没有退出码，带着 task_id；task_list 列出它，状态 running、没有退出码；task_wait 交回 completed、退出码 0 和输出，`done.txt` 在 | exec | README、工具说明、提示词 | |
 | CMD-E-005 | 命令先打印一行，再睡 30 秒，再写一个文件：一次调用给 `timeout_ms: 500`；另一次用户在配置里设了 `[tools] shell_timeout_secs = 1`，调用给 `timeout_ms: 60000` | 两次命令都被停下，文件没有写出来，已经打印的那一行照样交回；结果说明是超时（timed_out、deadline_exceeded），第一次的时限来源是调用给的 timeout_ms，第二次是管理员的上限；从开始到返回分别至少 0.5 秒和 1 秒（Windows 上 PowerShell 启动可能就超过 0.5 秒，只检查命令被停止并按截止时间报告） | exec | README、工具说明、v0.5.18 | |
-| CMD-E-006 | 命令起了一个不理会 SIGTERM 的子进程，然后自己一直睡；调用给 `timeout_ms: 500` | 到点后命令和那个子进程都被停掉，子进程不再存在；结果说明是超时 | exec（仅 Unix） | v0.1.42、v0.5.33 | |
+| CMD-E-006 | 命令用 `&` 起了一个普通的后台子进程和一个不理会 SIGTERM 的子进程，然后自己一直睡，调用给 `timeout_ms: 500` | 到点后命令和两个子进程都不再存在，结果说明是超时 | exec（仅 Unix） | v0.1.42、v0.5.18、v0.5.33 | |
 | CMD-E-007 | 命令在后台留下一个占着输出管道的子进程（`(sleep 30) &`），自己打印一行就退出 | 同一次调用里就交回 completed、退出码 0 和那一行，不等那个子进程，也不变成 running | exec（仅 Unix） | v0.2.24、v0.5.18 | |
 | CMD-E-008 | 启动 Risso 时环境里有 RISSO_API_KEY、ORCA_API_KEY、DEEPSEEK_API_KEY、BRAVE_SEARCH_API_KEY，以及 npm 启动器设的 RISSO_INVOKED_AS 这类标记；模型让命令打印所有环境变量，用 pipe 和 pty 各跑一次 | 两次的输出里都没有这些变量，也看不到它们的值；模型服务照常收到了密钥 | exec | #178、旧测试 | |
 | CMD-E-009 | 工作区里有一个假的 `bin/sh`，PATH 里它排在最前；用户在别的目录里启动 Risso，用 `--cwd` 指向这个工作区；模型跑一个命令 | 命令由系统的 shell 执行，输出是真的；假的 `sh` 没有被运行（它会留下的记号文件不存在） | exec（仅 Unix） | #71 | |
 | CMD-E-010 | Risso 的 home 路径经过一个符号链接（比如 home 本身就是链接）：模型跑一个命令，再用 task_read_output 读它的输出；在记录历史的运行里，web_fetch 抓到一个超过 12,500 token 的页面，模型按结果里的路径用 read_file 读回 | 命令照常运行并交回输出，task_read_output 读得到；长页面照常被保存，结果里有保存路径，read_file 能按字节读回 | exec（仅 Unix） | v0.6.2、v0.6.7 | |
+| CMD-E-025 | `RISSO_HOME` 指向一个通往实际 home 目录的符号链接，记录历史时模型跑一个命令，再启动一个后台命令，等它结束后用 task_read_output 读它的输出 | 第一个命令完成，输出交回模型。后台命令先返回 running，结束后 task_read_output 能读回它的输出 | exec（仅 Unix） | v0.6.2 | |
 
 ### 输入和输出
 
@@ -88,7 +89,7 @@
 |---|---|---|---|---|---|
 | CMD-I-010 | web_fetch 成功和失败各一次，用 JSONL | 模型收到的页面夹在 `<external-data id="…" source="web_fetch <url>">` 和 `</external-data id="…">` 之间，id 每次调用都不同、首尾一致；JSONL 完成事件的输出里没有这两行；失败的结果不加标记 | exec | 站点 configuration | |
 | CMD-I-011 | 运行不记录历史，用户把输出上限设成 200,000 字节，web_fetch 抓一个正好 100,000 字节和一个 100,001 字节的纯文本页面，都是多字节字符；再在默认的输出上限下抓那个 100,001 字节的页面 | 100,000 字节的完整交回，不标截断；100,001 字节的截成开头和结尾，连同省略标记一共不超过 100,000 字节，不切开多字节字符，标为截断；默认上限下按 8 KiB 截断：上限是 100,000 字节和输出上限里小的那个 | exec | 站点 configuration | |
-| CMD-I-012 | 官方端点下：直接请求失败（连不上，比如端口上没有服务）、页面只有一个前端空壳没有正文、直接请求 404、跳转到别的网站、地址是私有的、直接请求和 DeepSeek 都失败、DeepSeek 返回 401、402、429 或 5xx | 前两种改由 DeepSeek 的 Fetch 接口再抓一次，请求带密钥，结果第一行说明为什么；404、跳转被拒和私有地址都不重试，假 DeepSeek 没有收到请求；两边都失败时两个原因一起报；DeepSeek 的错误带着它自己的说法 | exec | 站点 configuration、v0.5.20 | |
+| CMD-I-012 | 官方端点下，直接请求失败（连不上，比如端口上没有服务）、页面只有一个前端空壳没有正文、直接请求 404、跳转到别的网站、地址是私有的、直接请求和 DeepSeek 都失败、DeepSeek 返回 401、402、429 或 5xx，其中一次错误正文原样带回请求里的密钥 | 前两种改由 DeepSeek 的 Fetch 接口再抓一次，请求带密钥，结果第一行说明为什么。404、跳转被拒和私有地址都不重试，假 DeepSeek 没有收到请求。两边都失败时两个原因一起报，保留 DeepSeek 的原话，密钥只显示为 `<redacted>` | exec | 站点 configuration、v0.5.20 | |
 | CMD-I-013 | 选搜索服务：设了 `BRAVE_SEARCH_API_KEY`；官方端点；既没有 Brave 密钥、也用不了 DeepSeek（不是官方端点，或者 `[tools] deepseek_web = false`）；DeepSeek 搜索失败；DeepSeek 和 Exa 都失败；DeepSeek 搜不到结果 | 前三种依次由 Brave、DeepSeek、Exa 回答；DeepSeek 失败时由 Exa 回答，结果开头说明；都失败时两个原因一起报；DeepSeek 搜不到时不改问 Exa，交回 `(no web search results)`；结果是编号的标题（日期）、摘要和网址，夹在来源为 web_search 的 external-data 标记之间 | exec | 站点 configuration、工具说明 | |
 | CMD-I-014 | 官方端点下搜索：`count` 分别是 10 和 11，`fresh_days` 分别写 7、`7.0` 和 `"7"`，查询有 200 字；另一次不给 fresh_days，但查询里写着「最新」；DeepSeek 返回的一条摘要正好 800 字，另一条 801 字且分成多行 | 请求是 `POST /v1/tools/search`，带密钥、query 和 count（11 也按 10）；三种写法的 fresh_days 都让查询末尾加上 `after:<7 天前的日期>`，连同操作符不超过 128 字；第二次不加时效；800 字的摘要原样，801 字的截到 800 字加 `…`，标题和摘要都压成一行 | exec | v0.5.20、工具说明 | |
 | CMD-I-015 | 官方端点下读一个 3 页的 PDF，其中一页没识别出文字；再用 offset 和 limit 读一段；OCR 服务先发几个空行再回复；另一次 OCR 服务返回 HTTP 200，但正文是错误 | 每页前有一行 `--- Page N ---`（按 DeepSeek 给的页码），第一行说明有的页没有文字；offset 和 limit 按识别出的文字的行算；上传是只有 purpose 和 file 两个字段的 multipart；先到的空行被忽略；正文是错误时失败，并带上 DeepSeek 的原因 | exec | 站点 configuration、工具说明、v0.5.20 | |

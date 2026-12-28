@@ -271,10 +271,13 @@ fn assert_process_gone(workspace: &std::path::Path, file: &str) {
 
 #[cfg(unix)]
 #[test]
-fn cmd_e_006_timeout_removes_the_parent_and_its_term_ignoring_child() {
+fn cmd_e_006_timeout_removes_the_parent_and_both_background_children() {
     let env = TestEnv::new();
-    // Both shells exec sleep, keeping the PIDs recorded after installing the trap.
-    let command = r#"sh -c 'trap "" TERM; echo $$ > child.pid; exec sleep 30' &
+    let workspace = env.workspace();
+    // $! identifies the ordinary child. The two shells keep their PIDs across exec.
+    let command = r#"sleep 30 &
+        echo $! > ordinary.pid
+        sh -c 'trap "" TERM; echo $$ > ignoring.pid; exec sleep 30' &
         echo $$ > parent.pid
         exec sleep 30"#;
     let requests = run(
@@ -285,15 +288,19 @@ fn cmd_e_006_timeout_removes_the_parent_and_its_term_ignoring_child() {
                 "bash",
                 json!({"command": command, "timeout_ms": 500}),
             ),
-            answer("done"),
+            // Check before exec teardown can stop any survivors.
+            Reply::from_request(move |_| {
+                for file in ["parent.pid", "ordinary.pid", "ignoring.pid"] {
+                    assert_process_gone(&workspace, file);
+                }
+                answer("done")
+            }),
         ],
     );
 
     let timed_out = failed_command(&requests[1]);
     assert_eq!(timed_out["termination_reason"], "timed_out");
     assert_eq!(timed_out["return_reason"], "deadline_exceeded");
-    assert_process_gone(&env.workspace(), "parent.pid");
-    assert_process_gone(&env.workspace(), "child.pid");
 }
 
 #[cfg(unix)]
@@ -419,13 +426,17 @@ fn cmd_e_009_cwd_uses_the_system_shell_even_with_a_workspace_sh_first_on_path() 
 }
 
 #[cfg(unix)]
+fn linked_home(env: &TestEnv) -> std::path::PathBuf {
+    let link = env.root().join("linked-home");
+    std::os::unix::fs::symlink(env.home(), &link).unwrap();
+    link
+}
+
+#[cfg(unix)]
 #[test]
 fn cmd_e_010_a_symlinked_home_supports_command_replay_and_saved_page_reads() {
-    use std::os::unix::fs::symlink;
-
     let env = TestEnv::new();
-    let link = env.root().join("linked-home");
-    symlink(env.home(), &link).unwrap();
+    let link = linked_home(&env);
     let model = ScriptedModel::start([
         call("shell", "bash", json!({"command": "printf archived"})),
         Reply::from_request(|request| {
@@ -485,6 +496,55 @@ fn cmd_e_010_a_symlinked_home_supports_command_replay_and_saved_page_reads() {
     run.expect(0, "success");
     let read = requests[2].last_tool_content().expect("byte page");
     assert!(read.contains(middle), "{read}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cmd_e_025_a_symlinked_home_supports_foreground_and_background_commands_with_history() {
+    let env = TestEnv::new();
+    let link = linked_home(&env);
+    let model = ScriptedModel::start([
+        call("front", "bash", json!({"command": "printf foreground"})),
+        Reply::from_request(|request| {
+            let front = result(request);
+            assert_eq!(front["state"], "completed");
+            assert_eq!(output(&front), "foreground");
+            call(
+                "back",
+                "bash",
+                json!({
+                    "command": "until test -f go; do sleep 0.05; done; printf background",
+                    "yield_time_ms": 0,
+                }),
+            )
+        }),
+        call(
+            "release",
+            "write_file",
+            json!({"path": "go", "content": "go"}),
+        ),
+        wait_for("wait", "back"),
+        Reply::from_request(|request| {
+            call(
+                "read",
+                "task_read_output",
+                json!({"task_id": command_id(request, "back"), "cursor": 0}),
+            )
+        }),
+        answer("done"),
+    ]);
+    // Saving history opens the persistent task registry under RISSO_HOME.
+    env.exec(&model)
+        .env("RISSO_HOME", &link)
+        .env_remove("ORCA_HOME")
+        .arg("--save-history")
+        .prompt("Run both commands and read the background output.")
+        .run()
+        .expect(0, "success");
+    let requests = model.finish();
+    assert_eq!(result(&requests[2])["state"], "running");
+    assert_eq!(result(&requests[4])["tasks"][0]["status"], "completed");
+    assert_eq!(output(&result(&requests[5])), "background");
 }
 
 fn send_input(id: &'static str, input: Value) -> Reply {

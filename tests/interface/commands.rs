@@ -686,6 +686,18 @@ fn run_with_deepseek(
         .prompt("Look this up.")
         .run();
     let requests = model.finish();
+    // A failed run can include the service's error body in its transcript.
+    assert!(
+        requests
+            .iter()
+            .filter_map(Request::last_tool_content)
+            .all(|text| !text.contains(TEST_KEY)),
+        "DeepSeek exposed the request key in a tool result"
+    );
+    assert!(
+        !run.stdout.contains(TEST_KEY) && !run.stderr.contains(TEST_KEY),
+        "DeepSeek exposed the request key in exec output"
+    );
     run.expect(0, "success");
     requests
 }
@@ -726,9 +738,14 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
         Reply::status(401).into(),
         Reply::status(402).into(),
         Reply::status(429).into(),
-        Reply::status(502)
-            .body(r#"{"error":{"message":"upstream offline"}}"#)
-            .into(),
+        Reply::from_request(|request| {
+            let key = request
+                .header("Authorization")
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .expect("DeepSeek bearer key");
+            let body = json!({"error": {"message": format!("upstream offline for key {key}")}});
+            Reply::status(502).body(body.to_string()).into()
+        }),
     ]);
     let port = unused_port();
     let refused = format!("http://127.0.0.1:{port}/refused");
@@ -791,7 +808,7 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
             &requests[9],
             "the connection failed",
             502,
-            "upstream offline",
+            "upstream offline for key <redacted>",
         ),
     ] {
         let failure = error(request);
@@ -800,7 +817,7 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
                 && failure.contains("DeepSeek Fetch also failed")
                 && failure.contains(&format!("HTTP {status}"))
                 && failure.contains(reason),
-            "{failure}"
+            "expected both failure reasons and DeepSeek's message for HTTP {status}"
         );
     }
     let retries = deepseek.finish();
