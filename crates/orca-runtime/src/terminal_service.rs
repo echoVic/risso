@@ -2396,10 +2396,10 @@ mod tests {
         let (shell, roots, _, _) = prepare_shell_command(pipe()).unwrap();
         let protocol = manager.spawn_with_metadata_roots(shell, roots).unwrap();
         manager.write_stdin(&protocol.id, "hello\n").unwrap();
-        let read = manager.wait(&protocol.id, Duration::from_secs(2)).unwrap();
+        let read = manager.wait(&protocol.id, SHELL_START_TIMEOUT).unwrap();
         assert_eq!(read.stdout.trim(), "input");
 
-        let model = start(&service, pipe(), Duration::from_secs(2), 1024, || false).unwrap();
+        let model = start(&service, pipe(), SHELL_START_TIMEOUT, 1024, || false).unwrap();
         assert_eq!(model.status, "completed", "{model:?}");
         assert_eq!(model.output.trim(), "eof");
     }

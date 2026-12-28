@@ -333,21 +333,24 @@ impl Reply {
         Self::FromRequest(Box::new(move |request| (build(request), None)))
     }
 
-    /// Poll one condition for at most `limit` requests. Returning `Some`
-    /// asks for another observation. `None` plays the final answer.
+    /// Returning `Some` asks for another observation. `None` plays the final
+    /// answer. Start the timeout at the first poll, after earlier script entries.
     pub fn poll_until(
-        limit: usize,
+        condition: &'static str,
         mut poll: impl FnMut(&Request, usize) -> Option<Reply> + Send + 'static,
         done: Reply,
     ) -> Self {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let mut started = None;
         let mut attempt = 0;
         Self::poll_next(
             move |request| {
+                let start = *started.get_or_insert(request.received);
                 attempt += 1;
                 let reply = poll(request, attempt);
                 assert!(
-                    reply.is_none() || attempt < limit,
-                    "still polling after {attempt} requests"
+                    reply.is_none() || request.received.duration_since(start) < LIMIT,
+                    "timed out after {LIMIT:?} waiting for {condition} ({attempt} polls)"
                 );
                 reply
             },

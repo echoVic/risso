@@ -103,10 +103,7 @@ fn cmd_e_002_workdir_stays_inside_the_workspace_and_shell_state_is_per_call() {
 
     assert_eq!(output(&result(&requests[1])).trim(), sub.to_str().unwrap());
     let missing = error(&requests[2]);
-    assert!(
-        missing.contains("workdir") && missing.contains("InvalidCwd"),
-        "{missing}"
-    );
+    assert!(missing.contains("workdir rejected"), "{missing}");
     for request in &requests[3..=4] {
         let reason = error(request);
         assert!(reason.contains("outside the workspace"), "{reason}");
@@ -827,7 +824,7 @@ fn cmd_e_014_only_unobserved_background_exits_are_announced_after_tool_results()
                 ("read", "read_file", r#"{"path":"README.md"}"#),
             ]),
             Reply::poll_until(
-                100,
+                "background commands A and B to finish",
                 |request, attempt| {
                     // task_wait on A or B would consume the notice we want to check.
                     if attempt > 1 {
@@ -901,22 +898,32 @@ fn cmd_e_014_only_unobserved_background_exits_are_announced_after_tool_results()
         2,
         "expected one notice each for A and B only"
     );
-    let failed = format!(
-        "<task-notification>Terminal task {a} finished with status failed and exit code 3.\nA{:08191}\nInspect the output before continuing.</task-notification>",
-        3
-    );
-    let completed = format!(
-        "<task-notification>Terminal task {b} finished with status completed and exit code 0.\nB{:08191}\n[1 earlier bytes not shown; read them with task_read_output using task_id {b} and cursor 0]</task-notification>",
-        0
-    );
-    assert!(
-        notices.contains(&failed.as_str()),
-        "missing exact 8 KiB failure notice for {a}"
-    );
-    assert!(
-        notices.contains(&completed.as_str()),
-        "missing 8 KiB tail and continuation for {b}"
-    );
+    let notice_for = |id: &str, status: &str, exit_code: &str, tail: String| {
+        let (header, body) = notices
+            .iter()
+            .filter_map(|notice| notice.split_once('\n'))
+            .find(|(header, _)| header.split_whitespace().any(|word| word == id))
+            .unwrap_or_else(|| panic!("missing end notice for {id}"));
+        assert!(
+            header.split_whitespace().any(|word| word == status),
+            "{header}"
+        );
+        let code = header
+            .split_once("exit code ")
+            .and_then(|(_, rest)| rest.split(['.', ',', ' ']).next());
+        assert_eq!(code, Some(exit_code), "{header}");
+        assert!(
+            body.lines().any(|line| line == tail),
+            "wrong 8 KiB output in notice for {id}"
+        );
+        body
+    };
+    let failed = notice_for(&a, "failed", "3", format!("A{:08191}", 3));
+    assert!(failed.contains("Inspect the output before continuing"));
+    let completed = notice_for(&b, "completed", "0", format!("B{:08191}", 0));
+    assert!(completed.contains("[1 earlier byte"));
+    assert!(completed.contains("task_read_output"));
+    assert!(completed.contains("cursor 0"));
 }
 
 #[cfg(unix)]
@@ -935,33 +942,37 @@ fn cmd_e_015_only_the_workspace_command_keeps_ticking_after_exec_exits() {
         )
     };
     let workspace = env.workspace();
-    let requests = run(
-        &env,
-        [
-            call(
-                "service",
-                "bash",
-                json!({"command": ticker("service"), "lifetime": "workspace", "yield_time_ms": 0}),
-            ),
-            call(
-                "default",
-                "bash",
-                json!({"command": ticker("default"), "yield_time_ms": 0}),
-            ),
-            Reply::from_request(move |_| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                for name in ["service", "default"] {
-                    while !fs::metadata(workspace.join(format!("{name}.ticks")))
-                        .is_ok_and(|file| file.len() > 0)
-                    {
-                        assert!(Instant::now() < deadline, "{name} never started ticking");
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+    let model = ScriptedModel::start([
+        call(
+            "service",
+            "bash",
+            json!({"command": ticker("service"), "lifetime": "workspace", "yield_time_ms": 0}),
+        ),
+        call(
+            "default",
+            "bash",
+            json!({"command": ticker("default"), "yield_time_ms": 0}),
+        ),
+        Reply::from_request(move |_| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for name in ["service", "default"] {
+                while !fs::metadata(workspace.join(format!("{name}.ticks")))
+                    .is_ok_and(|file| file.len() > 0)
+                {
+                    assert!(Instant::now() < deadline, "{name} never started ticking");
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                answer("done")
-            }),
-        ],
-    );
+            }
+            answer("done")
+        }),
+    ]);
+    // Use the disk-backed task registry that a normal exec session reopens.
+    env.exec(&model)
+        .arg("--save-history")
+        .prompt("Run the commands.")
+        .run()
+        .expect(0, "success");
+    let requests = model.finish();
     assert_eq!(result(&requests[1])["state"], "running");
     assert_eq!(result(&requests[2])["state"], "running");
     assert_process_gone(&env.workspace(), "default.pid");

@@ -347,7 +347,7 @@ fn cmd_i_006_explicit_pages_replay_without_moving_the_commands_own_cursor() {
             // The pipe reader may still be collecting the tail. task_wait
             // observes the byte count without moving the command's cursor.
             Reply::poll_until(
-                100,
+                "the main command to produce 10,000 bytes",
                 |request, attempt| {
                     if attempt > 1 {
                         let observation = &result(request)["tasks"][0];
