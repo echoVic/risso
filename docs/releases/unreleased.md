@@ -2,6 +2,8 @@
 
 ## Fixes
 
+- The `task_read_output` description used to say reads never move a shared cursor. It now explains that omitting the cursor resumes at the command's own read position, advanced by `bash`, `task_send_input` and reads without a cursor. An explicit cursor moves nothing. Cursors count bytes for commands and characters for other tasks, which start at 0 when the cursor is omitted.
+- A command's end notice now identifies it as `Terminal task <id>`. End notices and `task_wait` results show the task id without the internal session id.
 - `web_fetch` now says why a request got no response, such as a refused connection or a timeout. Before, it said only `error sending request for url`.
 - On Windows, `bash` could report `running` and `eof: false` when a pipe command filled exactly one page and exited within `yield_time_ms`. Risso now waits for the command to exit, produce more output, or reach the end of the wait.
 - On Windows, lines the model sends to an interactive command with `task_send_input` now end with Enter, even when CR and LF arrive in separate calls.
@@ -11,4 +13,6 @@
 
 ## Compatibility
 
+- The changed `task_read_output` description changes the cached request prefix once for every session after upgrading.
+- Pipe commands the model starts now have closed stdin. A background command kept alive by reading stdin (for example, `read` or `cat`) exits immediately. Use `sleep` to keep a command running or a PTY for input (`terminal: "pty"` in `bash`, `tty: true` in `command/exec`).
 - The harness contract documents the numeric bounds, and the harness contract and JSONL page document `tool.output.delta`.
