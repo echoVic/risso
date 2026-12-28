@@ -44,12 +44,29 @@ pub(crate) fn check_shell_call(
         .get("workdir")
         .and_then(serde_json::Value::as_str)
         .map(Path::new);
-    let cwd = crate::runtime_normal_tool::resolve_workdir(
-        workspace,
-        config.tools.workspace_read_root.as_deref(),
-        workdir,
-    )
-    .ok()?;
+    let pinned = config.tools.workspace_read_root.as_deref();
+    let base = match pinned {
+        Some(_) => match orca_tools::workspace_write_root(workspace, pinned) {
+            Ok(root) => root,
+            // The workspace path leads to another folder than the one Risso
+            // accepted: nothing in the command can be checked against the
+            // workspace, and the path may lead back before the command
+            // runs, so it is held for a person as anything Risso cannot undo
+            // is.
+            Err(_) => {
+                return Some(ShellCallCheck {
+                    irreversible: vec![Irreversible {
+                        kind: IrreversibleKind::WorkspaceMoved,
+                        command: command.to_string(),
+                        written: command.to_string(),
+                    }],
+                    deletion_copy: None,
+                });
+            }
+        },
+        None => workspace.to_path_buf(),
+    };
+    let cwd = crate::runtime_normal_tool::resolve_workdir(&base, None, workdir).ok()?;
     // The shell the bash tool runs the command with.
     let dialect = orca_platform::shell::ShellResolver::for_current_host()
         .resolve_from_environment()
@@ -373,6 +390,9 @@ pub(crate) enum IrreversibleKind {
     DeleteS3Objects,
     /// `aws s3 rb`.
     DeleteS3Bucket,
+    /// Any command, while the workspace path leads to another folder than
+    /// the one Risso accepted.
+    WorkspaceMoved,
 }
 
 impl IrreversibleKind {
@@ -442,6 +462,10 @@ impl IrreversibleKind {
             ),
             Self::DeleteS3Objects => ("deletes objects from S3".into(), TELL),
             Self::DeleteS3Bucket => ("deletes an S3 bucket".into(), TELL),
+            Self::WorkspaceMoved => (
+                "cannot be checked: the workspace path changed while Risso was running".into(),
+                "tell the person the workspace path changed.",
+            ),
         }
     }
 }
@@ -2819,5 +2843,50 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    /// A bash call in a workspace whose path leads to another folder than
+    /// the one Risso accepted is held for a person, even in `full-auto`,
+    /// whatever the command: nothing in it can be checked against the
+    /// workspace, and the path may lead back before it runs.
+    #[test]
+    fn a_call_in_a_moved_workspace_is_held_for_a_person() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        crate::command::config::accept_workspace(&mut config, &workspace).unwrap();
+        std::fs::rename(&workspace, fixture.path().join("moved")).unwrap();
+        let elsewhere = fixture.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        crate::runtime_normal_tool::link_folder_for_test(&workspace, &elsewhere);
+        let arguments = serde_json::json!({ "command": "git reset --hard" }).to_string();
+        let request = orca_core::tool_types::ToolRequest {
+            id: "call-1".to_string(),
+            name: orca_core::tool_types::ToolName::Bash,
+            action: orca_core::approval_types::ActionKind::Shell,
+            target: None,
+            raw_arguments: Some(arguments.clone()),
+        };
+
+        let check = super::check_shell_call(&config, &workspace, &request, None)
+            .expect("the call is checked");
+
+        assert_eq!(
+            check
+                .irreversible
+                .iter()
+                .map(|part| part.kind.clone())
+                .collect::<Vec<_>>(),
+            [IrreversibleKind::WorkspaceMoved]
+        );
+        assert!(super::background_shell_call_needs_person(
+            &orca_approval::ApprovalPolicy::new(config.approval_mode),
+            &config,
+            &workspace,
+            "bash",
+            &arguments,
+        ));
     }
 }
