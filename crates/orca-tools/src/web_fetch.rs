@@ -30,9 +30,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum response body bytes we read (8 MiB).
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum output characters returned to the model — matches Claude Code's
-/// MAX_MARKDOWN_LENGTH (100 000).
-const MAX_OUTPUT_CHARS: usize = 100_000;
+/// At most 100,000 bytes of page text; the output limit can make it less.
+const MAX_OUTPUT_BYTES: usize = 100_000;
 
 /// Maximum same-origin redirect hops — matches Claude Code's MAX_REDIRECTS (10).
 const MAX_REDIRECTS: usize = 10;
@@ -120,7 +119,7 @@ fn finish_result(
         ..ToolServiceUsage::default()
     };
     crate::spill::completed_text(request, render(fetched, prompt), spill_dir, |text| {
-        truncate_output(text, max_bytes.min(MAX_OUTPUT_CHARS))
+        truncate_output(text, max_bytes.min(MAX_OUTPUT_BYTES))
     })
     .with_service_usage(usage)
 }

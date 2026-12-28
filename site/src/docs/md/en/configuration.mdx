@@ -307,6 +307,8 @@ TOML settings to catch it before a task run.
 - the page answered 404 or 410;
 - the address is private: a LAN, loopback, link-local or otherwise reserved IP address, or a host name ending in `.local`, `.localhost`, `.localdomain`, `.internal`, `.intranet`, `.private`, `.corp`, `.home`, `.lan` or `.home.arpa`.
 
+`web_fetch` returns at most 100,000 bytes of a page's text, and never more than the tool output limit (`[tools] output_truncation`, 8 KiB by default); a longer page keeps its beginning and end. In a run that records history, a result over 12,500 tokens is saved in full instead, as the [context window](#context-window) page describes.
+
 Risso calls DeepSeek's web and OCR APIs only when the provider is DeepSeek, an API key is set, and `base_url` is unset or points at `https://api.deepseek.com` on the default port, with any path. The key goes to that address and nowhere else. With any other `base_url`, such as a third-party gateway, `web_search` and `web_fetch` work as if the DeepSeek APIs did not exist, and `read_document` explains what it needs.
 
 DeepSeek bills these calls separately from tokens: 0.75 US dollars per 1,000 successful searches, and the same per 1,000 successful fetches (November 2026 prices). Risso adds them to its cost estimate and to the `--max-cost-usd` budget: a search counts when DeepSeek returns results, a fetch when it returns the page, and a failed call counts nothing. To stop using them, turn them off in the user configuration; project `.risso/config.toml` cannot change this setting:
