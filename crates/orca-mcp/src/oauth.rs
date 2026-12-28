@@ -22,7 +22,9 @@
 //!
 //! No token is ever part of an error, and a code or token is only ever sent
 //! to the endpoint named, never along a redirect. Metadata may come after a
-//! redirect, but never after one from https to plain http.
+//! redirect, but never after one from https to plain http. The server's
+//! configured headers, sent while finding out how to log in, follow a
+//! redirect only on the server's origin.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -480,6 +482,24 @@ fn http_client(server: &McpServerConfig, follow_redirects: bool) -> Result<Clien
         })
 }
 
+/// A client for the requests that carry the server's configured headers:
+/// it follows a redirect only on the server's origin, as the transports do
+/// ([`crate::http::same_origin_redirects`]), so those headers, a key among
+/// them, go only to the server.
+fn configured_headers_client(server: &McpServerConfig) -> Result<Client, String> {
+    crate::http::blocking_client_builder()
+        .timeout(timeout_from_ms(server.startup_timeout_ms))
+        .redirect(crate::http::same_origin_redirects())
+        .build()
+        .map_err(|error| {
+            format!(
+                "failed to start an HTTP client for MCP server '{}': {}",
+                server.name,
+                crate::http::build_error(&error)
+            )
+        })
+}
+
 /// The most redirects a metadata request follows: as many as reqwest
 /// follows by default.
 const MAX_METADATA_REDIRECTS: usize = 10;
@@ -522,7 +542,9 @@ fn request_error(error: &reqwest::Error) -> String {
 /// metadata is: the `resource_metadata` of the 401 it answers an
 /// `initialize` POST with, or else a GET for an event stream, as a legacy
 /// SSE server wants. When the 401 names none, the metadata is at the
-/// well-known url on the server's origin.
+/// well-known url on the server's origin. The requests carry the server's
+/// configured headers, so when there are any they follow a redirect only on
+/// the server's origin.
 fn discover(
     client: &Client,
     server: &McpServerConfig,
@@ -532,6 +554,13 @@ fn discover(
     let name = &server.name;
     let mut headers = configured_headers(server)?;
     headers.remove(AUTHORIZATION);
+    let same_origin;
+    let client = if headers.is_empty() {
+        client
+    } else {
+        same_origin = configured_headers_client(server)?;
+        &same_origin
+    };
     let unreachable = |error: reqwest::Error| {
         format!(
             "failed to reach MCP server '{name}': {}",
@@ -1891,6 +1920,98 @@ mod tests {
         ended
             .recv_timeout(FIXTURE_WAIT)
             .expect("the step ends once it is answered");
+    }
+
+    /// Answers each of up to `count` requests at `listener`, within
+    /// [`FIXTURE_WAIT`], with a redirect to `location`, and hands back what
+    /// was sent.
+    fn redirect_each(
+        listener: TcpListener,
+        count: usize,
+        location: String,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let deadline = Instant::now() + FIXTURE_WAIT;
+            let _ = listener.set_nonblocking(true);
+            while requests.len() < count && Instant::now() < deadline {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                // An accepted stream can inherit the listener's mode.
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(FIXTURE_WAIT));
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                requests.push(String::from_utf8_lossy(&request).into_owned());
+            }
+            requests
+        })
+    }
+
+    /// The headers configured for a server, a key among them, go only to
+    /// that server while Orca finds out how to log in: discovery does not
+    /// follow a redirect to another origin with them.
+    #[test]
+    fn discovery_sends_configured_headers_only_to_the_server() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").expect("bind elsewhere");
+        elsewhere.set_nonblocking(true).expect("nonblocking");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the server");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+        let served = redirect_each(
+            listener,
+            2,
+            format!(
+                "http://{}/collect",
+                elsewhere.local_addr().expect("address")
+            ),
+        );
+        let config = McpServerConfig {
+            name: "docs".to_string(),
+            transport: McpTransportKind::Http,
+            url: Some(url.clone()),
+            headers: HashMap::from([("x-api-key".to_string(), "configured-key".to_string())]),
+            startup_timeout_ms: Some(2_000),
+            ..Default::default()
+        };
+        let client = http_client(&config, true).expect("an HTTP client");
+
+        let outcome = discover(
+            &client,
+            &config,
+            &Url::parse(&url).expect("a valid url"),
+            &McpLoginCancel::default(),
+        );
+
+        assert!(outcome.is_err(), "{outcome:?}");
+        let requests = served.join().expect("the server thread");
+        assert!(
+            requests
+                .first()
+                .is_some_and(|request| request.contains("x-api-key: configured-key")),
+            "{requests:?}"
+        );
+        assert!(
+            matches!(elsewhere.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "the other origin must not be contacted"
+        );
     }
 
     /// A step of more than one request that is cancelled in its first, as one
