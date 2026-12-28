@@ -7,16 +7,25 @@ die() {
     exit 1
 }
 
-[[ $# -ge 3 ]] || die "usage: run.sh <worktree> <patch-dir> <suites-file> [patch-id ...]"
 unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
-patches=$(cd -P -- "$2" && pwd)
-suites=$3
-[[ $suites == /* ]] || suites=$PWD/$suites
+restore_only=false
+if [[ ${1-} == --restore ]]; then
+    [[ $# -eq 2 ]] || die "usage: run.sh --restore <worktree>"
+    restore_only=true
+    worktree=$2
+else
+    [[ $# -ge 3 ]] || die "usage: run.sh <worktree> <patch-dir> <suites-file> [patch-id ...]"
+    worktree=$1
+    patches=$(cd -P -- "$2" && pwd)
+    suites=$3
+    [[ $suites == /* ]] || suites=$PWD/$suites
+    shift 3
+fi
 source_root=$(cd -P -- "$(dirname "$0")/../.." && pwd)
-cd -P -- "$1"
-shift 3
+cd -P -- "$worktree"
 [[ $(git rev-parse --show-toplevel) == "$PWD" ]] || die "expected a Git worktree root"
 [[ $PWD != "$source_root" ]] || die "use a separate scratch worktree"
+[[ -z $(git symbolic-ref -q HEAD) ]] || die "use a detached worktree (git worktree add --detach)"
 [[ ! -L target ]] || die "expected a worktree-local target directory"
 export CARGO_TARGET_DIR="$PWD/target"
 
@@ -25,13 +34,25 @@ require_clean() {
     changes=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
     [[ -z $changes ]] || die "dirty worktree: $PWD"
 }
-require_clean
 
 # A private index records additions (including renames and ignored files) while
 # the worktree's own index stays clean for checkout. Lock only this worktree.
 git_dir=$(git rev-parse --absolute-git-dir)
 scratch=$git_dir/break-it.lock
-mkdir "$scratch" || die "worktree already in use: $scratch"
+# Remember missing parents before applying. Existing empty directories belong
+# to the caller. numstat -z preserves tabs and newlines in the file names.
+record_directories() {
+    local entry path
+    while IFS= read -r -d '' entry; do
+        path=${entry#*$'\t'*$'\t'}
+        while [[ $path == */* ]]; do
+            path=${path%/*}
+            [[ ! -d $path ]] || break
+            printf '%s\0' "$path"
+        done
+    done
+}
+
 restore_tree() {
     if [[ -f $scratch/index ]]; then
         GIT_INDEX_FILE="$scratch/index" git diff --cached --no-renames --diff-filter=A \
@@ -39,6 +60,11 @@ restore_tree() {
         while IFS= read -r -d '' path; do
             rm -f -- "$path"
         done < "$scratch/added"
+        if [[ -f $scratch/directories ]]; then
+            while IFS= read -r -d '' path; do
+                rmdir -- "$path" 2>/dev/null || true
+            done < "$scratch/directories"
+        fi
         git checkout -- .
         rm -f "$scratch/index"
     fi
@@ -47,6 +73,19 @@ cleanup() {
     restore_tree
     rm -rf -- "$scratch"
 }
+if $restore_only; then
+    [[ -d $scratch && ! -L $scratch ]] || die "no break-it lock in this worktree"
+    if [[ -f $scratch/pid ]] && kill -0 "$(cat "$scratch/pid")" 2>/dev/null; then
+        die "break-it runner still active in this worktree"
+    fi
+    cleanup
+    require_clean
+    exit 0
+fi
+
+require_clean
+mkdir "$scratch" || die "worktree already in use: $scratch"
+echo "$$" > "$scratch/pid"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -64,7 +103,10 @@ with open(sys.argv[1], encoding="utf-8") as suites:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         name, tab, arguments = line.partition("\t")
-        args = shlex.split(arguments)
+        try:
+            args = shlex.split(arguments)
+        except ValueError as error:
+            sys.exit(f"invalid suite on line {number}: {error}")
         if not tab or not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in names or "" in args:
             sys.exit(f"invalid or duplicate suite on line {number}")
         names.add(name)
@@ -109,7 +151,9 @@ for id in "$@"; do
         run_suites "$id"
     else
         cp "$git_dir/index" "$scratch/index"
-        if GIT_INDEX_FILE="$scratch/index" git apply --index "$patches/$id.patch" 2> "$scratch/apply"; then
+        if git apply --numstat -z "$patches/$id.patch" > "$scratch/paths" 2> "$scratch/apply" &&
+           record_directories < "$scratch/paths" > "$scratch/directories" &&
+           GIT_INDEX_FILE="$scratch/index" git apply --index "$patches/$id.patch" 2> "$scratch/apply"; then
             run_suites "$id"
         else
             cat "$scratch/apply" > "$out/$id.err"
