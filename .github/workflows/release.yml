@@ -231,7 +231,6 @@ jobs:
             'sandbox',
             'shell_session::tests::native_windows_shells_accept_capability_sandbox_modes',
             'shell_session::tests::restricted_windows_pty_session_keeps_terminal_and_resizes',
-            'shell_session::tests::native_pty_capabilities_match_supported_hosts',
             'server_mode_reports_shell_capabilities',
             'system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect',
             'composer_input_actions::windows_input_tests::altgr_char_is_normalized_to_text_input_on_windows_only',

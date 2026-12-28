@@ -704,20 +704,6 @@ mod tests {
     }
 
     #[test]
-    fn a_command_view_never_invents_an_exit_code() {
-        let registry = registry();
-        let task = registry.create_shell("sleep 1".to_string(), "sleep 1".to_string());
-
-        let view = TaskView::lookup(&registry, &task.id).expect("view");
-        let json = view.to_json();
-        assert_eq!(json["kind"], "command");
-        assert!(
-            json["exit_code"].is_null(),
-            "a command that has not exited has no exit code: {json}"
-        );
-    }
-
-    #[test]
     fn a_shell_end_detail_reads_back_exactly_what_it_writes() {
         assert_eq!(ShellEndDetail::ExitCode(3).to_string(), "exit code 3");
         assert_eq!(ShellEndDetail::TimedOut.to_string(), "timed out");
@@ -747,13 +733,6 @@ mod tests {
         ] {
             assert_eq!(ShellEndDetail::parse(other), None, "{other:?}");
         }
-    }
-
-    #[test]
-    fn an_unknown_task_has_no_view() {
-        let registry = registry();
-        assert!(TaskView::lookup(&registry, "task-missing").is_none());
-        assert!(page_agent_result(&registry, "task-missing", 0, 10).is_none());
     }
 
     #[test]

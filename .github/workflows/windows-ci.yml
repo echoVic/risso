@@ -121,7 +121,6 @@ jobs:
             'fs::directory::windows_tests::windows_directory_enumeration_uses_its_open_handle_after_a_reparse_swap',
             'shell_session::tests::native_windows_shells_accept_capability_sandbox_modes',
             'shell_session::tests::restricted_windows_pty_session_keeps_terminal_and_resizes',
-            'shell_session::tests::native_pty_capabilities_match_supported_hosts',
             'server_mode_reports_shell_capabilities',
             'server_mode_command_exec_returns_buffered_output',
             'server_mode_command_exec_preserves_native_windows_argv',

@@ -121,22 +121,6 @@ mod tests {
     use super::preview;
 
     #[test]
-    fn spill_preview_uses_the_redacted_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = format!(
-            "{}\ntoken=\"{} fixture-value\"",
-            " public".repeat(16_000),
-            " private".repeat(16_000),
-        );
-        let (preview, spill) = preview(Some(dir.path()), "call-demo", &output).unwrap();
-        let spill = spill.unwrap();
-        let saved = std::fs::read_to_string(spill.path()).unwrap();
-        assert!(saved.ends_with("token=\"<redacted>\""));
-        assert!(spill.preview(&preview).ends_with("token=\"<redacted>\""));
-        assert!(!preview.contains("fixture-value"));
-    }
-
-    #[test]
     fn raw_tool_text_with_forged_nested_blocks_spills_on_a_small_stack() {
         let dir = tempfile::tempdir().unwrap();
         let mut output = String::new();

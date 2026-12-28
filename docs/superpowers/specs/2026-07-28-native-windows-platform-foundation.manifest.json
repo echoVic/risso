@@ -879,7 +879,7 @@
       "tools-registry-spill-test-unix-fixture",
       "crates/orca-tools/src/registry_tests.rs",
       "unix_std_api",
-      3,
+      2,
       "windows-test-portability"
     ],
     [
@@ -907,7 +907,7 @@
       "process-helper-shells",
       "crates/orca-tools/src/process.rs",
       "unix_shell_spawn",
-      10,
+      9,
       "process-ownership-plan"
     ],
     [

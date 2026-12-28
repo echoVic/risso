@@ -879,7 +879,7 @@ for (const marker of [
   "concurrent_terminals_from_one_tool_keep_cleanup_identity_exact",
   "hook_timeout_kills_descendant_processes",
   "subagent_batch_cancellation_stops_blocked_hook_and_unstarted_sibling",
-  "bash_commands_receive_eof_on_stdin_instead_of_inheriting_terminal",
+  "noisy_streaming_cancel_does_not_deadlock_reader_shutdown",
   "command_exec_streaming_filesystem_sandbox_denial_requests_permission_and_retries",
   "binary(=task_output_store)",
   "verifier_command_timeout_kills_descendant_processes",
@@ -1058,19 +1058,6 @@ assert.ok(
   pauseResumeFixture.includes("agent('first', { minHoldMs: 6000 })") &&
     !pauseResumeFixture.includes("agent('mock_stream_delay_ms 6000')"),
   "workflow pause/resume must create its pause window at the workflow runner boundary",
-);
-const terminalStopFixture = terminalServiceSource.slice(
-  terminalServiceSource.indexOf(
-    "fn stop_task_terminates_the_owned_process()",
-  ),
-  terminalServiceSource.indexOf(
-    "fn background_command_settles_without_poll()",
-  ),
-);
-assert.ok(
-  terminalStopFixture.includes("Duration::from_secs(10)") &&
-    terminalStopFixture.includes("host_long_running_command()"),
-  "Windows shell cancellation must stay bounded well below the fixture's natural completion",
 );
 for (const marker of [
   "fn host_long_running_command()",

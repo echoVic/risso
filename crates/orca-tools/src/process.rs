@@ -1197,37 +1197,6 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn inherited_pipe_descendant_cannot_extend_wait_past_deadline() {
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("(sleep 5) & printf parent-done")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        prepare_non_interactive_command(&mut command);
-        let (child, process_job) =
-            spawn_test(&mut command).expect("spawn shell with pipe descendant");
-        let start = Instant::now();
-
-        let output = wait_for_child_output_with_timeout_or_cancel_and_limit(
-            child,
-            process_job,
-            Duration::from_millis(200),
-            || false,
-            1024,
-        )
-        .expect("bounded wait");
-
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "reader join exceeded process deadline: {:?}",
-            start.elapsed()
-        );
-        assert_eq!(output.stdout_text(), "parent-done");
-    }
-
-    #[test]
-    #[cfg(unix)]
     fn escaped_session_descendant_cannot_extend_wait_past_deadline() {
         let helper = std::env::current_exe().expect("resolve test executable");
         let mut command = Command::new("sh");

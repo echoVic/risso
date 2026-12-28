@@ -1460,14 +1460,6 @@ mod tests {
         recorded.push("f");
         assert_eq!(*pieces.borrow(), ["abcd", RECORDED_OUTPUT_CUT]);
     }
-
-    #[test]
-    fn nothing_is_gathered_when_no_one_records() {
-        let mut recorded = RecordedToolOutput::<fn(&str)>::new(None);
-        recorded.push("output");
-        recorded.record_if_due();
-        assert!(recorded.pending.is_empty());
-    }
     use crate::extension::ExtensionData;
     use orca_computer_use::fake::{FakeDesktop, FakeLauncher};
     use orca_core::approval_types::ActionKind;

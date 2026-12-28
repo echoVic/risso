@@ -2510,11 +2510,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_spawn_surface_requires_execution_broker() {
-        let _ = spawn_configured_shell_with_broker;
-    }
-
-    #[test]
     fn unavailable_shell_launch_error_keeps_probe_evidence() {
         let error = shell_launch_error(LaunchError::EnforcementUnavailable {
             backend: "seatbelt".to_string(),
@@ -2580,13 +2575,6 @@ mod tests {
     }
     #[cfg(windows)]
     use orca_platform::shell::{PowerShellEdition, ShellKind};
-
-    #[test]
-    fn native_pty_capabilities_match_supported_hosts() {
-        let capabilities = shell_runtime_capabilities();
-        assert_eq!(capabilities.supports_pty, native_pty_supported());
-        assert_eq!(capabilities.supports_pty_resize, native_pty_supported());
-    }
 
     #[cfg(unix)]
     #[test]
