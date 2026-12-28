@@ -63,12 +63,13 @@ fn git_status_emits_completed_tool_event() {
     let _trusted = {
         let home = tempfile::tempdir().expect("home");
         let project = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("project");
-        let init = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(project.path())
-            .status()
-            .expect("git init");
-        assert!(init.success());
+        let mut init = Command::new("git");
+        init.args(["init", "-q"]).current_dir(project.path());
+        // As for the runtime's own status run: only the folder decides.
+        for name in orca_tools::git_guard::GIT_REPOSITORY_ENV {
+            init.env_remove(name);
+        }
+        assert!(init.status().expect("git init").success());
         orca_core::config::folder_trust::set_trust_with_config_dir(
             project.path(),
             home.path(),
