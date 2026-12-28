@@ -247,9 +247,10 @@ pub(crate) fn worktree_inside_repository(
 
 /// The git folder `repository` keeps for the worktree at `path`, among
 /// `<common git folder>/worktrees`: the one whose `gitdir` file names
-/// `path`'s `.git`. It is found from the repository's side, which the
-/// session's sandboxed commands cannot write; the `.git` file in the
-/// worktree, which they can, is not read.
+/// `path`'s `.git`, by an absolute path or, as git writes it with
+/// `worktree.useRelativePaths`, by one relative to that folder. It is found
+/// from the repository's side, which the session's sandboxed commands cannot
+/// write; the `.git` file in the worktree, which they can, is not read.
 fn worktree_admin_dir(repository: &TrustedRepository, path: &Path) -> io::Result<PathBuf> {
     use std::io::Read;
 
@@ -266,7 +267,7 @@ fn worktree_admin_dir(repository: &TrustedRepository, path: &Path) -> io::Result
         if read.is_err() {
             continue;
         }
-        let named = PathBuf::from(named.trim());
+        let named = admin_dir.join(named.trim());
         if named.file_name() == Some(std::ffi::OsStr::new(".git"))
             && named.parent().and_then(|folder| folder.canonicalize().ok())
                 == Some(worktree.clone())
@@ -589,6 +590,59 @@ mod tests {
 
             assert!(outcome.preserved, "{mode:?}");
             assert!(outcome.path.join("tracked.txt").exists(), "{mode:?}");
+        }
+    }
+
+    /// Whether this git records a worktree by a relative path when
+    /// `worktree.useRelativePaths` is set: git 2.48 and later.
+    fn git_records_relative_worktree_paths() -> bool {
+        let output = Command::new("git").arg("--version").output().unwrap();
+        let version = String::from_utf8_lossy(&output.stdout);
+        let mut numbers = version
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or_default()
+            .split('.')
+            .map(|number| number.parse::<u32>().unwrap_or(0));
+        (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) >= (2, 48)
+    }
+
+    /// With `worktree.useRelativePaths`, git records a worktree in the
+    /// repository's git folder by a path relative to that record: the
+    /// worktree's git folder is still found, so the worktree is made, and
+    /// removed when it is finished, on the host and in the sandbox.
+    #[test]
+    fn a_worktree_git_records_by_a_relative_path_is_found() {
+        if !git_records_relative_worktree_paths() {
+            eprintln!("skipped: this git records worktrees by absolute paths only");
+            return;
+        }
+        let _home = crate::history::isolated_test_orca_home();
+        for mode in [
+            orca_core::approval_types::ApprovalMode::FullAuto,
+            orca_core::approval_types::ApprovalMode::AutoEdit,
+        ] {
+            let repo = committed_repository();
+            let set = Command::new("git")
+                .current_dir(repo.path())
+                .args(["config", "worktree.useRelativePaths", "true"])
+                .status()
+                .unwrap();
+            assert!(set.success());
+            let mut config = crate::runtime_tool_call::tests::test_config();
+            config.approval_mode = mode;
+            trust_on_windows(repo.path());
+
+            let guard =
+                WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &config)
+                    .expect("a worktree recorded by a relative path is found");
+
+            let record = fs::read_to_string(guard.admin_dir.join("gitdir")).unwrap();
+            assert!(Path::new(record.trim()).is_relative(), "{mode:?}: {record}");
+            let path = guard.path().to_path_buf();
+            let outcome = guard.finish().expect("finish the worktree");
+            assert!(!outcome.preserved, "{mode:?}");
+            assert!(!path.exists(), "{mode:?}");
         }
     }
 
