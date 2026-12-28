@@ -149,7 +149,15 @@ node scripts/release/real-api-acp-surface.mjs --bin "$risso_bin"
 node scripts/release/real-api-custom-agent.mjs "$risso_bin"
 node scripts/release/real-api-server-approval-recovery.mjs --bin "$risso_bin"
 node scripts/release/real-api-tui-approval-recovery.mjs --bin "$risso_bin"
+eval_out="$(mktemp -d)"
+python3 scripts/eval/capability/run.py --provider deepseek --binary "$risso_bin" \
+  --scenarios K-1-web-search,K-2-web-fetch,K-3-read-document-ocr --out "$eval_out"
 ```
+
+These three scenarios show that the real DeepSeek still accepts Risso's search,
+fetch and OCR requests. The runner exits zero even when a scenario fails. Check
+that K-1, K-2 and K-3 each print `attempt 1: pass`. Record their result with
+the others and delete `$eval_out` afterwards.
 
 `real-api-e2e.mjs` bounds each non-Goal command with `--timeout-ms` (default
 180000) and the Goal Mode matrix with `--goal-mode-timeout-ms` (default
