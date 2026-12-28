@@ -267,9 +267,12 @@ write, or in a repository outside every folder they can write. A repository
 whose configuration file has a second name (a hard link), or whose configuration
 reads or includes a file in a folder those commands can write, does not qualify,
 and neither does a repository in a temporary folder, such as one made with
-`mktemp -d`: the `subagent` call fails instead. The git Risso runs for this is
-the first `git` on `PATH` in a folder outside every folder those commands can
-write; when there is none, the call fails too.
+`mktemp -d`, or one whose `.git` the permission profile in use opens for
+writing or a `request_permissions` approval opened at any point while Risso
+runs, the workspace's own included: the `subagent` call fails instead, and a
+worktree made before such a grant is kept when its subagent finishes. The git
+Risso runs for this is the first `git` on `PATH` in a folder outside every
+folder those commands can write; when there is none, the call fails too.
 
 ## Credentials
 
