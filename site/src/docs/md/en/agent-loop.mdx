@@ -217,11 +217,11 @@ They write only into the workspace folder Risso accepted when it started, and `b
 
 #### Protected folders
 
-Where commands run in the sandbox, as in `suggest` and `auto-edit`, `write_file`, `edit` and `apply_patch` keep `.git`, `.agents` and `.codex` read-only, as the sandbox does for commands. A write, delete or move in one of these folders below the workspace, at any depth and through a link too, is refused with `path is inside protected folder .git` (or `.agents`, `.codex`), and the message says how to ask for the folder with `request_permissions`. A folder that a permission profile or a `request_permissions` approval opened for writing stays writable. In `full-auto` the write tools can write these folders.
+Where commands run in the sandbox (by default in `suggest` and `auto-edit`), `write_file`, `edit` and `apply_patch` keep `.git`, `.agents` and `.codex` read-only, as the sandbox does for commands. A write, delete or move in one of these folders below the workspace, at any depth and through a link too, is refused with `path is inside protected folder .git` (or `.agents`, `.codex`), and the message says how to ask for the folder with `request_permissions`. A folder that a permission profile or a `request_permissions` approval opened for writing stays writable. Where commands run without a sandbox (by default in `full-auto`), the write tools can write these folders.
 
 #### Git status
 
-`git_status` runs `git status --short` in the same sandbox as `bash` commands wherever commands run in one, without network, and on the host in `full-auto`. It starts no file system monitor and does not write the index. In a folder you have not trusted, outside `full-auto`, it reads no global git configuration.
+`git_status` runs `git status --short` in the same sandbox as `bash` commands wherever commands run in one, without network, and on the host where commands run without one (by default in `full-auto`). It starts no file system monitor and does not write the index. In a folder you have not trusted, where it runs in the sandbox, it reads no global git configuration.
 
 ### Phase 6: Result Integration
 
