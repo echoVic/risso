@@ -307,15 +307,24 @@ fn cmd_e_006_timeout_removes_the_parent_and_both_background_children() {
 #[test]
 fn cmd_e_007_a_child_holding_the_pipe_does_not_delay_the_shell_result() {
     let env = TestEnv::new();
+    let release = env.workspace().join("release");
+    // Only the request carrying the shell result can release the pipe holder.
+    // Stop polling on workspace teardown or after 90 s, beyond the 60 s run limit.
+    let command = r#"(
+        remaining=1800
+        while test ! -f release && test -d "$PWD" && test "$remaining" -gt 0; do
+            sleep 0.05
+            remaining=$((remaining - 1))
+        done
+    ) & echo finished"#;
     let requests = run(
         &env,
         [
-            call(
-                "held",
-                "bash",
-                json!({"command": "(sleep 30) & echo finished"}),
-            ),
-            answer("done"),
+            call("held", "bash", json!({"command": command})),
+            Reply::from_request(move |_| {
+                fs::write(release, "go").unwrap();
+                answer("done")
+            }),
         ],
     );
     let shell = result(&requests[1]);

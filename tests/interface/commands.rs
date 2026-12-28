@@ -817,7 +817,7 @@ fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
                 && failure.contains("DeepSeek Fetch also failed")
                 && failure.contains(&format!("HTTP {status}"))
                 && failure.contains(reason),
-            "expected both failure reasons and DeepSeek's message for HTTP {status}"
+            "expected both failure reasons and DeepSeek's message for HTTP {status}: {failure}"
         );
     }
     let retries = deepseek.finish();
