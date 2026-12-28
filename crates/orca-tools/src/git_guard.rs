@@ -132,18 +132,50 @@ impl GitTrust {
             accepted_path_is_kept(&git_dir, &resolved(&repository.work_tree), &roots)?;
         }
         let git_dirs: Vec<PathBuf> = std::iter::once(git_dir.clone()).chain(common_dir).collect();
-        for file in repository.config_files()? {
+        let check = |written: &Path| -> Result<PathBuf, String> {
+            let file = follow_checked(written, &roots, &git_dir)?;
             if !file.starts_with(&git_dir) && inside_any(&file, &roots) {
                 return Err(format!(
                     "refusing to run git outside the sandbox: the repository's configuration reads {}, which this session's commands can change",
                     file.display()
                 ));
             }
-            if inside_any(&file, &git_dirs) && !has_one_name(&file)? {
+            if inside_any(&file, &git_dirs) && file.is_file() && !has_one_name(&file)? {
                 return Err(format!(
                     "refusing to run git outside the sandbox: the repository's configuration file {} has another name (a hard link), through which it can be changed",
                     file.display()
                 ));
+            }
+            Ok(file)
+        };
+        let sources = repository.config_sources()?;
+        let mut read = Vec::new();
+        for file in &sources.files {
+            read.push(check(file)?);
+        }
+        // Every include git reads or would read: one whose file sets
+        // nothing, or is missing, leaves no origin above, and a conditional
+        // one counts whatever its condition. What an include git does not
+        // follow now includes in turn is listed from its file.
+        let mut pending: Vec<(PathBuf, String, usize)> = sources
+            .includes
+            .into_iter()
+            .map(|(including, value)| (including, value, 0))
+            .collect();
+        let mut listed = Vec::new();
+        while let Some((including, value, depth)) = pending.pop() {
+            let written = include_target(&including, &value)?;
+            let target = check(&written)?;
+            if target.is_file() && !read.contains(&target) && !listed.contains(&target) {
+                if depth >= MAX_INCLUDE_DEPTH {
+                    return Err(format!(
+                        "refusing to run git outside the sandbox: the repository's configuration includes files more than {MAX_INCLUDE_DEPTH} deep"
+                    ));
+                }
+                listed.push(target);
+                for value in repository.include_directives(&written)? {
+                    pending.push((written.clone(), value, depth + 1));
+                }
             }
         }
         Ok(repository)
@@ -162,22 +194,20 @@ impl TrustedRepository {
         command
     }
 
-    /// The configuration files git reads for this repository, resolved:
-    /// the system and global files, the repository's own, and every file
-    /// they include.
-    fn config_files(&self) -> Result<Vec<PathBuf>, String> {
+    /// The configuration git reads for this repository: each file as git
+    /// names it (the system and global files, the repository's own, and
+    /// every file they include that sets something), and each include
+    /// directive in them with the file it is in.
+    fn config_sources(&self) -> Result<ConfigSources, String> {
         let output = run(
             self.command(&["config", "--list", "--show-origin", "-z"]),
             &self.work_tree,
         )?;
-        // `-z` with `--show-origin`: the origin, then the entry, each ended
-        // by a NUL.
-        let mut files = Vec::new();
-        for origin in output
-            .split('\0')
-            .step_by(2)
-            .filter(|origin| !origin.is_empty())
-        {
+        // `-z` with `--show-origin`: the origin, then the entry (the key, a
+        // newline and the value), each ended by a NUL.
+        let mut sources = ConfigSources::default();
+        let mut fields = output.split('\0');
+        while let (Some(origin), Some(entry)) = (fields.next(), fields.next()) {
             if origin == "command line:" {
                 continue;
             }
@@ -192,13 +222,141 @@ impl TrustedRepository {
             } else {
                 self.work_tree.join(file)
             };
-            let file = resolved(&file);
-            if !files.contains(&file) {
-                files.push(file);
+            if let Some((key, value)) = entry.split_once('\n')
+                && is_include_key(key)
+            {
+                sources.includes.push((file.clone(), value.to_string()));
+            }
+            if !sources.files.contains(&file) {
+                sources.files.push(file);
             }
         }
-        Ok(files)
+        Ok(sources)
     }
+
+    /// The paths the include directives in the configuration file `file`
+    /// name, conditional ones too, without following any of them.
+    fn include_directives(&self, file: &Path) -> Result<Vec<String>, String> {
+        let file_argument = file.as_os_str().to_string_lossy();
+        let output = run_output(
+            self.command(&[
+                "config",
+                "--file",
+                &file_argument,
+                "--no-includes",
+                "-z",
+                "--get-regexp",
+                INCLUDE_KEYS,
+            ]),
+            &self.work_tree,
+        )?;
+        let stdout = output.stdout_text();
+        match output.status.code() {
+            _ if output.timed_out || output.output_was_omitted() => Err(format!(
+                "refusing to run git outside the sandbox: could not read the includes of {}",
+                file.display()
+            )),
+            Some(0) => Ok(stdout
+                .split('\0')
+                .filter_map(|entry| entry.split_once('\n'))
+                .map(|(_, value)| value.to_string())
+                .collect()),
+            // No include in the file.
+            Some(1) if stdout.is_empty() => Ok(Vec::new()),
+            _ => Err(format!(
+                "refusing to run git outside the sandbox: could not read the includes of {}: {}",
+                file.display(),
+                output.stderr_text().trim()
+            )),
+        }
+    }
+}
+
+/// What git reads for a repository's configuration.
+#[derive(Default)]
+struct ConfigSources {
+    /// Each file, as git names it.
+    files: Vec<PathBuf>,
+    /// Each include directive's path, with the file it is in as git names
+    /// it.
+    includes: Vec<(PathBuf, String)>,
+}
+
+/// The keys of git's include directives, for `git config --get-regexp`.
+const INCLUDE_KEYS: &str = r"^include(if\..*)?\.path$";
+
+/// How deep includes are followed, as git follows them.
+const MAX_INCLUDE_DEPTH: usize = 10;
+
+/// Whether `key`, as git lists it (lowercase section and name), is an
+/// include directive: `include.path`, or `includeIf.<condition>.path`.
+fn is_include_key(key: &str) -> bool {
+    key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path"))
+}
+
+/// The file an include directive with the path `value`, in the file
+/// `including` as git names it, leads git to: `~/` from the home folder, a
+/// relative path from `including`'s folder. A path Risso cannot place, such
+/// as `~user/` or `%(prefix)/`, is refused.
+fn include_target(including: &Path, value: &str) -> Result<PathBuf, String> {
+    let home = || {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .ok_or_else(|| {
+                "refusing to run git outside the sandbox: an include starts from the home folder, which is not known".to_string()
+            })
+    };
+    if value == "~" {
+        return home();
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        return Ok(home()?.join(rest));
+    }
+    if value.starts_with('~') || value.starts_with("%(") {
+        return Err(format!(
+            "refusing to run git outside the sandbox: the repository's configuration includes {value}, a path Risso does not follow"
+        ));
+    }
+    let path = Path::new(value);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        including
+            .parent()
+            .map_or_else(|| path.to_path_buf(), |folder| folder.join(path))
+    })
+}
+
+/// Follows `path`, a file git reads, one name at a time as the system does,
+/// and returns where it leads. Each name on the way that lies in a folder
+/// the session's commands can write, outside the repository's own git
+/// folder `git_dir`, is refused: they could put another file or link in its
+/// place before git reads it again.
+fn follow_checked(path: &Path, roots: &[PathBuf], git_dir: &Path) -> Result<PathBuf, String> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => current.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::Normal(name) => {
+                let entry = current.join(name);
+                if !entry.starts_with(git_dir) && inside_any(&current, roots) {
+                    return Err(format!(
+                        "refusing to run git outside the sandbox: the repository's configuration reads {}, through {}, which this session's commands can change",
+                        path.display(),
+                        entry.display()
+                    ));
+                }
+                current = resolved(&entry);
+            }
+        }
+    }
+    Ok(current)
 }
 
 /// The name git has on the search path.
@@ -317,10 +475,9 @@ fn guarded_command(program: &Path, cwd: &Path) -> Command {
     command
 }
 
-/// Runs `command`, a git command for `cwd`, and returns its standard output,
-/// or its error.
-fn run(command: Command, cwd: &Path) -> Result<String, String> {
-    let output = crate::process::spawn_user_trusted(command, "git-guard", cwd)
+/// Runs `command`, a git command for `cwd`, and returns what it printed.
+fn run_output(command: Command, cwd: &Path) -> Result<crate::process::CommandOutput, String> {
+    crate::process::spawn_user_trusted(command, "git-guard", cwd)
         .and_then(|(child, process_job, _receipt)| {
             crate::process::wait_for_child_output_with_timeout_or_cancel_and_limit(
                 child,
@@ -330,7 +487,13 @@ fn run(command: Command, cwd: &Path) -> Result<String, String> {
                 GUARD_OUTPUT_BYTES,
             )
         })
-        .map_err(|error| format!("failed to run git: {error}"))?;
+        .map_err(|error| format!("failed to run git: {error}"))
+}
+
+/// Runs `command`, a git command for `cwd`, and returns its standard output,
+/// or its error.
+fn run(command: Command, cwd: &Path) -> Result<String, String> {
+    let output = run_output(command, cwd)?;
     if output.status.success() && !output.timed_out && !output.output_was_omitted() {
         Ok(output.stdout_text())
     } else {
@@ -543,6 +706,104 @@ mod tests {
         let error = assert_refused(confined(own_git_dir(&repo), &[&repo]).repository(&repo));
 
         assert!(error.contains("shared.gitconfig"), "{error}");
+    }
+
+    /// git reads a configuration file by the path its include names, again
+    /// on every run: a path through a folder the commands can write is
+    /// refused even when it leads to a file outside, since they could put
+    /// another file in its place.
+    #[cfg(unix)]
+    #[test]
+    fn configuration_read_through_a_writable_alias_is_refused() {
+        let (fixture, repo) = repository();
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(
+            outside.join("shared.gitconfig"),
+            "[user]\n\tname = shared\n",
+        )
+        .unwrap();
+        crate::tests::symlink(
+            outside.join("shared.gitconfig"),
+            repo.join("alias.gitconfig"),
+        )
+        .unwrap();
+        git(
+            &repo,
+            &["config", "--local", "include.path", "../alias.gitconfig"],
+        );
+
+        let error = assert_refused(confined(own_git_dir(&repo), &[&repo]).repository(&repo));
+
+        assert!(error.contains("alias.gitconfig"), "{error}");
+    }
+
+    /// An include whose file sets nothing, or does not exist yet, is still a
+    /// file git reads: one in a folder the commands can write is refused,
+    /// for a conditional include too, whatever its condition. An include
+    /// outside every writable folder is read as before.
+    #[test]
+    fn includes_that_set_nothing_are_checked_too() {
+        for (key, target) in [
+            ("include.path", "../empty.gitconfig"),
+            ("include.path", "../missing.gitconfig"),
+            (
+                "includeIf.gitdir:/nowhere/.path",
+                "../conditional.gitconfig",
+            ),
+        ] {
+            let (_fixture, repo) = repository();
+            std::fs::write(repo.join("empty.gitconfig"), "").unwrap();
+            git(&repo, &["config", "--local", key, target]);
+
+            let error = assert_refused(confined(own_git_dir(&repo), &[&repo]).repository(&repo));
+
+            let name = target.trim_start_matches("../");
+            assert!(error.contains(name), "{key} = {target}: {error}");
+        }
+        let (fixture, repo) = repository();
+        let outside = fixture.path().join("outside.gitconfig");
+        std::fs::write(&outside, "").unwrap();
+        git(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "include.path",
+                outside.to_str().unwrap(),
+            ],
+        );
+        let read = confined(own_git_dir(&repo), &[&repo]).repository(&repo);
+        assert!(read.is_ok(), "{read:?}");
+    }
+
+    /// A conditional include that git does not follow now is still followed
+    /// for the check: what it includes in turn counts.
+    #[test]
+    fn what_an_inactive_conditional_include_includes_is_checked() {
+        let (fixture, repo) = repository();
+        let outside = fixture.path().join("outside.gitconfig");
+        std::fs::write(
+            &outside,
+            format!(
+                "[include]\n\tpath = {}\n",
+                repo.join("planted.gitconfig").display()
+            ),
+        )
+        .unwrap();
+        git(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "includeIf.gitdir:/nowhere/.path",
+                outside.to_str().unwrap(),
+            ],
+        );
+
+        let error = assert_refused(confined(own_git_dir(&repo), &[&repo]).repository(&repo));
+
+        assert!(error.contains("planted.gitconfig"), "{error}");
     }
 
     #[test]
