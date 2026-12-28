@@ -317,13 +317,9 @@ fn is_include_key(key: &str) -> bool {
 /// as `~user/` or `%(prefix)/`, is refused.
 fn include_target(including: &Path, value: &str) -> Result<PathBuf, String> {
     let home = || {
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
-            .or_else(dirs::home_dir)
-            .ok_or_else(|| {
-                "refusing to run git outside the sandbox: an include starts from the home folder, which is not known".to_string()
-            })
+        git_home().ok_or_else(|| {
+            "refusing to run git outside the sandbox: an include starts from the home folder, which is not known".to_string()
+        })
     };
     if value == "~" {
         return home();
@@ -344,6 +340,35 @@ fn include_target(including: &Path, value: &str) -> Result<PathBuf, String> {
             .parent()
             .map_or_else(|| path.to_path_buf(), |folder| folder.join(path))
     })
+}
+
+/// The home folder git takes `~/` from: `$HOME`; on Windows, where Git for
+/// Windows sets it when it is missing, from `%HOMEDRIVE%%HOMEPATH%` when that
+/// folder exists, and else the profile folder.
+fn git_home() -> Option<PathBuf> {
+    git_home_from(|name| std::env::var_os(name), cfg!(windows), dirs::home_dir)
+}
+
+/// [`git_home`] with the environment read through `variable`, on Windows
+/// when `windows`, and the profile folder from `profile`.
+fn git_home_from(
+    variable: impl Fn(&str) -> Option<OsString>,
+    windows: bool,
+    profile: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let set = |name: &str| variable(name).filter(|value| !value.is_empty());
+    if let Some(home) = set("HOME") {
+        return Some(PathBuf::from(home));
+    }
+    if windows && let (Some(drive), Some(path)) = (set("HOMEDRIVE"), set("HOMEPATH")) {
+        let mut home = drive;
+        home.push(path);
+        let home = PathBuf::from(home);
+        if home.is_dir() {
+            return Some(home);
+        }
+    }
+    profile()
 }
 
 /// Follows `path`, a file git reads, one name at a time as the system does,
@@ -564,6 +589,7 @@ fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -1029,6 +1055,47 @@ mod tests {
 
         let error = assert_refused(trust.repository(&worktree));
         assert!(error.contains("hard link"), "{error}");
+    }
+
+    /// `~/` in an include starts where git starts it: `$HOME`, and on
+    /// Windows without it `%HOMEDRIVE%%HOMEPATH%` when that folder exists,
+    /// else the profile folder.
+    #[test]
+    fn an_include_s_home_folder_is_the_one_git_uses() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let drive_and_path = fixture.path().display().to_string();
+        let (drive, path) = drive_and_path.split_at(2);
+        let profile = || Some(PathBuf::from("/profile"));
+        let variables = |home: Option<&str>, drive: &str, path: &str| {
+            let (home, drive, path) = (
+                home.map(str::to_string),
+                drive.to_string(),
+                path.to_string(),
+            );
+            move |name: &str| match name {
+                "HOME" => home.clone().map(OsString::from),
+                "HOMEDRIVE" => Some(OsString::from(&drive)),
+                "HOMEPATH" => Some(OsString::from(&path)),
+                _ => None,
+            }
+        };
+
+        assert_eq!(
+            super::git_home_from(variables(Some("/home/me"), drive, path), true, profile),
+            Some(PathBuf::from("/home/me"))
+        );
+        assert_eq!(
+            super::git_home_from(variables(None, drive, path), true, profile),
+            Some(fixture.path().to_path_buf())
+        );
+        assert_eq!(
+            super::git_home_from(variables(None, drive, "/missing-folder"), true, profile),
+            Some(PathBuf::from("/profile"))
+        );
+        assert_eq!(
+            super::git_home_from(variables(None, drive, path), false, profile),
+            Some(PathBuf::from("/profile"))
+        );
     }
 
     /// A `.git` that links to a `.git` file leads where the file says, as
