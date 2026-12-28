@@ -459,6 +459,25 @@ mod tests {
             fs::read_to_string(workspace.join("metadata/config")).unwrap(),
             "original\n"
         );
+        // The file `.git` links to says which folder that is, so it is kept
+        // too, under its own name: no write, edit, deletion or move.
+        let pointer = fs::read_to_string(workspace.join("gitfile")).unwrap();
+        fs::write(workspace.join("notes.txt"), "original\n").unwrap();
+        for (name, arguments) in [
+            write_file("gitfile"),
+            patch("*** Delete File: gitfile"),
+            patch("*** Update File: gitfile\n*** Move to: moved\n@@\n-gitdir\n+gitdir"),
+            patch("*** Update File: notes.txt\n*** Move to: gitfile\n@@\n-original\n+planted"),
+        ] {
+            let result = call(name, arguments.clone(), &context);
+
+            assert_refused(&result, ".git");
+        }
+        assert_eq!(
+            fs::read_to_string(workspace.join("gitfile")).unwrap(),
+            pointer
+        );
+        assert!(!workspace.join("moved").exists());
     }
 
     /// Where commands run without the sandbox, as in `full-auto`, the write

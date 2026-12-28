@@ -150,16 +150,36 @@ pub fn protected_metadata_in(path: &Path) -> Option<&'static str> {
 /// The protected metadata folder of `workspace` that `path`, a resolved path,
 /// is inside as that folder resolves: when the workspace's `.git`, `.agents`
 /// or `.codex` is a link, the sandbox keeps the folder it leads to read-only,
-/// and a `.git` file leads git to the folder on its `gitdir:` line.
+/// and a `.git` file leads git to the folder on its `gitdir:` line. When
+/// `.git` is a link to such a file, that file, which says which folder git
+/// uses, counts as `.git` too.
 pub fn workspace_metadata_containing(workspace: &Path, path: &Path) -> Option<&'static str> {
     PROTECTED_METADATA_DIRS.into_iter().find(|name| {
-        let resolved = if *name == ".git" {
-            crate::git_guard::own_git_dir(workspace)
-        } else {
-            workspace.join(name).canonicalize().ok()
-        };
-        resolved.is_some_and(|resolved| path.starts_with(resolved))
+        if *name == ".git" {
+            return crate::git_guard::own_git_dir(workspace)
+                .is_some_and(|dir| path.starts_with(dir))
+                || git_pointer_file(workspace).is_some_and(|file| path == file);
+        }
+        workspace
+            .join(name)
+            .canonicalize()
+            .is_ok_and(|resolved| path.starts_with(resolved))
     })
+}
+
+/// The file the workspace's `.git` leads to when `.git` is a link to a file
+/// (a `.git` file kept elsewhere), resolved.
+fn git_pointer_file(workspace: &Path) -> Option<PathBuf> {
+    let dot_git = workspace.join(".git");
+    if !std::fs::symlink_metadata(&dot_git)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let file = dot_git.canonicalize().ok()?;
+    file.is_file().then_some(file)
 }
 
 /// A command that only says the workspace moved, when `resolved_cwd`, the
