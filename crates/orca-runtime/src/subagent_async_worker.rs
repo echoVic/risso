@@ -1943,25 +1943,23 @@ fn finish_async_worker_worktree(
     owns_worktree: bool,
     config: &RunConfig,
 ) -> Option<crate::worktree::WorktreeOutcome> {
-    worktree.and_then(|worktree| {
+    worktree.map(|worktree| {
         if owns_worktree {
             // A cleanup that is refused or fails keeps the worktree; it is
             // reported as kept, with why, not left out.
             let path = worktree.path.clone();
-            Some(
-                WorktreeGuard::finish_existing(worktree.repo_root, worktree.path, config)
-                    .unwrap_or_else(|error| crate::worktree::WorktreeOutcome {
-                        path,
-                        preserved: true,
-                        kept_because: Some(error.to_string()),
-                    }),
-            )
+            WorktreeGuard::finish_existing(worktree.repo_root, worktree.path, config)
+                .unwrap_or_else(|error| crate::worktree::WorktreeOutcome {
+                    path,
+                    preserved: true,
+                    kept_because: Some(error.to_string()),
+                })
         } else {
-            Some(crate::worktree::WorktreeOutcome {
+            crate::worktree::WorktreeOutcome {
                 path: worktree.path,
                 preserved: true,
                 kept_because: None,
-            })
+            }
         }
     })
 }
