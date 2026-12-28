@@ -473,6 +473,14 @@ mod tests {
                 );
                 continue;
             }
+            // On Windows the sandbox lets the network through, so these
+            // repositories, made after the session accepted the workspace,
+            // are refused (see networked_sandbox_check).
+            if cfg!(windows) && expected.is_some() {
+                let error = launch.unwrap_err();
+                assert!(error.contains("cannot run on Windows"), "{mode:?}: {error}");
+                continue;
+            }
             let launch = launch.unwrap();
 
             match (launch, expected) {
