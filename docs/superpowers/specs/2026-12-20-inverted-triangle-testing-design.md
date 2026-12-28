@@ -684,8 +684,8 @@ the table above). See [the report](../../testing/block-2-report.md).
   | macOS | `e6249677a` | 164 | 139.752 | 59.297 | 199.049 | 84.562 |
 
   The Linux sum exceeded three minutes. The tests ran in parallel over
-  about 91.4 seconds by the job timestamps. The macOS job took 66.562
-  seconds of wall time before CMD-E-025 and FILE-E-028 were added. On a
+  about 91.4 seconds by the job timestamps. The macOS job took 61.223
+  seconds of wall time for all 166 tests at `d4b9fe03a`. On a
   developer's Mac all 166 tests at the final test code (`69eda6997`)
   passed 20 times in a row with zero retries, averaging 21.087 seconds per
   run (19.504 to 21.924); eight runs reported a total of ten leaky passes.

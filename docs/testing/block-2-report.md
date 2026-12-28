@@ -40,9 +40,9 @@
 | [Linux](https://github.com/echoVic/risso/actions/runs/52324381282/job/161826963334) | `f80707fe1` | 90 + 76 | 117.594 | 64.733 | 182.327 | 65.735 |
 | [Windows x64](https://github.com/echoVic/risso/actions/runs/52324381222/job/161826964131) | `f80707fe1` | 78 + 77 | 143.784 | 97.912 | 241.696 | 93.252 |
 | [Windows arm64](https://github.com/echoVic/risso/actions/runs/52324381222/job/161826964644) | `f80707fe1` | 78 + 77 | 123.953 | 97.406 | 221.359 | 86.661 |
-| [macOS](https://github.com/echoVic/risso/actions/runs/52226392371/job/161510358982) | `e6249677a` | 88 + 76 | 139.752 | 59.297 | 199.049 | 84.562 |
+| [macOS](https://github.com/echoVic/risso/actions/runs/52341394629/job/161885376524) | `d4b9fe03a` | 90 + 76 | 122.266 | 60.791 | 183.057 | 68.333 |
 
-- 只有 macOS 单独用 `--test e2e --test interface` 跑这两个程序。并行跑完实际用了 66.562 秒，Summary 是 164 个通过、0 个跳过。后两次作业都因机器不足被取消，所以表里用的是 `e6249677a` 的结果，当时还少 CMD-E-025 和 FILE-E-028。
+- 只有 macOS 单独用 `--test e2e --test interface` 跑这两个程序。`d4b9fe03a`（最后一轮复查改过的测试代码）上并行跑完实际用了 61.223 秒，Summary 是 166 个通过、0 个跳过。最终提交 `3d66bf976` 只比它多一条断言和几处文档，那次的 macOS 作业又因机器不足被取消。
 - Linux 和 Windows 把它们放在更大的测试集里。整组 Summary 分别是 Linux 3,856 个通过（936.873 秒），Windows x64 和 arm64 各 9,094 个通过（2,242.947 和 2,207.932 秒）。用每条测试的结束时间减去耗时，得到起点。按两个程序从最早开始到最晚结束估算，三台机器并行跑完分别用了 91.4、124.1 和 113.6 秒。
 
 ## 稳定性
@@ -87,7 +87,7 @@
 - 一个还没证实的猜测是 macOS 上创建管道和设置 `CLOEXEC` 之间有个时间差。nextest 先用 `pipe()` 建立收集输出的管道，再设标志。如果这时并行启动另一个测试进程，它可能继承前一个测试的管道。这能解释为什么平时只跑约 18 毫秒的清单检查也会被标记。查了同一提交 `f80707fe1` 的四份 Linux 作业日志，`LEAK` 和 `leaky` 都没出现。[Linux CI](https://github.com/echoVic/risso/actions/runs/52324381282)
 - 在 `453ece43e` 上，Windows 两种架构的 CMD-E-011 都没等到一整行输入，CMD-E-012 都在正好一页时读到了 `eof: false`。修好后两边都过了。另有 8 个定时任务旧测试靠等标准输入把命令挂在后台，改成不读输入也能持续跑。工具说明变长还触发了系统提示的长度和内容检查，缩短后更新了三份摘要。CI 用 `--retries 0` 跑这两个程序。
 - Windows x64 上，`ee04453be` 的旧测试 `host_shutdown_retries_prepared_actor_without_blocking_later_actor_cleanup` 失败过，在后续的 CI 上通过。另一个已有的偶发失败是 `hosted_child::tests::enter_in_a_running_agents_view_queues_for_the_agent_while_main_is_idle`。它在发布分支 `2ac479b64` 的 x64 上关闭运行时遇到 `ThreadActorPanicked`，在本 PR 的 `0b92fd410` 上两种架构都通过了。[发布分支的作业](https://github.com/echoVic/risso/actions/runs/52263096057/job/161621533902)
-- macOS 多次因 GitHub 没有空闲的 arm64 机器而取消。`e6249677a` 第二次拿到机器才跑完。`0b92fd410` 和 `f80707fe1` 都没跑到测试。[最近一次取消](https://github.com/echoVic/risso/actions/runs/52324381420/job/161826963869)
+- macOS 多次因 GitHub 没有空闲的 arm64 机器而取消。`e6249677a` 第二次拿到机器才跑完。`0b92fd410` 和 `f80707fe1` 都没跑到测试；`d4b9fe03a` 跑完并通过，`3d66bf976` 又被取消。[最近一次取消](https://github.com/echoVic/risso/actions/runs/52324381420/job/161826963869)
 
 ## 删掉的旧测试
 
