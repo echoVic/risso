@@ -916,6 +916,7 @@ fn cmd_e_016_fetch_returns_readable_text_and_filters_paragraphs_by_prompt() {
         <p>Finches &amp; wrens</p><aside>sidebar</aside><footer>credits</footer></body></html>"#;
     let plain = "First  line\n\n第二行 &amp; a tab\t\n";
     let paragraphs = "One owl.\n\nAn ox.\n\nTwo wrens.\n\nThree owls.";
+    let birds = "猫头鹰在树上。\n\n海鸥在海边。\n\n喜鹊在屋顶。";
     let text_page = |text: &str| {
         Reply::status(200)
             .header("Content-Type", "text/plain")
@@ -930,6 +931,8 @@ fn cmd_e_016_fetch_returns_readable_text_and_filters_paragraphs_by_prompt() {
         text_page(plain),
         text_page(paragraphs),
         text_page(paragraphs),
+        text_page(birds),
+        text_page(birds),
     ]);
     let url = |path: &str| format!("{}{path}", pages.url());
     let requests = run(
@@ -947,6 +950,16 @@ fn cmd_e_016_fetch_returns_readable_text_and_filters_paragraphs_by_prompt() {
                 "web_fetch",
                 json!({"url": url("/notes"), "prompt": "eagle"}),
             ),
+            call(
+                "birds",
+                "web_fetch",
+                json!({"url": url("/birds"), "prompt": "猫头鹰 海鸥"}),
+            ),
+            call(
+                "single",
+                "web_fetch",
+                json!({"url": url("/birds"), "prompt": "鹊"}),
+            ),
             answer("read"),
         ],
     );
@@ -958,8 +971,10 @@ fn cmd_e_016_fetch_returns_readable_text_and_filters_paragraphs_by_prompt() {
     assert_eq!(tool_text(&requests[2]), plain);
     assert_eq!(tool_text(&requests[3]), "One owl.\n\nThree owls.");
     assert_eq!(tool_text(&requests[4]), paragraphs);
+    assert_eq!(tool_text(&requests[5]), "猫头鹰在树上。\n\n海鸥在海边。");
+    assert_eq!(tool_text(&requests[6]), "喜鹊在屋顶。");
     let fetched = pages.finish();
-    let paths = ["/html", "/plain", "/notes", "/notes"];
+    let paths = ["/html", "/plain", "/notes", "/notes", "/birds", "/birds"];
     assert_eq!(fetched.len(), paths.len());
     for (request, path) in fetched.iter().zip(paths) {
         assert_eq!(request.method, "GET");

@@ -732,7 +732,8 @@ fn apply_prompt_filter(text: &str, prompt: Option<&str>) -> String {
         return text.to_string();
     }
 
-    // Split prompt into lowercase keywords (words ≥ 3 chars, de-duped).
+    // The three-byte minimum drops short ASCII words like "of" while
+    // keeping even a single Chinese character.
     let mut keywords: Vec<String> = prompt
         .split_whitespace()
         .map(|w| w.to_lowercase())

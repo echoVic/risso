@@ -46,7 +46,7 @@
 
 | ID | 场景 | 期望 | 入口 | 来源 | 状态 |
 |---|---|---|---|---|---|
-| CMD-E-016 | 模型用 web_fetch 抓本机的一个 HTML 页面（有标题、meta description、正文、script、style、nav、footer 和 `&amp;` 这类实体）、一个纯文本页面；再带着 prompt 抓一个分好几段的页面，一次 prompt 里的词出现在其中几段，一次都不出现 | HTML 交回 `# 标题`、描述和正文，script、style、nav、footer、aside、head 里的东西不在，实体已还原；纯文本原样交回；带 prompt 时只交回含关键词（3 个字符以上）的段落，都不匹配时交回全文；页面服务器每次只收到一个 GET，请求带 `User-Agent: Risso (+https://github.com/echoVic/risso)` 和 `Accept: text/html, text/plain, */*` | exec | 站点 configuration、工具说明、v0.5.18、v0.5.20 | |
+| CMD-E-016 | 模型用 web_fetch 抓本机的一个 HTML 页面（有标题、meta description、正文、script、style、nav、footer 和 `&amp;` 这类实体）、一个纯文本页面；再带着 prompt 抓一个分好几段的页面，一次 prompt 里的词出现在其中几段，一次都不出现；抓另一个中文页面时，一次 prompt 写「猫头鹰 海鸥」，一次只写「鹊」 | HTML 交回 `# 标题`、描述和正文，script、style、nav、footer、aside、head 里的东西不在，实体已还原；纯文本原样交回；带 prompt 时只交回含关键词的段落（关键词是 prompt 里用空白分开、至少 3 个字节的词：英文词要 3 个字母以上，一个汉字就够），都不匹配时交回全文；页面服务器每次只收到一个 GET，请求带 `User-Agent: Risso (+https://github.com/echoVic/risso)` 和 `Accept: text/html, text/plain, */*` | exec | 站点 configuration、工具说明、v0.5.18、v0.5.20 | |
 | CMD-E-017 | 页面在同一个服务器上跳转 10 次才到；另一个跳 11 次；第三个跳到另一个端口；第四个返回 404，第五个返回 500，第六个的端口上没有服务 | 跳 10 次的照常拿到页面；跳 11 次的失败并说明跳转太多；跳到别的端口的被拒绝，那个端口上的服务器没有收到请求；404、500 和连不上都失败，说明 HTTP 状态或连接失败，交回的就是这次直接请求的结果；任务继续 | exec | 站点 configuration、v0.5.18 | |
 | CMD-E-018 | 地址是 `file:///etc/hosts`、`ftp://` 开头的地址、带用户名和密码的本机地址、单段主机名 `http://intranet/`、以点结尾的单段主机名 `https://nas./` | 都失败，说明地址无效或不支持；本机的页面服务器没有收到任何请求 | exec | v0.5.18、v0.5.20 | |
 | CMD-E-019 | 在终端界面里，模型在等一个迟迟不响应的网页（web_fetch），另一次在等一个迟迟不响应的搜索服务（web_search）；用户按 Esc | 这次调用显示为已取消（不是等到超时后失败），界面可以继续输入 | TUI（仅 Unix） | v0.3.3 | |
