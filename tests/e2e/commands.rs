@@ -1,6 +1,7 @@
 //! Running commands, fetching pages and searching through risso.
 
 use std::fs;
+use std::path::Path;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use crate::command_tools::{
 };
 use crate::inspect::messages;
 use crate::risso::{TEST_KEY, TestEnv, platform_command};
-use crate::scripted_model::{Reply, Request, ScriptedModel, answer, calls};
+use crate::scripted_model::{Reply, Request, ScriptedModel, answer, calls, saved_result_tokens};
 
 fn wait_for(id: &'static str, command: &'static str) -> Reply {
     Reply::from_request(move |request| {
@@ -1150,4 +1151,301 @@ fn cmd_e_020_a_blank_query_fails_before_any_search_request() {
     assert!(failure.contains("query is required"), "{failure}");
     assert!(deepseek.finish().is_empty());
     assert!(env.search_refuser.finish().is_empty());
+}
+
+#[test]
+fn cmd_e_021_read_document_checks_the_file_before_requiring_deepseek_access() {
+    let env = TestEnv::new();
+    env.write("report.pdf", "%PDF-1.4 local document");
+    env.write("notes.txt", "local notes");
+    let requests = run(
+        &env,
+        [
+            call("pdf", "read_document", json!({"path": "report.pdf"})),
+            call("text", "read_document", json!({"path": "notes.txt"})),
+            call("missing", "read_document", json!({"path": "missing.pdf"})),
+            answer("done"),
+        ],
+    );
+    let pdf = error(&requests[1]);
+    for requirement in [
+        "official DeepSeek endpoint",
+        "API key",
+        "[tools] deepseek_web on",
+    ] {
+        assert!(pdf.contains(requirement), "{pdf}");
+    }
+    let text = error(&requests[2]);
+    assert!(text.contains("read_file"), "{text}");
+    let missing = error(&requests[3]);
+    assert!(
+        missing.contains("failed to read") && missing.contains("missing.pdf"),
+        "{missing}"
+    );
+    assert!(
+        !missing.to_ascii_lowercase().contains("deepseek"),
+        "{missing}"
+    );
+    for request in requests {
+        assert_eq!(request.path, "/chat/completions");
+        assert!(request.multipart.is_none());
+    }
+    assert!(env.search_refuser.finish().is_empty());
+}
+
+fn plain_page(body: &str) -> Reply {
+    Reply::status(200)
+        .header("Content-Type", "text/plain")
+        .body(body)
+        .into()
+}
+
+fn fetch_page(server: &ScriptedModel) -> Reply {
+    call(
+        "fetch",
+        "web_fetch",
+        json!({"url": format!("{}/page", server.url())}),
+    )
+}
+
+fn saved_page<'a>(home: &Path, request: &'a Request, expected: &str) -> &'a Path {
+    let path = Path::new(request.saved_result_path().expect("saved page notice"));
+    let dir = path.parent().expect("spill directory");
+    let session = dir
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .expect("session directory name");
+    let id = uuid::Uuid::parse_str(session).expect("session UUID");
+    assert_eq!(
+        dir,
+        home.join("session-results")
+            .join(id.to_string())
+            .join("spill")
+    );
+    assert!(
+        fs::read(path).unwrap() == expected.as_bytes(),
+        "wrong page saved at {}",
+        path.display()
+    );
+    path
+}
+
+#[test]
+fn cmd_e_022_only_history_saves_the_full_page_and_only_the_model_gets_the_notice() {
+    let body = format!(
+        "start{} hidden middle{} end",
+        " a".repeat(7000),
+        " b".repeat(7000)
+    );
+    assert!(saved_result_tokens(&body) > 12_500);
+    let pages = ScriptedModel::start([plain_page(&body), plain_page(&body), plain_page(&body)]);
+    for text in [true, false] {
+        let env = TestEnv::new();
+        let model = ScriptedModel::start([fetch_page(&pages), answer("done")]);
+        let exec = env.exec(&model).prompt("Fetch the page.");
+        let run = if text {
+            exec.text_output()
+        } else {
+            exec.arg("--save-history")
+        }
+        .run();
+        let requests = model.finish();
+        let path = saved_page(&env.home(), &requests[1], &body);
+        let content = tool_text(&requests[1]);
+        let (preview, notice) = content.rsplit_once("\n\n").expect("notice after preview");
+        let (head, tail) = preview.split_once("\n\n").expect("both ends of the page");
+        assert!(!head.is_empty() && body.starts_with(head));
+        assert!(!tail.is_empty() && body.ends_with(tail));
+        assert!(!preview.contains("hidden middle"));
+        let omitted = body.len() - head.len() - tail.len();
+        assert_eq!(
+            notice,
+            format!(
+                "[{omitted} bytes omitted. The full result is saved at {}; read it with read_file using unit=bytes, offset and limit, or search it with grep.]",
+                path.display()
+            )
+        );
+        if text {
+            assert_eq!(run.code, Some(0), "{}", run.stderr);
+        } else {
+            run.expect(0, "success");
+            let session = run.completed()["session_id"]
+                .as_str()
+                .expect("saved session");
+            let dir = env
+                .home()
+                .join("session-results")
+                .join(session)
+                .join("spill");
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            let completed = &run.events_of("tool.call.completed")[0]["payload"];
+            assert_eq!(completed["truncated"], true);
+            assert!(
+                completed["output"] == preview,
+                "expected just the page preview"
+            );
+        }
+    }
+
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([fetch_page(&pages), answer("done")]);
+    let run = env.exec(&model).prompt("Fetch without saving.").run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    let cut = "\n[... tool output micro-compacted ...]\n";
+    let side = (8 * 1024 - cut.len()) / 2;
+    let expected = format!("{}{cut}{}", &body[..side], &body[body.len() - side..]);
+    assert!(
+        tool_text(&requests[1]) == format!("{expected}\n[output truncated]"),
+        "expected the ordinary 8 KiB cut"
+    );
+    let completed = &run.events_of("tool.call.completed")[0]["payload"];
+    assert_eq!(completed["truncated"], true);
+    assert!(completed["output"] == expected);
+    assert!(run.completed()["session_id"].is_null());
+    assert!(!env.home().join("session-results").try_exists().unwrap());
+}
+
+#[test]
+fn cmd_e_023_saved_pages_read_back_by_byte_line_and_grep_are_redacted() {
+    let env = TestEnv::new();
+    // Put a keyed fixture on each byte page, including the last line.
+    let page = |value: &str| {
+        format!(
+            "token={value}\n{}\nfooter\ntoken={value}",
+            "a1".repeat(7000)
+        )
+    };
+    let fake = "fictional-spill-fixture";
+    let expected = page("<redacted>");
+    let pages = ScriptedModel::start([plain_page(&page(fake))]);
+    const LIMIT: usize = 8 * 1024;
+    let bytes = |id: &'static str, offset| {
+        Reply::from_request(move |request| {
+            call(
+                id,
+                "read_file",
+                json!({
+                    "path": request.saved_result_path().expect("saved page"),
+                    "unit": "bytes", "offset": offset, "limit": LIMIT + 1
+                }),
+            )
+        })
+    };
+    let model = ScriptedModel::start([
+        fetch_page(&pages),
+        bytes("head", 1),
+        bytes("tail", LIMIT + 1),
+        Reply::from_request(|request| {
+            let path = request.saved_result_path().expect("saved page");
+            call(
+                "lines",
+                "read_file",
+                json!({"path": path, "offset": 3, "limit": 2}),
+            )
+        }),
+        Reply::from_request(|request| {
+            let path = request.saved_result_path().expect("saved page");
+            call(
+                "matches",
+                "grep",
+                json!({"path": path, "pattern": "token="}),
+            )
+        }),
+        answer("done"),
+    ]);
+    let run = env
+        .exec(&model)
+        .arg("--save-history")
+        .prompt("Read and search the saved page.")
+        .run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    saved_page(&env.home(), &requests[1], &expected);
+    for request in &requests[1..] {
+        let content = tool_text(request);
+        assert!(content.contains("token=<redacted>"));
+        assert!(!content.contains(fake));
+    }
+    assert!(tool_text(&requests[1]).contains("footer\ntoken=<redacted>"));
+    let first = tool_text(&requests[2]);
+    let first = first
+        .strip_suffix("\n[output truncated]")
+        .expect("first page capped");
+    let last = tool_text(&requests[3]);
+    assert_eq!(first.len(), LIMIT);
+    assert!(last.len() <= LIMIT);
+    assert!(
+        format!("{first}{last}") == expected,
+        "byte pages did not reconstruct the saved text"
+    );
+    assert_eq!(tool_text(&requests[4]), "3: footer\n4: token=<redacted>");
+    assert_eq!(
+        tool_text(&requests[5]),
+        "1:token=<redacted>\n4:token=<redacted>"
+    );
+}
+
+#[test]
+fn cmd_e_024_saved_results_are_readable_only_directly_in_the_current_session() {
+    let env = TestEnv::new();
+    let first_body = format!("previous-session-data\n{}", "a1".repeat(7000));
+    let second_body = "b2".repeat(7000);
+    let pages = ScriptedModel::start([plain_page(&first_body), plain_page(&second_body)]);
+    let first = ScriptedModel::start([fetch_page(&pages), answer("done")]);
+    let previous = env
+        .exec(&first)
+        .arg("--save-history")
+        .prompt("Save this page.")
+        .run();
+    previous.expect(0, "success");
+    let first_requests = first.finish();
+    let old_path = saved_page(&env.home(), &first_requests[1], &first_body);
+
+    let home = env.home();
+    let second = ScriptedModel::start([
+        call("previous", "read_file", json!({"path": old_path})),
+        fetch_page(&pages),
+        Reply::from_request(move |request| {
+            // Only the new session's notice tells us where to put a real nested file.
+            let current = saved_page(&home, request, &second_body);
+            let nested = current.with_file_name("subfolder").join("page.txt");
+            fs::create_dir(nested.parent().unwrap()).unwrap();
+            fs::write(&nested, "nested-page-data").unwrap();
+            call("nested", "read_file", json!({"path": nested}))
+        }),
+        answer("done"),
+    ]);
+    let run = env
+        .exec(&second)
+        .arg("--save-history")
+        .prompt("Try both saved paths.")
+        .run();
+    run.expect(0, "success");
+    let requests = second.finish();
+    assert_ne!(
+        previous.completed()["session_id"],
+        run.completed()["session_id"]
+    );
+    let current = Path::new(requests[2].saved_result_path().unwrap());
+    for (path, result) in [(old_path, &previous), (current, &run)] {
+        let session = result.completed()["session_id"]
+            .as_str()
+            .expect("saved session");
+        let dir = env
+            .home()
+            .join("session-results")
+            .join(session)
+            .join("spill");
+        assert_eq!(path.parent(), Some(dir.as_path()));
+    }
+    let outside = error(&requests[1]);
+    assert!(outside.contains("escapes workspace"), "{outside}");
+    let nested = error(&requests[3]);
+    assert!(nested.contains("invalid spill file path"), "{nested}");
+    for content in ["previous-session-data", "nested-page-data"] {
+        assert!(!outside.contains(content) && !nested.contains(content));
+        assert!(!run.stdout.contains(content));
+    }
 }

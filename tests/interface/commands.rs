@@ -1,5 +1,7 @@
 //! What command and web tools return to the model and to exec clients.
 
+use std::fs;
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +13,7 @@ use crate::command_tools::{
     result, run, task_id, tool_text, truncated_page, unused_port,
 };
 use crate::risso::{TEST_KEY, TestEnv, platform_command};
-use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer};
+use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, saved_result_tokens};
 
 #[test]
 fn cmd_i_001_bash_reports_the_call_and_command_outcomes_and_page_cursor() {
@@ -1185,4 +1187,60 @@ fn cmd_i_016_ocr_caches_successes_retries_failures_and_enforces_the_upload_limit
         "{failure}"
     );
     assert!(disabled.finish().is_empty());
+}
+
+#[test]
+fn cmd_i_017_fetch_saves_only_above_12500_tokens() {
+    // Both plain pages exceed the byte shortcut. The rendered text reaches
+    // the token counter unchanged, before the external-data markers are added.
+    let exact = format!("start{}{} end", " a".repeat(6249), " b".repeat(6249));
+    let over = format!("{exact}!");
+    assert_eq!(saved_result_tokens(&exact), 12_500);
+    assert_eq!(saved_result_tokens(&over), 12_501);
+    for (body, should_save) in [(exact, false), (over, true)] {
+        let env = TestEnv::new();
+        let page = ScriptedModel::start([Reply::status(200)
+            .header("Content-Type", "text/plain")
+            .body(body.as_str())
+            .into()]);
+        let model = ScriptedModel::start([
+            call(
+                "fetch",
+                "web_fetch",
+                json!({"url": format!("{}/page", page.url())}),
+            ),
+            answer("done"),
+        ]);
+        let run = env
+            .exec(&model)
+            .arg("--save-history")
+            .prompt("Read the page.")
+            .run();
+        run.expect(0, "success");
+        let requests = model.finish();
+        let session = run.completed()["session_id"]
+            .as_str()
+            .expect("saved session");
+        let dir = env
+            .home()
+            .join("session-results")
+            .join(session)
+            .join("spill");
+        if should_save {
+            let path = Path::new(
+                requests[1]
+                    .saved_result_path()
+                    .expect("12,501 tokens saved"),
+            );
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            assert!(
+                fs::read(path).unwrap() == body.as_bytes(),
+                "wrong saved page"
+            );
+        } else {
+            assert!(requests[1].saved_result_path().is_none());
+            assert_page_cut(&requests[1], &body, 8 * 1024);
+            assert!(!dir.try_exists().unwrap() || fs::read_dir(&dir).unwrap().next().is_none());
+        }
+    }
 }
