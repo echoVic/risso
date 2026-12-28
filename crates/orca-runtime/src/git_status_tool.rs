@@ -55,12 +55,13 @@ pub(crate) enum StatusLaunch {
 /// the workspace's own `.git` as accepted, or one outside what the
 /// session's commands can write, with none of its configuration reached
 /// through such a folder. A repository those commands could have made or
-/// changed is refused.
+/// changed is refused. The repository accepted is returned: the run names
+/// it, so git finds no other `.git` on its way.
 pub(crate) fn networked_sandbox_check(
     trust: &orca_tools::git_guard::GitTrust,
     root: &Path,
-) -> Result<(), String> {
-    trust.repository(root).map(drop).map_err(|reason| {
+) -> Result<orca_tools::git_guard::TrustedRepository, String> {
+    trust.repository(root).map_err(|reason| {
         format!(
             "git_status cannot run on Windows for this repository, since git runs there in a sandbox that lets the network through: {reason}"
         )
@@ -122,19 +123,15 @@ fn launch(
     };
     // A named repository is the worktree's own, as the repository it was
     // made in keeps it; anything else must be one git may run in.
-    if GIT_SANDBOX_NETWORK && named.is_none() {
-        networked_sandbox_check(&crate::server::git_trust_for_cwd(config, &root), &root)?;
-    }
-    let arguments: Vec<String> = match named {
-        Some(named) => orca_tools::git::status_args_naming(named.git_dir, &root)
-            .into_iter()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect(),
-        None => orca_tools::git::STATUS_ARGS
-            .iter()
-            .map(|argument| (*argument).to_string())
-            .collect(),
+    let gated = if GIT_SANDBOX_NETWORK && named.is_none() {
+        Some(networked_sandbox_check(
+            &crate::server::git_trust_for_cwd(config, &root),
+            &root,
+        )?)
+    } else {
+        None
     };
+    let arguments = status_arguments(&root, named, gated.as_ref());
     let command_line = std::iter::once("git".to_string())
         .chain(arguments.iter().map(|argument| shell_quoted(argument)))
         .collect::<Vec<_>>()
@@ -239,6 +236,33 @@ pub(crate) fn execute(
                 None,
             ),
         },
+    }
+}
+
+/// The arguments of `git status` run in `root`. They name the repository
+/// for a worktree's check (`named`, with `root` the worktree) and for the
+/// repository the Windows gate accepted (`gated`, so that in the sandbox
+/// that lets the network through git finds no other `.git` on its way);
+/// otherwise git finds the repository from `root`. git prints its paths
+/// from `root` either way.
+fn status_arguments(
+    root: &Path,
+    named: Option<&NamedRepository<'_>>,
+    gated: Option<&orca_tools::git_guard::TrustedRepository>,
+) -> Vec<String> {
+    let naming = |git_dir: &Path, work_tree: &Path| {
+        orca_tools::git::status_args_naming(git_dir, work_tree)
+            .into_iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    };
+    match (named, gated) {
+        (Some(named), _) => naming(named.git_dir, root),
+        (None, Some(gated)) => naming(&gated.git_dir, &gated.work_tree),
+        (None, None) => orca_tools::git::STATUS_ARGS
+            .iter()
+            .map(|argument| (*argument).to_string())
+            .collect(),
     }
 }
 
@@ -526,10 +550,60 @@ mod tests {
 
         let error = refused.expect_err("a repository the commands could have made");
         assert!(error.contains("cannot run on Windows"), "{error}");
+        let taken = super::networked_sandbox_check(&accepted, &workspace).expect("accepted");
         assert_eq!(
-            super::networked_sandbox_check(&accepted, &workspace),
-            Ok(())
+            taken.git_dir.canonicalize().unwrap(),
+            workspace.join(".git")
         );
+    }
+
+    /// The run in the sandbox that lets the network through names the
+    /// repository the gate accepted, so git finds no other `.git` on its
+    /// way; it still runs in the workspace, so the paths it prints are the
+    /// workspace's.
+    #[test]
+    fn the_networked_run_names_the_repository_the_gate_accepted() {
+        let gated = orca_tools::git_guard::TrustedRepository {
+            program: std::path::PathBuf::from("git"),
+            git_dir: std::path::PathBuf::from("/repo/.git"),
+            work_tree: std::path::PathBuf::from("/repo"),
+            common_dir: std::path::PathBuf::from("/repo/.git"),
+        };
+
+        let named = super::status_arguments(Path::new("/repo/sub"), None, Some(&gated));
+        let found = super::status_arguments(Path::new("/repo/sub"), None, None);
+
+        assert_eq!(
+            named[named.len() - 4..],
+            [
+                "--git-dir=/repo/.git",
+                "--work-tree=/repo",
+                "status",
+                "--short"
+            ]
+        );
+        assert_eq!(found, orca_tools::git::STATUS_ARGS);
+    }
+
+    /// git status run in a folder below the repository's root, with the
+    /// repository named, prints its paths from that folder, as it does when
+    /// it finds the repository itself.
+    #[test]
+    fn a_named_status_prints_paths_from_the_folder_it_runs_in() {
+        let (_fixture, repository, _config) = session(ApprovalMode::FullAuto, true);
+        let workspace = repository.join("sub");
+        std::fs::create_dir(&workspace).unwrap();
+
+        let result = orca_tools::git::status_naming_or_cancel(
+            &request(),
+            &workspace,
+            &repository.join(".git"),
+            &repository,
+            64 * 1024,
+            || false,
+        );
+
+        assert_eq!(output(&result), " M ../tracked.txt\n");
     }
 
     /// On Windows git_status reports the status of a repository the session
@@ -575,6 +649,15 @@ mod tests {
         let accepted = execute(&request(), &config, &workspace, 64 * 1024, || false);
 
         assert_eq!(output(&accepted), " M tracked.txt\n");
+        // From a workspace below the repository's root, the paths are the
+        // workspace's.
+        let below = workspace.join("sub");
+        std::fs::create_dir(&below).unwrap();
+        let mut below_config = config.clone();
+        crate::command::config::accept_workspace(&mut below_config, &below).unwrap();
+        below_config.cwd = Some(below.clone());
+        let from_below = execute(&request(), &below_config, &below, 64 * 1024, || false);
+        assert_eq!(output(&from_below), " M ../tracked.txt\n");
         let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit, true);
         let planted = execute(&request(), &config, &workspace, 64 * 1024, || false);
         assert_eq!(planted.status, ToolStatus::Failed, "{planted:?}");
