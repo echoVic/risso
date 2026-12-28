@@ -95,3 +95,24 @@
 | CMD-I-015 | 官方端点下读一个 3 页的 PDF，其中一页没识别出文字；再用 offset 和 limit 读一段；OCR 服务先发几个空行再回复；另一次 OCR 服务返回 HTTP 200，但正文是错误 | 每页前有一行 `--- Page N ---`（按 DeepSeek 给的页码），第一行说明有的页没有文字；offset 和 limit 按识别出的文字的行算；上传是只有 purpose 和 file 两个字段的 multipart；先到的空行被忽略；正文是错误时失败，并带上 DeepSeek 的原因 | exec | 站点 configuration、工具说明、v0.5.20 | |
 | CMD-I-016 | 官方端点下：同一个文件读两次；改了内容再读；识别失败后再读；读内容相同的另一个文件；下一次 exec 再读；读一个正好 100 MiB 和一个 100 MiB 多一字节的文档；`[tools] deepseek_web = false` 时再读 | 第二次不再上传；改过的、失败过的重新识别；内容相同的另一个文件和下一次 exec 都从磁盘缓存读，不上传；100 MiB 的照常上传，多一字节的被拒且不上传；开关关掉时说明原因，不上传 | exec | 站点 configuration、工具说明 | |
 | CMD-I-017 | 记录历史时，页面的文字正好 12,500 token，另一次 12,501 token | 正好 12,500 的不保存，按普通上限截断；12,501 的保存 | exec | 站点 context-window | |
+
+## 单测：纯逻辑，以及从外面触发不了的故障
+
+这一节列的是保留下来的单测主题，不是逐条测试。
+
+| ID | 主题 | 覆盖什么 | 在哪 | 为什么留在单测 |
+|---|---|---|---|---|
+| CMD-U-001 | 命令的时限怎么定 | 取调用给的 timeout_ms、`[tools] shell_timeout_secs` 和上一层的期限里最早的一个；`shell_timeout_secs` 为 0 时 10 分钟的硬上限，明确设的值最多一小时（v0.5.18） | `orca-runtime` 的 `runtime_tool_call.rs`，`orca-core` 的 `config/file.rs` | 10 分钟和一小时没法在 E2E 里等 |
+| CMD-U-002 | 命令输出的保存和读取 | 每个任务 32 MiB、每个会话 128 MiB、最多 256 个任务，超出后说明前面省略了多少字节，不切开多字节字符；存档的重新打开、属主锁、清理和损坏；两个进程共用一个 home 时各写各的存档，也不把对方还活着的命令当成死的（v0.5.27）；每个读的人各有 cursor；运行中的输出每 200 毫秒收集一次、最多 64 KiB；结束的命令怎么记下和读回、在任务列表里怎么描述；输出文件只放在会话自己的目录下；重新读任务文件后 workspace 生命周期还在（v0.5.1，只在 break-it 表明 CMD-E-015 抓不到这个 bug 时留在这里） | `orca-runtime` 的 `task_output.rs`、`task_output/`、`terminal_service.rs`、`tool_router.rs`、`task_owner.rs`、`task_view.rs`、`tasks_tests.rs` | 大小和数量太大；进程重启、锁和损坏从外面造不出来 |
+| CMD-U-003 | 结束通知遇上竞态和故障 | 几个命令同时结束时先按结束时间、再按任务 id 排；和其他提醒一起时的先后；最终回答时才结束的，等下一轮再说；队列最多 64 条；早期输出已经不在时的措辞（要超过 32 MiB）；用户在界面里停掉的命令也告诉模型 | `orca-runtime` 的 `terminal_service.rs`、`controller_tests.rs`、`runtime_actor/thread_actor_shell_tasks.rs` | 命令结束和下一次请求谁先谁后，从外面排不了 |
+| CMD-U-004 | 找 shell 和跑进程 | 符号链接的 BusyBox `sh` 用找到时的名字去运行（#70）；PATH 里落在工作区内的程序不拿来当 shell；Windows 上 cmd.exe 收到的引号原样不变（v0.5.23），以及按哪种 shell 的写法拼命令；选 pipe 还是 PTY；读输出时出错或崩溃照样交回；逃出进程组、占着输出管道的后代拖不住命令的结束 | `orca-platform` 的 `shell/resolve.rs`、`shell/command.rs`，`orca-tools` 的 `bash.rs`、`process.rs`，`orca-runtime` 的 `shell_session.rs` | 要 Alpine 容器（`scripts/eval/linux_shell_probe.py` 就是这样跑的）、没有 PowerShell 7 的 Windows 或不支持 PTY 的主机；CI 的 Windows 装着 PowerShell 7，要让 Risso 改用 cmd.exe 只能靠没写进文档的 `RISSO_SHELL`，受限会话在没有 PowerShell 7 时退回 cmd.exe 的那条路径到权限与安全那一块再看能不能写成 E2E；读取出错要注入故障 |
+| CMD-U-005 | 网页的处理和地址规则 | HTML 转文本（标题、描述、去掉哪些元素、实体）、前端空壳和 noscript 算不算有正文、prompt 的过滤；http 升级成 https、同源的判断（加减 www、不许降级协议）；私有地址（IPv4 和 IPv6 各段、内网后缀）；哪些失败可以交给 DeepSeek 重试 | `orca-tools` 的 `web_fetch.rs` | 纯逻辑；升级成 https 后要连外网，私有和公网地址的组合在本机造不全 |
+| CMD-U-006 | 搜索和 DeepSeek 客户端 | fresh_days 的取整和夹紧、旧的 freshness 写法、从查询字面推断时效（只给 Brave 和 Exa）、按本地日期算窗口；Brave、Exa、DeepSeek 各自的查询和响应解析；只有官方 https 端点加上密钥才能用 DeepSeek；网络错误说清是超时、连不上还是别的；OCR 上传的 multipart 边界不与文件内容冲突、文件名跑不出头部、超过上限的拒绝、版面标记的清理 | `orca-tools` 的 `web_search.rs`、`deepseek_web.rs` | 纯逻辑；搜索 25 秒、抓取 60 秒、OCR 180 秒的时限没法在 E2E 里等 |
+| CMD-U-007 | OCR 缓存 | 内存里最多 8 份、磁盘 64 MiB 按最近使用淘汰；坏条目重新识别；写不进磁盘时跳过；并行读同一个文件只识别一次，等着的读直接拿到第一次的失败、不再上传（v0.5.21）；正在识别的读被取消时，等着的读接手；只识别出一部分的结果不落盘；被杀掉的写入留下的临时文件一小时后清掉（v0.5.21）；缓存键保持 v1；条目只有本人可读 | `orca-tools` 的 `read_document.rs`、`ocr_disk_cache.rs` | 并行的读谁先谁后、取消落在哪一刻、淘汰和损坏，都要在同一个进程里精确安排，单个任务从外面造不出来 |
+| CMD-U-008 | 保存大结果时的预览，和存不下的时候 | 按 token 算预算、说明本身也算在内、开头和结尾按 token 切、脱敏后重新计数（脱敏后放得下就不存文件）、文件名的规则（调用 id 不合规时用它的 SHA-256）；存不下时交回普通的输出 | `orca-tools` 的 `spill.rs`、`registry_tests.rs`，`orca-core` 的 `tool_types.rs` | 纯逻辑；存储失败要注入故障 |
+
+## 实测：真实模型，发布前跑
+
+| ID | 场景 | 期望 | 由什么覆盖 |
+|---|---|---|---|
+| CMD-L-001 | 在真实的 DeepSeek 上：用 web_search 搜一个词，把第一条结果的网址写进文件；用 web_fetch 抓 https://example.com，把标题写进文件；用 read_document 读一个 docx，把里面的标记写进文件 | 三个工具都被调用，写出的内容对 | `scripts/eval/capability/scenarios/K-1-web-search`、`K-2-web-fetch`、`K-3-read-document-ocr`，每次发布前的检查里跑（`docs/release-process.md`） |
