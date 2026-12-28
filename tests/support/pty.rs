@@ -112,6 +112,10 @@ impl Tui {
             .unwrap_or_else(|error| panic!("type {text:?} into the TUI: {error}"));
     }
 
+    pub fn press_escape(&mut self) {
+        self.process.write(b"\x1b").expect("press Esc in the TUI");
+    }
+
     /// Waits until the screen shows `text` and returns the screen. Panics
     /// with the screen when it does not within 10 s, or when the TUI exits
     /// first.

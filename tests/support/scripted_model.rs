@@ -218,6 +218,9 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     /// The body, when it parses as JSON.
     pub body: Option<Value>,
+    /// Share the original multipart bytes across request snapshots. A single
+    /// OCR upload can be 100 MiB.
+    pub multipart: Option<Arc<Vec<u8>>>,
     pub received: Instant,
     /// Milliseconds since the Unix epoch; compares with JSONL `timestamp_ms`.
     pub received_unix_ms: u128,
@@ -696,6 +699,7 @@ impl Shared {
             path: incoming.path,
             headers: incoming.headers,
             body: incoming.body,
+            multipart: incoming.multipart,
             received: Instant::now(),
             received_unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -852,6 +856,7 @@ struct Incoming {
     path: String,
     headers: Vec<(String, String)>,
     body: Option<Value>,
+    multipart: Option<Arc<Vec<u8>>>,
 }
 
 /// Reads the request line, the headers and a `Content-Length` body. `Err`
@@ -895,11 +900,15 @@ fn read_request(connection: &TcpStream) -> Result<Incoming, String> {
             body.len()
         ));
     }
+    let multipart = headers
+        .iter()
+        .any(|(name, value)| name == "content-type" && value.starts_with("multipart/form-data;"));
     Ok(Incoming {
         method,
         path,
         headers,
         body: serde_json::from_slice(&body).ok(),
+        multipart: multipart.then(|| Arc::new(body)),
     })
 }
 

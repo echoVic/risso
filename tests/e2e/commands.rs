@@ -1,4 +1,4 @@
-//! Running foreground and background commands through risso exec.
+//! Running commands, fetching pages and searching through risso.
 
 use std::fs;
 #[cfg(unix)]
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::command_tools::{
     assert_waited, call, command_id, command_result, error, failed_command, listed_status, output,
-    result, run, task_id, truncated_page,
+    result, run, task_id, tool_text, truncated_page, unused_port,
 };
 use crate::inspect::messages;
 use crate::risso::{TEST_KEY, TestEnv, platform_command};
@@ -905,4 +905,234 @@ fn cmd_e_015_only_the_workspace_command_keeps_ticking_after_exec_exits() {
     }
     drop(keep_running);
     assert_process_gone(&env.workspace(), "service.pid");
+}
+
+#[test]
+fn cmd_e_016_fetch_returns_readable_text_and_filters_paragraphs_by_prompt() {
+    let env = TestEnv::new();
+    let html = r#"<html><head><title>Field notes</title>
+        <meta name="description" content="Bird sightings">head noise</head>
+        <body><nav>menu</nav><style>style noise</style><script>script noise</script>
+        <p>Finches &amp; wrens</p><aside>sidebar</aside><footer>credits</footer></body></html>"#;
+    let plain = "First  line\n\n第二行 &amp; a tab\t\n";
+    let paragraphs = "One owl.\n\nAn ox.\n\nTwo wrens.\n\nThree owls.";
+    let text_page = |text: &str| {
+        Reply::status(200)
+            .header("Content-Type", "text/plain")
+            .body(text)
+            .into()
+    };
+    let pages = ScriptedModel::start([
+        Reply::status(200)
+            .header("Content-Type", "text/html")
+            .body(html)
+            .into(),
+        text_page(plain),
+        text_page(paragraphs),
+        text_page(paragraphs),
+    ]);
+    let url = |path: &str| format!("{}{path}", pages.url());
+    let requests = run(
+        &env,
+        [
+            call("html", "web_fetch", json!({"url": url("/html")})),
+            call("plain", "web_fetch", json!({"url": url("/plain")})),
+            call(
+                "matches",
+                "web_fetch",
+                json!({"url": url("/notes"), "prompt": "owl ox"}),
+            ),
+            call(
+                "none",
+                "web_fetch",
+                json!({"url": url("/notes"), "prompt": "eagle"}),
+            ),
+            answer("read"),
+        ],
+    );
+
+    assert_eq!(
+        tool_text(&requests[1]),
+        "# Field notes\n\nBird sightings\n\nFinches & wrens"
+    );
+    assert_eq!(tool_text(&requests[2]), plain);
+    assert_eq!(tool_text(&requests[3]), "One owl.\n\nThree owls.");
+    assert_eq!(tool_text(&requests[4]), paragraphs);
+    let fetched = pages.finish();
+    let paths = ["/html", "/plain", "/notes", "/notes"];
+    assert_eq!(fetched.len(), paths.len());
+    for (request, path) in fetched.iter().zip(paths) {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, path);
+        assert_eq!(
+            request.header("User-Agent"),
+            Some("Risso (+https://github.com/echoVic/risso)")
+        );
+        assert_eq!(request.header("Accept"), Some("text/html, text/plain, */*"));
+    }
+}
+
+#[test]
+fn cmd_e_017_fetch_follows_ten_same_origin_redirects_and_reports_direct_failures() {
+    let env = TestEnv::new();
+    let other = ScriptedModel::start([]);
+    let redirect = |location| Reply::Redirect {
+        status: 302,
+        location,
+    };
+    let mut replies: Vec<_> = (1..=10)
+        .map(|hop| redirect(format!("/ten/{hop}")))
+        .collect();
+    replies.push(Reply::status(200).body("last page").into());
+    replies.extend((1..=11).map(|hop| redirect(format!("/eleven/{hop}"))));
+    replies.extend([
+        redirect(format!("{}/elsewhere", other.url())),
+        Reply::status(404).into(),
+        Reply::status(500).into(),
+    ]);
+    let pages = ScriptedModel::start(replies);
+    let fetch = |id: &str| {
+        call(
+            id,
+            "web_fetch",
+            json!({"url": format!("{}/{id}", pages.url())}),
+        )
+    };
+    let refused = format!("http://127.0.0.1:{}/absent", unused_port());
+    let requests = run(
+        &env,
+        [
+            fetch("ten"),
+            fetch("eleven"),
+            fetch("cross"),
+            fetch("missing"),
+            fetch("broken"),
+            call("refused", "web_fetch", json!({"url": refused})),
+            answer("continued"),
+        ],
+    );
+
+    assert_eq!(tool_text(&requests[1]), "last page");
+    for (request, reason) in requests[2..].iter().zip([
+        "too many redirects",
+        "cross-origin redirect blocked",
+        "HTTP 404",
+        "HTTP 500",
+        "fetch failed for",
+    ]) {
+        let failure = error(request);
+        assert!(
+            failure.contains(reason) && !failure.contains("DeepSeek"),
+            "{failure}"
+        );
+    }
+    assert!(error(&requests[6]).contains(&refused));
+    let fetched = pages.finish();
+    assert_eq!(fetched[10].path, "/ten/10");
+    assert_eq!(fetched[21].path, "/eleven/10");
+    assert!(other.finish().is_empty());
+}
+
+#[test]
+fn cmd_e_018_fetch_rejects_unsupported_and_single_label_urls_before_connecting() {
+    let env = TestEnv::new();
+    let pages = ScriptedModel::start([]);
+    let origin = pages.url();
+    let host = origin.strip_prefix("http://").unwrap();
+    let requests = run(
+        &env,
+        [
+            call("file", "web_fetch", json!({"url": "file:///etc/hosts"})),
+            call(
+                "ftp",
+                "web_fetch",
+                json!({"url": format!("ftp://{host}/file")}),
+            ),
+            call(
+                "credentials",
+                "web_fetch",
+                json!({"url": format!("http://{}:{}@{host}/", "reader", "test-password")}),
+            ),
+            call("single", "web_fetch", json!({"url": "http://intranet/"})),
+            call("dot", "web_fetch", json!({"url": "https://nas./"})),
+            answer("done"),
+        ],
+    );
+    for request in &requests[1..] {
+        let failure = error(request);
+        assert!(failure.contains("invalid or unsupported URL"), "{failure}");
+    }
+    assert!(pages.finish().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn cmd_e_019_escape_interrupts_a_held_fetch_or_search_and_allows_another_message() {
+    use crate::pty::Tui;
+
+    for tool in ["web_fetch", "web_search"] {
+        let env = TestEnv::new();
+        env.write_user_config("auto_memory = false\n");
+        let held = ScriptedModel::start([Reply::Hold]);
+        let (args, path, label) = if tool == "web_fetch" {
+            (
+                json!({"url": format!("{}/slow", held.url())}),
+                "/slow",
+                "web_fetch",
+            )
+        } else {
+            (
+                json!({"query": "slow search"}),
+                "/v1/tools/search",
+                "search",
+            )
+        };
+        let model = ScriptedModel::start([call("slow", tool, args), answer("next-answer")]);
+        let mut command = env.command();
+        command.arg("--base-url").arg(model.url());
+        if tool == "web_search" {
+            command.env(orca_tools::TEST_DEEPSEEK_WEB_ORIGIN, held.url());
+        }
+        let mut tui = Tui::spawn(command);
+        tui.accept_workspace_review();
+        tui.type_line("Look it up.");
+        tui.wait_until("the service to receive the request", |_| {
+            !held.requests().is_empty()
+        });
+        assert_eq!(held.requests()[0].path, path);
+        tui.press_escape();
+        tui.wait_until("the interrupted tool row", |screen| {
+            screen
+                .lines()
+                .any(|line| line.contains(label) && line.contains("· interrupted"))
+        });
+        tui.type_line("Continue here.");
+        tui.wait_for("next-answer");
+        tui.exit();
+        let requests = model.finish();
+        assert!(messages(&requests[1]).iter().any(|message| {
+            message["role"] == "user" && message["content"] == "Continue here."
+        }));
+        assert!(env.search_refuser.finish().is_empty());
+    }
+}
+
+#[test]
+fn cmd_e_020_a_blank_query_fails_before_any_search_request() {
+    let env = TestEnv::new();
+    let deepseek = ScriptedModel::start([]);
+    let model = ScriptedModel::start([
+        call("blank", "web_search", json!({"query": " \t \n "})),
+        answer("done"),
+    ]);
+    env.exec(&model)
+        .env(orca_tools::TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url())
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+    let requests = model.finish();
+    let failure = error(&requests[1]);
+    assert!(failure.contains("query is required"), "{failure}");
+    assert!(deepseek.finish().is_empty());
+    assert!(env.search_refuser.finish().is_empty());
 }

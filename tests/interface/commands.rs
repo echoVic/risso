@@ -1,16 +1,17 @@
-//! What command tools return to the model and to exec clients.
+//! What command and web tools return to the model and to exec clients.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use orca_tools::{TEST_BRAVE_ORIGIN, TEST_DEEPSEEK_WEB_ORIGIN, TEST_EXA_ORIGIN};
 use serde_json::{Value, json};
 
 use crate::command_tools::{
     assert_waited, call, command_id, command_result, error, failed_command, listed_status, output,
-    result, run, task_id, truncated_page,
+    result, run, task_id, tool_text, truncated_page, unused_port,
 };
-use crate::risso::{TestEnv, platform_command};
-use crate::scripted_model::{Reply, ScriptedModel, Stream, answer};
+use crate::risso::{TEST_KEY, TestEnv, platform_command};
+use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer};
 
 #[test]
 fn cmd_i_001_bash_reports_the_call_and_command_outcomes_and_page_cursor() {
@@ -554,4 +555,672 @@ fn cmd_i_009_a_late_wait_and_read_preserve_the_exit_before_the_deadline() {
     assert_eq!(read["exit_code"], 3);
     assert_eq!(read["termination_reason"], "exited");
     assert_eq!(read["return_reason"], "terminal_observed");
+}
+
+/// Return the id and the text between the two model-visible marker lines.
+fn external_result<'a>(request: &'a Request, source: &str) -> (&'a str, &'a str) {
+    let content = request.last_tool_content().expect("external tool result");
+    let (open, rest) = content.split_once('\n').expect("opening line");
+    let (text, close) = rest.rsplit_once('\n').expect("closing line");
+    let id = open
+        .strip_prefix("<external-data id=\"")
+        .and_then(|line| line.strip_suffix(&format!("\" source=\"{source}\">")))
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| panic!("expected source {source} in {open}"));
+    assert_eq!(close, format!("</external-data id=\"{id}\">"));
+    (id, text)
+}
+
+#[test]
+fn cmd_i_010_fetched_pages_have_distinct_markers_only_in_the_model_messages() {
+    let env = TestEnv::new();
+    let pages = ScriptedModel::start([
+        Reply::status(200).body("first page").into(),
+        Reply::status(200).body("second page").into(),
+        Reply::status(404).into(),
+    ]);
+    let url = format!("{}/page", pages.url());
+    let model = ScriptedModel::start([
+        call("first", "web_fetch", json!({"url": url})),
+        call("second", "web_fetch", json!({"url": url})),
+        call(
+            "failure",
+            "web_fetch",
+            json!({"url": format!("{}/missing", pages.url())}),
+        ),
+        answer("done"),
+    ]);
+    let run = env.exec(&model).prompt("Read the pages.").run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    let source = format!("web_fetch {url}");
+    let (first, text) = external_result(&requests[1], &source);
+    assert_eq!(text, "first page");
+    let (second, text) = external_result(&requests[2], &source);
+    assert_eq!(text, "second page");
+    assert_ne!(first, second);
+    let failure = error(&requests[3]);
+    assert!(
+        failure.contains("404") && !failure.contains("external-data"),
+        "{failure}"
+    );
+
+    let completed = run.events_of("tool.call.completed");
+    assert_eq!(completed.len(), 3);
+    assert_eq!(completed[0]["payload"]["output"], "first page");
+    assert_eq!(completed[1]["payload"]["output"], "second page");
+    assert!(
+        !completed[2]["payload"]
+            .to_string()
+            .contains("external-data")
+    );
+}
+
+fn assert_page_cut(request: &Request, original: &str, limit: usize) {
+    let result = tool_text(request);
+    let page = result
+        .strip_suffix("\n[output truncated]")
+        .expect("truncation notice");
+    let (head, tail) = page
+        .split_once("\n[... tool output micro-compacted ...]\n")
+        .expect("omission between the two ends");
+    assert!(!head.is_empty() && original.starts_with(head));
+    assert!(!tail.is_empty() && original.ends_with(tail));
+    // Rounding the two ends down to complete UTF-8 characters can leave
+    // a few bytes unused. A smaller cap must not pass as the requested one.
+    assert!(
+        (limit - 7..=limit).contains(&page.len()),
+        "got {} bytes with limit {limit}",
+        page.len()
+    );
+}
+
+#[test]
+fn cmd_i_011_fetch_uses_the_smaller_of_100000_bytes_and_the_output_limit() {
+    let head = format!("首{}", "开".repeat(16_665));
+    let tail = format!("{}末", "尾".repeat(16_665));
+    let exact = format!("{head}🦀{tail}");
+    let over = format!("{head}é中{tail}");
+    assert_eq!((exact.len(), over.len()), (100_000, 100_001));
+    let page = |text: &str| {
+        Reply::status(200)
+            .header("Content-Type", "text/plain")
+            .body(text)
+            .into()
+    };
+    let pages = ScriptedModel::start([page(&exact), page(&over), page(&over)]);
+    let fetch = |id: &str| {
+        call(
+            id,
+            "web_fetch",
+            json!({"url": format!("{}/{id}", pages.url())}),
+        )
+    };
+
+    let env = TestEnv::new();
+    env.write_user_config("[tools]\noutput_truncation = { mode = \"bytes\", limit = 200000 }\n");
+    let model = ScriptedModel::start([fetch("exact"), fetch("over"), answer("read")]);
+    let run = env
+        .exec(&model)
+        .arg("--no-history")
+        .prompt("Fetch both pages.")
+        .run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    let completed = run.events_of("tool.call.completed");
+    assert_eq!(completed[0]["payload"]["truncated"], false);
+    assert!(
+        tool_text(&requests[1]) == exact,
+        "changed the 100,000-byte page"
+    );
+    assert_eq!(completed[1]["payload"]["truncated"], true);
+    assert_page_cut(&requests[2], &over, 100_000);
+
+    let defaults = TestEnv::new();
+    let model = ScriptedModel::start([fetch("over"), answer("read")]);
+    let run = defaults
+        .exec(&model)
+        .arg("--no-history")
+        .prompt("Fetch the longer page.")
+        .run();
+    run.expect(0, "success");
+    assert_eq!(
+        run.events_of("tool.call.completed")[0]["payload"]["truncated"],
+        true
+    );
+    assert_page_cut(&model.finish()[1], &over, 8 * 1024);
+}
+
+fn run_with_deepseek(
+    env: &TestEnv,
+    deepseek: &ScriptedModel,
+    replies: impl IntoIterator<Item = Reply>,
+) -> Vec<Request> {
+    let model = ScriptedModel::start(replies);
+    let run = env
+        .exec(&model)
+        .env(TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url())
+        .prompt("Look this up.")
+        .run();
+    let requests = model.finish();
+    run.expect(0, "success");
+    requests
+}
+
+fn assert_deepseek_post(request: &Request, path: &str) {
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, path);
+    assert!(
+        request.header("Authorization") == Some(&format!("Bearer {TEST_KEY}")),
+        "missing or incorrect bearer key on {path}"
+    );
+}
+
+fn json_reply(value: Value) -> Reply {
+    Reply::status(200).body(value.to_string()).into()
+}
+
+#[test]
+fn cmd_i_012_fetch_retries_only_eligible_pages_and_reports_both_failures() {
+    let env = TestEnv::new();
+    let other = ScriptedModel::start([]);
+    let shell = "<html><head><title>App</title></head>\
+        <body><div></div><script>load()</script></body></html>";
+    let pages = ScriptedModel::start([
+        Reply::status(200).body(shell).into(),
+        Reply::status(404).into(),
+        Reply::Redirect {
+            status: 302,
+            location: format!("{}/blocked", other.url()),
+        },
+        Reply::status(403).into(),
+        Reply::status(403).into(),
+        Reply::status(403).into(),
+        Reply::status(403).into(),
+    ]);
+    let deepseek = ScriptedModel::start([
+        json_reply(json!({"content": "connection recovered"})),
+        json_reply(json!({"content": "rendered app"})),
+        Reply::status(401).into(),
+        Reply::status(402).into(),
+        Reply::status(429).into(),
+        Reply::status(502)
+            .body(r#"{"error":{"message":"upstream offline"}}"#)
+            .into(),
+    ]);
+    let port = unused_port();
+    let refused = format!("http://127.0.0.1:{port}/refused");
+    // With the fake enabled loopback counts as public. The unspecified
+    // address stays local and still exercises the nonpublic-IP check.
+    let private = format!("https://0.0.0.0:{port}/private");
+    let url = |path: &str| format!("{}/{path}", pages.url());
+    let fetch = |id: &str, url: &str| call(id, "web_fetch", json!({"url": url}));
+    let requests = run_with_deepseek(
+        &env,
+        &deepseek,
+        [
+            fetch("refused", &refused),
+            fetch("app", &url("app")),
+            fetch("missing", &url("missing")),
+            fetch("cross", &url("cross")),
+            fetch("private", &private),
+            fetch("key", &url("key")),
+            fetch("balance", &url("balance")),
+            fetch("rate", &url("rate")),
+            fetch("upstream", &url("upstream")),
+            answer("done"),
+        ],
+    );
+    for (request, reason, body) in [
+        (
+            &requests[1],
+            "the connection failed",
+            "connection recovered",
+        ),
+        (&requests[2], "no readable text", "rendered app"),
+    ] {
+        let result = tool_text(request);
+        let (note, text) = result.split_once("\n\n").expect("retry note and page");
+        assert!(
+            !note.contains('\n') && note.contains(reason) && note.contains("DeepSeek Fetch"),
+            "{note}"
+        );
+        assert_eq!(text, body);
+    }
+    for (request, reason) in requests[3..=5].iter().zip([
+        "HTTP 404",
+        "cross-origin redirect blocked",
+        "fetch failed for",
+    ]) {
+        let failure = error(request);
+        assert!(
+            failure.contains(reason) && !failure.contains("DeepSeek"),
+            "{failure}"
+        );
+    }
+    assert!(error(&requests[5]).contains(&private));
+    assert!(other.finish().is_empty());
+    for (request, status, reason) in [
+        (&requests[6], 401, "rejected the API key"),
+        (&requests[7], 402, "balance is too low"),
+        (&requests[8], 429, "rate limit reached"),
+        (&requests[9], 502, "upstream offline"),
+    ] {
+        let failure = error(request);
+        assert!(
+            failure.contains("HTTP 403")
+                && failure.contains("DeepSeek Fetch also failed")
+                && failure.contains(&format!("HTTP {status}"))
+                && failure.contains(reason),
+            "{failure}"
+        );
+    }
+    let retries = deepseek.finish();
+    let expected = [
+        refused,
+        url("app"),
+        url("key"),
+        url("balance"),
+        url("rate"),
+        url("upstream"),
+    ];
+    assert_eq!(retries.len(), expected.len());
+    for (request, url) in retries.iter().zip(expected) {
+        assert_deepseek_post(request, "/v1/tools/fetch");
+        assert_eq!(request.json()["url"], url);
+    }
+}
+
+#[test]
+fn cmd_i_013_search_chooses_brave_deepseek_or_exa_and_only_falls_back_on_failure() {
+    fn results(request: &Request) -> &str {
+        external_result(request, "web_search").1
+    }
+
+    let search = |id: &str| call(id, "web_search", json!({"query": id}));
+    let env = TestEnv::new();
+    let deepseek = ScriptedModel::start([]);
+    let brave = ScriptedModel::start([json_reply(json!({"web": {"results": [{
+        "title": "Brave hit", "description": "Brave summary", "url": "http://127.0.0.1/brave"
+    }]}}))]);
+    let model = ScriptedModel::start([search("priority"), answer("done")]);
+    env.exec(&model)
+        .env(TEST_BRAVE_ORIGIN, brave.url())
+        .env("BRAVE_SEARCH_API_KEY", "test-brave-key")
+        .env(TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url())
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+    assert_eq!(
+        results(&model.finish()[1]),
+        "1. Brave hit\nBrave summary\nhttp://127.0.0.1/brave"
+    );
+    assert!(deepseek.finish().is_empty());
+    assert!(env.search_refuser.finish().is_empty());
+
+    let exa_reply = || {
+        json_reply(json!({"result": {"content": [{
+            "type": "text", "text": "Title: Exa hit\nURL: http://127.0.0.1/exa\nText: Exa summary"
+        }]}}))
+    };
+    let exa_text = "1. Exa hit\nExa summary\nhttp://127.0.0.1/exa";
+    for disabled in [false, true] {
+        let env = TestEnv::new();
+        let deepseek = ScriptedModel::start([]);
+        let exa = ScriptedModel::start([exa_reply()]);
+        let model = ScriptedModel::start([search("direct"), answer("done")]);
+        // The local model's base URL alone gives no DeepSeek web access.
+        let mut exec = env.exec(&model).env(TEST_EXA_ORIGIN, exa.url());
+        if disabled {
+            env.write_user_config("[tools]\ndeepseek_web = false\n");
+            exec = exec.env(TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url());
+        }
+        exec.prompt("Search.").run().expect(0, "success");
+        assert_eq!(results(&model.finish()[1]), exa_text);
+        assert!(deepseek.finish().is_empty());
+        assert!(env.search_refuser.finish().is_empty());
+    }
+
+    let env = TestEnv::new();
+    let deepseek = ScriptedModel::start([
+        json_reply(json!({"results": [
+            {"title": "DeepSeek hit", "date": "2026-04-03T00:00:00Z", "summary": "First", "url": "http://127.0.0.1/a"},
+            {"title": "More", "date": "2026-04-04", "summary": "Second", "url": "http://127.0.0.1/b"}
+        ]})),
+        Reply::status(429).into(),
+        Reply::status(402).into(),
+        json_reply(json!({"results": []})),
+    ]);
+    let exa = ScriptedModel::start([exa_reply(), Reply::status(503).into()]);
+    let model = ScriptedModel::start([
+        search("official"),
+        search("fallback"),
+        search("both"),
+        search("empty"),
+        answer("done"),
+    ]);
+    env.exec(&model)
+        .env(TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url())
+        .env(TEST_EXA_ORIGIN, exa.url())
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+    let requests = model.finish();
+    assert_eq!(
+        results(&requests[1]),
+        "1. DeepSeek hit (2026-04-03)\nFirst\nhttp://127.0.0.1/a\n\n2. More (2026-04-04)\nSecond\nhttp://127.0.0.1/b"
+    );
+    let fallback = results(&requests[2]);
+    let (note, text) = fallback.split_once("\n\n").expect("search fallback note");
+    assert!(
+        note.starts_with("[DeepSeek search failed") && note.contains("429") && note.contains("Exa"),
+        "{note}"
+    );
+    assert_eq!(text, exa_text);
+    let failure = error(&requests[3]);
+    assert!(
+        failure.contains("DeepSeek search failed")
+            && failure.contains("402")
+            && failure.contains("Exa search failed with 503"),
+        "{failure}"
+    );
+    assert_eq!(results(&requests[4]), "(no web search results)");
+    let queries = exa.finish();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(
+        queries[0].json()["params"]["arguments"]["query"],
+        "fallback"
+    );
+    assert_eq!(queries[1].json()["params"]["arguments"]["query"], "both");
+}
+
+#[test]
+fn cmd_i_014_search_limits_queries_dates_counts_and_single_line_summaries() {
+    use chrono::{Days, Local};
+
+    let env = TestEnv::new();
+    let exact = "文".repeat(800);
+    let half = "甲".repeat(400);
+    let rest = "乙".repeat(400);
+    let deepseek = ScriptedModel::start([
+        json_reply(json!({"results": [
+            {"title": "First\nhit", "url": "http://127.0.0.1/a", "summary": exact},
+            {"title": "Second\nhit", "url": "http://127.0.0.1/b", "summary": format!("{half}\n{rest}")}
+        ]})),
+        json_reply(json!({"results": []})),
+        json_reply(json!({"results": []})),
+        json_reply(json!({"results": []})),
+    ]);
+    let query = format!("起{}止", "搜".repeat(198));
+    let search = |id: &str, count: usize, days: Value| {
+        call(
+            id,
+            "web_search",
+            json!({"query": query, "count": count, "fresh_days": days}),
+        )
+    };
+    // Use local calendar days, including either date if midnight falls during exec.
+    let week_ago = || Local::now().date_naive() - Days::new(7);
+    let before = week_ago();
+    let requests = run_with_deepseek(
+        &env,
+        &deepseek,
+        [
+            search("integer", 10, json!(7)),
+            search("float", 11, json!(7.0)),
+            search("string", 10, json!("7")),
+            call(
+                "inferred",
+                "web_search",
+                json!({"query": "最新消息", "count": 10}),
+            ),
+            answer("done"),
+        ],
+    );
+    let after = week_ago();
+    let searches = deepseek.finish();
+    assert_eq!(searches.len(), 4);
+    for request in &searches {
+        assert_deepseek_post(request, "/v1/tools/search");
+        assert_eq!(request.json()["count"], 10);
+    }
+    for request in &searches[..3] {
+        let sent = request.json()["query"].as_str().expect("search query");
+        let (head, date) = sent.rsplit_once(" after:").expect("explicit date filter");
+        assert!(
+            date == before.to_string() || date == after.to_string(),
+            "{sent}"
+        );
+        assert!(query.starts_with(head) && !head.is_empty(), "{sent}");
+        assert_eq!(sent.chars().count(), 128);
+    }
+    assert_eq!(searches[3].json()["query"], "最新消息");
+    assert!(env.search_refuser.finish().is_empty());
+    assert_eq!(
+        tool_text(&requests[1]),
+        format!(
+            "1. First hit\n{exact}\nhttp://127.0.0.1/a\n\n2. Second hit\n{half} {}…\nhttp://127.0.0.1/b",
+            "乙".repeat(399)
+        )
+    );
+}
+
+/// A text page, a blank page and another text page. Build the cross-reference
+/// offsets from the actual bytes, independent of checkout line endings.
+fn three_page_pdf() -> String {
+    use std::fmt::Write;
+
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R 5 0 R] /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for object in objects {
+        offsets.push(pdf.len());
+        writeln!(pdf, "{} 0 obj\n{object}\nendobj", offsets.len()).unwrap();
+    }
+    for text in ["Alpha", "Gamma"] {
+        offsets.push(pdf.len());
+        let stream = format!("BT /F1 18 Tf 50 700 Td ({text}) Tj ET\n");
+        writeln!(
+            pdf,
+            "{} 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj",
+            offsets.len(),
+            stream.len()
+        )
+        .unwrap();
+    }
+    let xref = pdf.len();
+    let size = offsets.len() + 1;
+    writeln!(pdf, "xref\n0 {size}\n0000000000 65535 f ").unwrap();
+    for offset in offsets {
+        writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+    }
+    writeln!(
+        pdf,
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+    )
+    .unwrap();
+    pdf
+}
+
+/// The fixtures contain only ASCII or zero bytes. Borrow the file directly
+/// from the recorded form, including for the full 100 MiB upload.
+fn ocr_file(request: &Request) -> &str {
+    assert_deepseek_post(request, "/v1/tools/ocr");
+    let boundary = request
+        .header("Content-Type")
+        .and_then(|value| value.strip_prefix("multipart/form-data; boundary="))
+        .expect("multipart boundary");
+    let bytes = request.multipart.as_ref().expect("multipart upload");
+    let body = std::str::from_utf8(bytes).expect("ASCII fixture");
+    let parts = body
+        .strip_prefix(&format!("--{boundary}\r\n"))
+        .and_then(|form| form.strip_suffix(&format!("\r\n--{boundary}--\r\n")))
+        .expect("complete multipart body");
+    let mut file = None;
+    let mut purpose = None;
+    for part in parts.split(&format!("\r\n--{boundary}\r\n")) {
+        let (headers, content) = part.split_once("\r\n\r\n").expect("part headers");
+        if headers.contains("; name=\"purpose\"") {
+            assert!(purpose.replace(content).is_none(), "duplicate purpose");
+        } else {
+            assert!(
+                headers.contains("; name=\"file\""),
+                "unexpected field: {headers}"
+            );
+            assert!(file.replace(content).is_none(), "duplicate file");
+        }
+    }
+    assert_eq!(purpose, Some("text_recognition"));
+    file.expect("file field")
+}
+
+#[test]
+fn cmd_i_015_ocr_uploads_two_fields_and_preserves_page_numbers_line_ranges_and_errors() {
+    let env = TestEnv::new();
+    let pdf = three_page_pdf();
+    env.write("report.pdf", &pdf);
+    env.write("broken.pdf", "%PDF-1.4 incomplete");
+    let result = json!({"page_count": 3, "pages": [
+        {"index": 2, "text": "Gamma"}, {"index": 0, "text": "Alpha"}
+    ]});
+    let deepseek = ScriptedModel::start([
+        Reply::status(200).body(format!("\n\n\n{result}")).into(),
+        json_reply(json!({"error": {"message": "damaged page tree"}})),
+    ]);
+    let requests = run_with_deepseek(
+        &env,
+        &deepseek,
+        [
+            call("all", "read_document", json!({"path": "report.pdf"})),
+            call(
+                "range",
+                "read_document",
+                json!({"path": "report.pdf", "offset": 3, "limit": 2}),
+            ),
+            call("error", "read_document", json!({"path": "broken.pdf"})),
+            answer("done"),
+        ],
+    );
+    let whole = requests[1]
+        .last_tool_content()
+        .expect("recognized document");
+    let (note, pages) = whole.split_once('\n').expect("recognition header");
+    assert!(
+        note.contains("2 of 3") && note.contains("no text for the rest"),
+        "{note}"
+    );
+    assert_eq!(pages, "\n--- Page 1 ---\nAlpha\n\n--- Page 3 ---\nGamma\n");
+    assert_eq!(
+        requests[2].last_tool_content(),
+        Some("3: --- Page 1 ---\n4: Alpha")
+    );
+    let failure = error(&requests[3]);
+    assert!(failure.contains("damaged page tree"), "{failure}");
+    let uploads = deepseek.finish();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(ocr_file(&uploads[0]), pdf);
+    assert_eq!(ocr_file(&uploads[1]), "%PDF-1.4 incomplete");
+}
+
+#[test]
+fn cmd_i_016_ocr_caches_successes_retries_failures_and_enforces_the_upload_limit_and_switch() {
+    const ORIGINAL: &str = "%PDF-1.4 original";
+    const CHANGED: &str = "%PDF-1.4 revised content";
+    const RETRY: &str = "%PDF-1.4 retry";
+    const LIMIT: u64 = 100 * 1024 * 1024;
+
+    let env = TestEnv::new();
+    env.write("original.pdf", ORIGINAL);
+    env.write("copy.pdf", CHANGED);
+    env.write("retry.pdf", RETRY);
+    let path = env.workspace().join("original.pdf");
+    let recognized =
+        |text: &str| json_reply(json!({"page_count": 1, "pages": [{"index": 0, "text": text}]}));
+    let deepseek = ScriptedModel::start([
+        recognized("first version"),
+        recognized("edited version"),
+        json_reply(json!({"error": "recognition interrupted"})),
+        recognized("successful retry"),
+        recognized("accepted at limit"),
+    ]);
+    let read = |id: &str, path: &str| call(id, "read_document", json!({"path": path}));
+    let requests = run_with_deepseek(
+        &env,
+        &deepseek,
+        [
+            read("first", "original.pdf"),
+            read("same", "original.pdf"),
+            Reply::from_request(move |_| {
+                // Change the length too, even on filesystems with coarse mtimes.
+                std::fs::write(path, CHANGED).unwrap();
+                read("changed", "original.pdf")
+            }),
+            read("failed", "retry.pdf"),
+            read("retry", "retry.pdf"),
+            read("copy", "copy.pdf"),
+            answer("done"),
+        ],
+    );
+    let check_text = |request: &Request, text: &str| {
+        let result = request.last_tool_content().expect("recognized document");
+        assert!(
+            result.ends_with(&format!("--- Page 1 ---\n{text}\n")),
+            "{result}"
+        );
+    };
+    check_text(&requests[1], "first version");
+    check_text(&requests[2], "first version");
+    check_text(&requests[3], "edited version");
+    assert!(error(&requests[4]).contains("recognition interrupted"));
+    check_text(&requests[5], "successful retry");
+    check_text(&requests[6], "edited version");
+    let uploads = deepseek.requests();
+    let contents: Vec<_> = uploads.iter().map(ocr_file).collect();
+    assert_eq!(contents, [ORIGINAL, CHANGED, RETRY, RETRY]);
+
+    for (name, size) in [("exact.pdf", LIMIT), ("over.pdf", LIMIT + 1)] {
+        let file = std::fs::File::create(env.workspace().join(name)).unwrap();
+        file.set_len(size).unwrap();
+    }
+    let next = run_with_deepseek(
+        &env,
+        &deepseek,
+        [
+            read("next", "original.pdf"),
+            read("exact", "exact.pdf"),
+            read("over", "over.pdf"),
+            answer("done"),
+        ],
+    );
+    check_text(&next[1], "edited version");
+    check_text(&next[2], "accepted at limit");
+    let over = error(&next[3]);
+    assert!(
+        over.contains("100 MiB") && over.contains("104857601"),
+        "{over}"
+    );
+    let uploads = deepseek.finish();
+    assert_eq!(uploads.len(), 5);
+    assert_eq!(ocr_file(&uploads[4]).len() as u64, LIMIT);
+
+    env.write_user_config("[tools]\ndeepseek_web = false\n");
+    let disabled = ScriptedModel::start([]);
+    let requests = run_with_deepseek(
+        &env,
+        &disabled,
+        [read("disabled", "original.pdf"), answer("done")],
+    );
+    let failure = error(&requests[1]);
+    assert!(
+        failure.contains("OCR") && failure.contains("deepseek_web on"),
+        "{failure}"
+    );
+    assert!(disabled.finish().is_empty());
 }

@@ -1,5 +1,7 @@
 //! Tool calls and the model-visible command results shared by both test binaries.
 
+use std::borrow::Cow;
+use std::net::TcpListener;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -38,6 +40,17 @@ pub fn error(request: &Request) -> &str {
     content
         .strip_prefix("ERROR:")
         .unwrap_or_else(|| panic!("expected an error, got {content}"))
+}
+
+/// The model's tool text without the external-data lines.
+pub fn tool_text(request: &Request) -> Cow<'_, str> {
+    orca_core::external_content::unmark(request.last_tool_content().expect("tool result"))
+}
+
+/// Drop the listener before the direct fetch so the connection is refused.
+pub fn unused_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
+    listener.local_addr().unwrap().port()
 }
 
 pub fn failed_command(request: &Request) -> Value {

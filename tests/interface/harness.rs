@@ -158,6 +158,7 @@ fn harness_request_reads_the_latest_tool_result_and_saved_path() {
         path: "/chat/completions".into(),
         headers: Vec::new(),
         body: Some(json!({"messages": messages})),
+        multipart: None,
         received: Instant::now(),
         received_unix_ms: 0,
     };
