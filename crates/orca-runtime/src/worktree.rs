@@ -299,6 +299,7 @@ fn finish_in(
     config: &RunConfig,
 ) -> io::Result<WorktreeOutcome> {
     let named = crate::git_status_tool::NamedRepository {
+        program: &repository.program,
         git_dir: admin_dir,
         common_dir: &repository.common_dir,
     };

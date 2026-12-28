@@ -25,16 +25,18 @@ pub fn status_or_cancel(
     run_status(
         request,
         cwd,
+        Path::new("git"),
         STATUS_ARGS.iter().map(OsString::from).collect(),
         max_bytes,
         should_cancel,
     )
 }
 
-/// Runs git status with `arguments` in `cwd` on the host.
+/// Runs git status with `arguments` in `cwd` on the host, as `program`.
 fn run_status(
     request: &ToolRequest,
     cwd: &Path,
+    program: &Path,
     arguments: Vec<OsString>,
     max_bytes: usize,
     should_cancel: impl Fn() -> bool,
@@ -42,7 +44,7 @@ fn run_status(
     if should_cancel() {
         return ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None);
     }
-    let mut command = status_command(cwd, arguments);
+    let mut command = status_command(cwd, program, arguments);
     crate::process::prepare_non_interactive_command(&mut command);
     let retained_bytes = max_bytes.clamp(
         MIN_GIT_STATUS_RETAINED_BYTES,
@@ -175,10 +177,12 @@ pub fn status_args_naming(git_dir: &Path, work_tree: &Path) -> Vec<OsString> {
 }
 
 /// [`status_or_cancel`] for the repository named by `git_dir` and
-/// `work_tree` ([`status_args_naming`]), run in `cwd`.
+/// `work_tree` ([`status_args_naming`]), run in `cwd` by `program`, the git
+/// the repository was checked with, started by its path.
 pub fn status_naming_or_cancel(
     request: &ToolRequest,
     cwd: &Path,
+    program: &Path,
     git_dir: &Path,
     work_tree: &Path,
     max_bytes: usize,
@@ -187,17 +191,19 @@ pub fn status_naming_or_cancel(
     run_status(
         request,
         cwd,
+        program,
         status_args_naming(git_dir, work_tree),
         max_bytes,
         should_cancel,
     )
 }
 
-/// `git` with `arguments` in `cwd`; see [`STATUS_ARGS`]. git finds the
-/// repository from `cwd` or the arguments: the variables that would point
-/// it at another one ([`crate::git_guard::GIT_REPOSITORY_ENV`]) are cleared.
-fn status_command(cwd: &Path, arguments: Vec<OsString>) -> Command {
-    let mut command = Command::new("git");
+/// The git `program` with `arguments` in `cwd`; see [`STATUS_ARGS`]. git
+/// finds the repository from `cwd` or the arguments: the variables that
+/// would point it at another one ([`crate::git_guard::GIT_REPOSITORY_ENV`])
+/// are cleared.
+fn status_command(cwd: &Path, program: &Path, arguments: Vec<OsString>) -> Command {
+    let mut command = Command::new(program);
     command
         .args(arguments)
         .current_dir(cwd)
@@ -265,6 +271,39 @@ mod tests {
         );
     }
 
+    /// A status run that names its repository starts the git program it is
+    /// given, by that path, and no other git found on the search path.
+    #[test]
+    fn a_named_status_starts_the_git_it_is_given() {
+        let repo = tempfile::tempdir().expect("repo");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        let request = ToolRequest {
+            id: "git-status-program".to_string(),
+            name: ToolName::GitStatus,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let missing = repo.path().join("no such git");
+
+        let result = status_naming_or_cancel(
+            &request,
+            repo.path(),
+            &missing,
+            &repo.path().join(".git"),
+            repo.path(),
+            4 * 1024,
+            || false,
+        );
+
+        assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+    }
+
     /// git runs outside the sandbox here, so a program the repository's own
     /// config names must not start: the file system monitor hook, and the
     /// hooks a write of the index runs. The output stays the same.
@@ -272,6 +311,7 @@ mod tests {
     fn git_status_turns_off_the_programs_a_repository_can_name() {
         let command = status_command(
             Path::new("."),
+            Path::new("git"),
             STATUS_ARGS.iter().map(OsString::from).collect(),
         );
 

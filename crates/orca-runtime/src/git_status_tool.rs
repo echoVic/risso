@@ -56,7 +56,8 @@ pub(crate) enum StatusLaunch {
 /// session's commands can write, with none of its configuration reached
 /// through such a folder. A repository those commands could have made or
 /// changed is refused. The repository accepted is returned: the run names
-/// it, so git finds no other `.git` on its way.
+/// it, so git finds no other `.git` on its way, and starts the git it was
+/// checked with, so the sandbox looks up no other git.
 pub(crate) fn networked_sandbox_check(
     trust: &orca_tools::git_guard::GitTrust,
     root: &Path,
@@ -70,8 +71,10 @@ pub(crate) fn networked_sandbox_check(
 
 /// A repository a status run names explicitly, so git consults no `.git` in
 /// the folder it runs in: the git folder the repository keeps for a
-/// worktree, and the git folder its worktrees share.
+/// worktree, and the git folder its worktrees share; and the git program
+/// the repository was checked with, which the run starts by its path.
 pub(crate) struct NamedRepository<'a> {
+    pub program: &'a Path,
     pub git_dir: &'a Path,
     pub common_dir: &'a Path,
 }
@@ -132,7 +135,8 @@ fn launch(
         None
     };
     let arguments = status_arguments(&root, named, gated.as_ref());
-    let command_line = std::iter::once("git".to_string())
+    let program = status_program(named, gated.as_ref());
+    let command_line = std::iter::once(shell_quoted(&program))
         .chain(arguments.iter().map(|argument| shell_quoted(argument)))
         .collect::<Vec<_>>()
         .join(" ");
@@ -173,11 +177,7 @@ fn launch(
     Ok(StatusLaunch::Sandboxed(Box::new(ShellSessionCommand {
         pinned_root: pinned.map(Path::to_path_buf),
         command: command_line.clone(),
-        argv: Some(
-            std::iter::once("git".to_string())
-                .chain(arguments)
-                .collect(),
-        ),
+        argv: Some(std::iter::once(program).chain(arguments).collect()),
         cwd: root,
         additional_readable_directories: readable,
         additional_working_directories: Vec::new(),
@@ -266,6 +266,23 @@ fn status_arguments(
     }
 }
 
+/// The git a status run in the sandbox starts: when the run names its
+/// repository (`named`, a worktree's check, or `gated`, the repository the
+/// Windows gate accepted), the git program that repository was checked
+/// with, by its path, so that the sandbox looks up no other git on its
+/// search path, where a folder the session's commands can write may come
+/// first; `git` otherwise, found as a command in the sandbox finds it.
+fn status_program(
+    named: Option<&NamedRepository<'_>>,
+    gated: Option<&orca_tools::git_guard::TrustedRepository>,
+) -> String {
+    match (named, gated) {
+        (Some(named), _) => named.program.to_string_lossy().into_owned(),
+        (None, Some(gated)) => gated.program.to_string_lossy().into_owned(),
+        (None, None) => "git".to_string(),
+    }
+}
+
 /// `argument` for a POSIX shell: as it is when it needs no quoting, in
 /// single quotes otherwise.
 fn shell_quoted(argument: &str) -> String {
@@ -300,6 +317,7 @@ pub(crate) fn worktree_has_changes(
         StatusLaunch::Host(root) => orca_tools::git::status_naming_or_cancel(
             &request,
             &root,
+            named.program,
             named.git_dir,
             &root,
             usize::MAX,
@@ -559,12 +577,13 @@ mod tests {
 
     /// The run in the sandbox that lets the network through names the
     /// repository the gate accepted, so git finds no other `.git` on its
-    /// way; it still runs in the workspace, so the paths it prints are the
-    /// workspace's.
+    /// way, and starts the git the gate checked it with, by its path, so the
+    /// sandbox looks up no other git; it still runs in the workspace, so the
+    /// paths it prints are the workspace's.
     #[test]
     fn the_networked_run_names_the_repository_the_gate_accepted() {
         let gated = orca_tools::git_guard::TrustedRepository {
-            program: std::path::PathBuf::from("git"),
+            program: std::path::PathBuf::from("/opt/checked/bin/git"),
             git_dir: std::path::PathBuf::from("/repo/.git"),
             work_tree: std::path::PathBuf::from("/repo"),
             common_dir: std::path::PathBuf::from("/repo/.git"),
@@ -583,6 +602,43 @@ mod tests {
             ]
         );
         assert_eq!(found, orca_tools::git::STATUS_ARGS);
+        assert_eq!(
+            super::status_program(None, Some(&gated)),
+            "/opt/checked/bin/git"
+        );
+        assert_eq!(super::status_program(None, None), "git");
+    }
+
+    /// A worktree's check starts the git its repository was checked with,
+    /// by its path, in the sandbox too, so the sandbox looks up no other git
+    /// on its search path.
+    #[test]
+    fn a_worktree_s_check_starts_the_git_its_repository_was_checked_with() {
+        let _home = crate::history::isolated_test_orca_home();
+        let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit, true);
+        let git_dir = workspace.join(".git");
+        let program = workspace.join("checked git").join("git");
+        let named = super::NamedRepository {
+            program: &program,
+            git_dir: &git_dir,
+            common_dir: &git_dir,
+        };
+
+        let StatusLaunch::Sandboxed(command) =
+            super::launch(&config, &workspace, None, Some(&named)).unwrap()
+        else {
+            panic!("a worktree's check in a sandboxed session runs in the sandbox");
+        };
+
+        let argv = command.argv.as_deref().unwrap();
+        assert_eq!(Path::new(&argv[0]), program);
+        assert!(
+            command
+                .command
+                .starts_with(&format!("'{}' ", program.display())),
+            "{}",
+            command.command
+        );
     }
 
     /// git status run in a folder below the repository's root, with the
@@ -594,9 +650,13 @@ mod tests {
         let workspace = repository.join("sub");
         std::fs::create_dir(&workspace).unwrap();
 
+        let program =
+            orca_tools::git_guard::git_program_in(std::env::var_os("PATH").as_deref(), &[])
+                .unwrap();
         let result = orca_tools::git::status_naming_or_cancel(
             &request(),
             &workspace,
+            &program,
             &repository.join(".git"),
             &repository,
             64 * 1024,
@@ -649,6 +709,18 @@ mod tests {
         let accepted = execute(&request(), &config, &workspace, 64 * 1024, || false);
 
         assert_eq!(output(&accepted), " M tracked.txt\n");
+        // The run starts the git the gate checked the repository with.
+        let checked = crate::server::git_trust_for_cwd(&config, &workspace)
+            .repository(&workspace)
+            .unwrap();
+        let StatusLaunch::Sandboxed(command) = status_launch(&config, &workspace, None).unwrap()
+        else {
+            panic!("git_status in a sandboxed session runs in the sandbox");
+        };
+        assert_eq!(
+            Path::new(&command.argv.as_deref().unwrap()[0]),
+            checked.program
+        );
         // From a workspace below the repository's root, the paths are the
         // workspace's.
         let below = workspace.join("sub");
