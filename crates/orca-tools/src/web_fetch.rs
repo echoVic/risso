@@ -470,7 +470,16 @@ async fn fetch_with_redirects(
         } else {
             "the connection failed"
         };
-        FetchError::failed(format!("fetch failed for {url}: {e}"), reason)
+        // reqwest's Display repeats the URL. The innermost source explains the failure.
+        let mut cause: &dyn std::error::Error = &e;
+        while let Some(source) = cause.source() {
+            cause = source;
+        }
+        let detail = cause.to_string().replace(['\r', '\n'], " ");
+        FetchError::failed(
+            format!("fetch failed for {url}: {reason} ({detail})"),
+            reason,
+        )
     })?;
 
     let status = response.status();
@@ -1126,6 +1135,25 @@ mod tests {
             "{}",
             requests[0]
         );
+    }
+
+    #[test]
+    fn refused_connection_reports_the_reason_and_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        drop(listener);
+
+        let error = block_on(fetch_or_cancel(&url, &|| false)).expect_err("connection refused");
+        let message = failure_message(error);
+        let cause = message
+            .strip_prefix(&format!("fetch failed for {url}: the connection failed ("))
+            .and_then(|text| text.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("missing connection failure or cause: {message}"));
+        assert!(
+            !cause.trim().is_empty() && !cause.contains(&url),
+            "{message}"
+        );
+        assert!(!message.contains(['\r', '\n']), "{message}");
     }
 
     #[test]
