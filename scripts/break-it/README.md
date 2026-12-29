@@ -63,7 +63,12 @@ Omit IDs to resume unfinished patches. Supply IDs to rerun them explicitly.
 After editing the suites file, rerun `baseline` and every ID explicitly or
 clear `results/` and start again. Completion markers contain no suite settings.
 
-If a hard kill leaves a patch or lock behind, first check that the runner
+A stop signal (SIGTERM, SIGINT, SIGHUP) stops the running suite first: the
+runner waits up to about 15 seconds for nextest to stop its tests, then kills
+what is left. If the suite still does not stop, the runner exits and keeps the
+patch and the lock, as a hard kill does.
+
+If a hard kill (or that case) leaves a patch or lock behind, first check that the runner
 and its suite processes have stopped. Run `scripts/break-it/run.sh --restore "$tree"`
 to remove patch additions and newly created empty folders, restore tracked
 files with `git checkout -- .` and release the lock. Resume with the original

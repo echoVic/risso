@@ -527,7 +527,11 @@ fn cmd_i_009_a_late_wait_and_read_preserve_the_exit_before_the_deadline() {
             // The deadline starts before launch. Warm PowerShell in this run
             // so a cold start cannot use up the quick command's two seconds.
             #[cfg(windows)]
-            call("warmup", "bash", json!({"command": "exit 0"})),
+            call(
+                "warmup",
+                "bash",
+                json!({"command": "exit 0", "yield_time_ms": 30000}),
+            ),
             call(
                 "quick",
                 "bash",
