@@ -806,6 +806,47 @@ fn validation_errors_teach_allowed_and_required_properties() {
 }
 
 #[test]
+fn validator_null_branch_only_accepts_null() {
+    let registry = default_tool_registry();
+    let check = |args| validate_tool_request(registry, &request(ToolName::Glob, args));
+    check(r#"{"pattern":"*","head_limit":null}"#).unwrap();
+    check(r#"{"pattern":"*","head_limit":10}"#).unwrap();
+    let error = check(r#"{"pattern":"*","head_limit":"abc"}"#).unwrap_err();
+    assert!(
+        error.contains("$.head_limit: expected integer, got string"),
+        "{error}"
+    );
+    assert!(
+        error.contains("$.head_limit: expected null, got string"),
+        "{error}"
+    );
+    assert!(check(r#"{"pattern":"*","mode":"bogus"}"#).is_err());
+}
+
+#[test]
+fn validator_type_lists_check_the_value_and_its_children() {
+    let model = json!({"type": ["string", "null"]});
+    validate_value("$.model", &json!("flash"), &model).unwrap();
+    validate_value("$.model", &Value::Null, &model).unwrap();
+    assert_eq!(
+        validate_value("$.model", &json!(false), &model).unwrap_err(),
+        "$.model: expected string or null, got boolean"
+    );
+
+    let section = json!({
+        "type": ["object", "null"],
+        "properties": {"read": {"type": ["array", "null"], "items": {"type": "string"}}}
+    });
+    for value in [Value::Null, json!({"read": null}), json!({"read": ["dir"]})] {
+        validate_value("$.section", &value, &section).unwrap();
+    }
+    assert_eq!(
+        validate_value("$.section", &json!({"read": [1]}), &section).unwrap_err(),
+        "$.section.read[0]: expected string, got number"
+    );
+}
+
+#[test]
 fn validator_rejects_arguments_that_match_multiple_one_of_branches() {
     let schema = serde_json::json!({
         "type": "object",

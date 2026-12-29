@@ -436,38 +436,27 @@ fn validate_value(path: &str, value: &Value, schema: &Value) -> Result<(), Strin
     validate_one_of(path, value, schema)?;
     validate_any_of(path, value, schema)?;
 
-    if let Some(expected_type) = schema.get("type").and_then(Value::as_str) {
-        match expected_type {
-            "object" => validate_object(path, value, schema)?,
-            "array" => validate_array(path, value, schema)?,
-            "string" if !value.is_string() => {
-                return Err(format!(
-                    "{path}: expected string, got {}",
-                    value_type(value)
-                ));
-            }
-            "number" if !value.is_number() => {
-                return Err(format!(
-                    "{path}: expected number, got {}",
-                    value_type(value)
-                ));
-            }
-            "integer" if value.as_i64().is_none() && value.as_u64().is_none() => {
-                return Err(format!(
-                    "{path}: expected integer, got {}",
-                    value_type(value)
-                ));
-            }
-            "boolean" if !value.is_boolean() => {
-                return Err(format!(
-                    "{path}: expected boolean, got {}",
-                    value_type(value)
-                ));
-            }
-            _ => {}
+    let actual = value_type(value);
+    let matches_type = |expected: &str| {
+        expected == actual || (expected == "integer" && (value.is_i64() || value.is_u64()))
+    };
+    match schema.get("type") {
+        Some(Value::String(expected)) if !matches_type(expected) => {
+            return Err(format!("{path}: expected {expected}, got {actual}"));
         }
-    } else if value.is_object() && has_object_keywords(schema) {
+        Some(Value::Array(types)) => {
+            let names = types.iter().filter_map(Value::as_str);
+            if !names.clone().any(matches_type) {
+                let expected = names.collect::<Vec<_>>().join(" or ");
+                return Err(format!("{path}: expected {expected}, got {actual}"));
+            }
+        }
+        _ => {}
+    }
+    if value.is_object() && has_object_keywords(schema) {
         validate_object(path, value, schema)?;
+    } else if value.is_array() && schema.get("type").is_some() {
+        validate_array(path, value, schema)?;
     }
 
     if let Some(values) = schema.get("enum").and_then(Value::as_array)
