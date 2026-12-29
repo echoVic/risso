@@ -106,6 +106,21 @@ impl TestEnv {
             fs::create_dir(&folder)
                 .unwrap_or_else(|error| panic!("create {}: {error}", folder.display()));
         }
+        // Answer global_excludes_path's first lookup. On Windows its next
+        // choice is the real profile's .gitconfig even with HOME redirected.
+        let account = env.account();
+        let git = account.join(".config").join("git");
+        fs::create_dir_all(&git).expect("create fixture Git config folder");
+        let ignore = git.join("ignore");
+        fs::write(&ignore, "").expect("create empty global ignore file");
+        fs::write(account.join("gitconfig-system"), "").expect("create empty system Git config");
+        // Quote spaces and comment characters, and escape Windows backslashes.
+        let quoted = serde_json::to_string(&ignore).expect("quote fixture ignore path");
+        fs::write(
+            account.join(".gitconfig"),
+            format!("[core]\nexcludesFile = {quoted}\n"),
+        )
+        .expect("set fixture global ignore file");
         env.write("README.md", "# Test workspace\n");
         env
     }
@@ -194,6 +209,32 @@ impl TestEnv {
         .unwrap_or_else(|error| panic!("hard link {relative} to {original}: {error}"));
     }
 
+    #[cfg(unix)]
+    fn expect_denied<T>(probe: io::Result<T>, operation: &str) -> io::Error {
+        let Err(error) = probe else {
+            panic!(
+                "{operation} succeeded despite fixture permissions. These tests require a user without DAC override (for example, not root)."
+            );
+        };
+        assert_eq!(
+            error.kind(),
+            ErrorKind::PermissionDenied,
+            "{operation}: {error}"
+        );
+        error
+    }
+
+    /// Return the OS error the tool should report for this file.
+    #[cfg(unix)]
+    pub fn make_unreadable(&self, relative: &str) -> io::Error {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = self.workspace().join(relative);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))
+            .expect("make fixture unreadable");
+        Self::expect_denied(fs::File::open(path), "opening the unreadable file")
+    }
+
     /// Keep the guard alive through the run. Restore the original permissions
     /// before the temporary workspace is removed, including on a test panic.
     #[cfg(unix)]
@@ -214,14 +255,19 @@ impl TestEnv {
 
         let path = self.workspace().join(relative);
         fs::create_dir_all(&path).expect("create read-only fixture folder");
-        let folder = fs::File::open(path).expect("open fixture folder");
+        let folder = fs::File::open(&path).expect("open fixture folder");
         let original = folder.metadata().unwrap().permissions();
         let mut permissions = original.clone();
         permissions.set_readonly(true);
         folder
             .set_permissions(permissions)
             .expect("make folder read-only");
-        Restore { folder, original }
+        let restore = Restore { folder, original };
+        Self::expect_denied(
+            tempfile::NamedTempFile::new_in(&path),
+            "creating a file in the read-only folder",
+        );
+        restore
     }
 
     /// Initialize the workspace and commit its files, including any supplied
@@ -249,7 +295,7 @@ impl TestEnv {
         self.git(&["commit", "-qm", message]);
     }
 
-    /// Git with the fixture's account home and repository-local configuration.
+    /// Git with the fixture's own configuration and repository-local identity.
     pub(crate) fn git_command(&self) -> Command {
         let mut command = self.workspace_command("git", std::env::vars_os());
         command.env("GIT_CONFIG_NOSYSTEM", "1");
@@ -335,6 +381,9 @@ impl TestEnv {
         }
         command
             .env("HOME", self.account())
+            .env("GIT_CONFIG_GLOBAL", self.account().join(".gitconfig"))
+            .env("GIT_CONFIG_SYSTEM", self.account().join("gitconfig-system"))
+            .env("XDG_CONFIG_HOME", self.account().join(".config"))
             .current_dir(self.workspace());
         if cfg!(windows) {
             command.env("USERPROFILE", self.account());

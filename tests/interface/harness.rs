@@ -574,6 +574,12 @@ fn harness_runs_ignore_the_callers_risso_environment() {
         ("RISSO_HOME", env.home().into()),
         ("ORCA_HOME", env.home().into()),
         ("HOME", env.account().into()),
+        ("GIT_CONFIG_GLOBAL", env.account().join(".gitconfig").into()),
+        (
+            "GIT_CONFIG_SYSTEM",
+            env.account().join("gitconfig-system").into(),
+        ),
+        ("XDG_CONFIG_HOME", env.account().join(".config").into()),
         ("NO_PROXY", "127.0.0.1,localhost".into()),
         ("RISSO_API_KEY", TEST_KEY.into()),
         ("RISSO_PRICING_URL", "off".into()),
@@ -592,7 +598,14 @@ fn harness_runs_ignore_the_callers_risso_environment() {
             "{name}"
         );
     }
-    for name in ["RISSO_HOME", "ORCA_HOME", "HOME"] {
+    for name in [
+        "RISSO_HOME",
+        "ORCA_HOME",
+        "HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "XDG_CONFIG_HOME",
+    ] {
         let value = changes[&env_key(name)].as_deref().unwrap();
         assert!(
             Path::new(value).starts_with(env.root()),
@@ -600,6 +613,16 @@ fn harness_runs_ignore_the_callers_risso_environment() {
             env.root().display()
         );
     }
+    assert!(
+        std::fs::read(env.account().join("gitconfig-system"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        std::fs::read(env.account().join(".config/git/ignore"))
+            .unwrap()
+            .is_empty()
+    );
     // Every variable of this process that could steer a run is removed or
     // replaced; none reaches the run as the caller set it.
     for (name, _) in std::env::vars_os() {
@@ -721,7 +744,7 @@ fn harness_scrub_covers_prefixes_proxies_search_and_git_in_any_case() {
 }
 
 #[test]
-fn harness_scrub_removes_only_the_matching_injected_variables() {
+fn harness_scrub_removes_or_replaces_only_the_matching_injected_variables() {
     let env = TestEnv::new();
     let names = [
         "risso_model",
@@ -732,6 +755,8 @@ fn harness_scrub_removes_only_the_matching_injected_variables() {
         "SystemRoot",
         "BRAVE_SEARCH_API_KEY",
         "Git_Index_File",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
         "XDG_CONFIG_HOME",
     ];
     let variables = names.map(|name| (OsString::from(name), OsString::from("caller")));
@@ -742,10 +767,21 @@ fn harness_scrub_removes_only_the_matching_injected_variables() {
         .collect();
     for name in names {
         let key = env_key(name);
-        if matches!(name, "PATH" | "SystemRoot") {
-            assert!(!changes.contains_key(&key), "must inherit {name}");
-        } else {
-            assert_eq!(changes.get(&key), Some(&None), "must remove {name}");
+        match name {
+            "PATH" | "SystemRoot" => assert!(!changes.contains_key(&key), "must inherit {name}"),
+            "GIT_CONFIG_GLOBAL" => assert_eq!(
+                changes[&key],
+                Some(env.account().join(".gitconfig").as_os_str())
+            ),
+            "GIT_CONFIG_SYSTEM" => assert_eq!(
+                changes[&key],
+                Some(env.account().join("gitconfig-system").as_os_str())
+            ),
+            "XDG_CONFIG_HOME" => assert_eq!(
+                changes[&key],
+                Some(env.account().join(".config").as_os_str())
+            ),
+            _ => assert_eq!(changes.get(&key), Some(&None), "must remove {name}"),
         }
     }
 }

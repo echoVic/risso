@@ -971,15 +971,11 @@ fn file_i_012_grep_decodes_boms_and_crlf_and_supports_unicode_and_raw_byte_patte
 #[cfg(unix)]
 #[test]
 fn file_i_013_grep_skips_binary_and_unreadable_files_unless_explicitly_requested() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new();
     env.write_bytes("data.bin", b"needle\n\0more\n");
     env.write(r"one\two", "needle\n");
     env.write("locked", "needle\n");
-    let locked = env.workspace().join("locked");
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let read_error = fs::File::open(&locked).unwrap_err().to_string();
+    let read_error = env.make_unreadable("locked").to_string();
     let requests = run(
         &env,
         [
@@ -1182,8 +1178,22 @@ fn harness_git_repo_commits_the_workspace_with_local_identity_and_ignore_rules()
     env.git_repo(Some("sub/ignored\n"), Some("search-only\n"));
     let config = env.git(&["config", "--list", "--show-scope"]);
     assert!(!config.is_empty());
+    let ignore = env.account().join(".config").join("git").join("ignore");
+    assert_eq!(
+        env.git(&["config", "--global", "--get", "core.excludesFile"])
+            .trim_end(),
+        ignore.to_str().unwrap()
+    );
     for entry in config.lines() {
-        assert_eq!(entry.split_whitespace().next(), Some("local"));
+        let (scope, setting) = entry.split_once(char::is_whitespace).unwrap();
+        if scope == "global" {
+            assert_eq!(
+                setting.trim_start(),
+                format!("core.excludesfile={}", ignore.display())
+            );
+        } else {
+            assert_eq!(scope, "local");
+        }
     }
     for setting in ["maintenance.auto=false", "gc.auto=0"] {
         assert!(
