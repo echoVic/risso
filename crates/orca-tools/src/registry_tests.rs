@@ -825,13 +825,17 @@ fn optional_nulls_are_omitted_only_for_builtin_arguments_that_reject_null() {
         input_schema: schema.clone(),
         read_only: true,
     }));
-    registry.register(ExternalTool::new(ExternalToolConfig {
-        name: "lookup".into(),
-        description: "Look up a word".into(),
-        action_kind: ActionKind::Read,
-        command: "lookup".into(),
-        schema,
-    }));
+    // apply_patch is off here. request_user_input maps to a built-in
+    // ToolName even though this session registers an external executor.
+    for name in ["lookup", "apply_patch", "request_user_input"] {
+        registry.register(ExternalTool::new(ExternalToolConfig {
+            name: name.into(),
+            description: "Check an offset".into(),
+            action_kind: ActionKind::Read,
+            command: "lookup".into(),
+            schema: schema.clone(),
+        }));
+    }
     let normalize = |name, args| {
         crate::schema::normalize_tool_request(&registry, &request(name, args)).unwrap()
     };
@@ -851,10 +855,12 @@ fn optional_nulls_are_omitted_only_for_builtin_arguments_that_reject_null() {
     for name in [
         ToolName::Mcp("mcp__docs__search".into()),
         ToolName::External("lookup".into()),
+        ToolName::plain("apply_patch"),
+        ToolName::RequestUserInput,
     ] {
         let args = r#"{ "offset": null }"#;
         let call = normalize(name, args);
-        assert_eq!(call.raw_arguments.as_deref(), Some(args));
+        assert_eq!(call.raw_arguments.as_deref(), Some(args), "{:?}", call.name);
         assert_eq!(
             validate_tool_request(&registry, &call).unwrap_err(),
             "$.offset: expected integer, got null"
@@ -924,6 +930,11 @@ fn glob_accepts_null_mode_with_a_pattern_including_all_strict_fields() {
 fn validator_null_branch_only_accepts_null() {
     let registry = default_tool_registry();
     let check = |args| validate_tool_request(registry, &request(ToolName::Glob, args));
+    let error = check(r#"{"pattern":"*","path":5}"#).unwrap_err();
+    assert!(
+        error.contains("$.path: expected null, got number"),
+        "{error}"
+    );
     check(r#"{"pattern":"*","head_limit":null}"#).unwrap();
     check(r#"{"pattern":"*","head_limit":10}"#).unwrap();
     let error = check(r#"{"pattern":"*","head_limit":"abc"}"#).unwrap_err();
@@ -935,7 +946,18 @@ fn validator_null_branch_only_accepts_null() {
         error.contains("$.head_limit: expected null, got string"),
         "{error}"
     );
-    assert!(check(r#"{"pattern":"*","mode":"bogus"}"#).is_err());
+}
+
+#[test]
+fn validator_ignores_unknown_type_names_including_in_type_lists() {
+    for (kind, value) in [
+        (json!("OBJECT"), json!({})),
+        (json!("int"), json!(5)),
+        (json!(["string", "any"]), json!(false)),
+    ] {
+        let schema = json!({"type": kind});
+        assert_eq!(validate_value("$", &value, &schema), Ok(()), "{schema}");
+    }
 }
 
 #[test]

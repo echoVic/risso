@@ -25,6 +25,7 @@
 
 ## Compatibility
 
+- Risso now checks type lists and `null` branches before calling MCP and external tools. It rejects values of the wrong type, such as `"10"` for a nullable integer. A `oneOf` with a `null` branch now accepts values matching the other branch.
 - A `glob` that relied on finding hidden or ignored files now returns fewer paths: name the hidden part in the pattern, or read an ignored file by its path.
 - The updated definitions of `task_read_output`, `glob`, `grep` and, in sessions that enable it, `apply_patch` change the cached request prefix once per session after upgrading.
 - Pipe commands the model starts now have closed stdin. A background command kept alive by reading stdin (for example, `read` or `cat`) exits immediately. Use `sleep` to keep a command running or a PTY for input (`terminal: "pty"` in `bash`).

@@ -146,6 +146,11 @@ fn alarm_is_registered_only_for_an_enabled_session() {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
+    /// An external executor can be registered under a built-in name.
+    fn is_builtin(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &str {
         self.spec().name.as_str()
     }
@@ -301,10 +306,7 @@ impl ResolvedTool<'_> {
     /// Only declared, optional top-level arguments of built-ins can be omitted.
     /// An accepted null can carry meaning, e.g. removing a scheduled model pin.
     pub(crate) fn omit_optional_nulls(&self, arguments: &mut Value) -> bool {
-        if matches!(
-            self.spec.name,
-            ToolName::Mcp(_) | ToolName::External(_) | ToolName::Namespaced { .. }
-        ) {
+        if !self.tool.is_builtin() {
             return false;
         }
         let schema = &self.spec.input_schema;
@@ -475,8 +477,12 @@ fn validate_value(path: &str, value: &Value, schema: &Value) -> Result<(), Strin
     validate_any_of(path, value, schema)?;
 
     let actual = value_type(value);
-    let matches_type = |expected: &str| {
-        expected == actual || (expected == "integer" && (value.is_i64() || value.is_u64()))
+    let matches_type = |expected: &str| match expected {
+        "integer" => value.is_i64() || value.is_u64(),
+        "null" | "boolean" | "object" | "array" | "number" | "string" => expected == actual,
+        // MCP and external schemas can use nonstandard names such as "int".
+        // Only JSON Schema's seven type names constrain the value.
+        _ => true,
     };
     match schema.get("type") {
         Some(Value::String(expected)) if !matches_type(expected) => {
@@ -2428,6 +2434,10 @@ impl BuiltinTool {
 impl Tool for BuiltinTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn is_builtin(&self) -> bool {
+        true
     }
 
     fn action_kind(&self) -> ActionKind {
