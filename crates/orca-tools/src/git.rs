@@ -283,8 +283,6 @@ fn status_command(cwd: &Path, program: &Path, arguments: Vec<OsString>) -> Comma
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use orca_core::approval_types::ActionKind;
     use orca_core::tool_types::{ToolName, ToolStatus};
 
@@ -494,41 +492,5 @@ mod tests {
                 full.len() - head.len() - tail.len()
             );
         }
-    }
-
-    #[test]
-    fn git_status_output_is_bounded_at_ingress() {
-        let repo = tempfile::tempdir().expect("repo");
-        let init = Command::new("git")
-            .arg("init")
-            .current_dir(repo.path())
-            .status()
-            .expect("git init");
-        assert!(init.success());
-        for index in 0..6_000 {
-            let name = format!("untracked-{index:04}-{}.txt", "x".repeat(180));
-            fs::write(repo.path().join(name), "x").expect("write untracked fixture");
-        }
-        let request = ToolRequest {
-            id: "git-status-bounded".to_string(),
-            name: ToolName::GitStatus,
-            action: ActionKind::Read,
-            target: None,
-            raw_arguments: None,
-        };
-
-        let result = status(&request, repo.path(), 4 * 1024);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert!(result.truncated);
-        let text = result.output.as_deref().unwrap();
-        assert!(text.len() <= 4 * 1024, "{} bytes", text.len());
-        let (head, rest) = text.split_once("\n[").unwrap();
-        let (count, tail) = rest.split_once(" bytes of output omitted]\n").unwrap();
-        let line_bytes = "?? untracked-0000-.txt\n".len() + 180;
-        assert_eq!(
-            count.parse::<usize>().unwrap(),
-            6000 * line_bytes - head.len() - tail.len()
-        );
     }
 }

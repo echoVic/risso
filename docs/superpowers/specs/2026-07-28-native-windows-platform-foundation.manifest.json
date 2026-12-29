@@ -900,14 +900,14 @@
       "tools-grep-test-unix-fixture",
       "crates/orca-tools/src/grep.rs",
       "unix_std_api",
-      5,
+      1,
       "windows-test-portability"
     ],
     [
       "process-helper-shells",
       "crates/orca-tools/src/process.rs",
       "unix_shell_spawn",
-      9,
+      8,
       "process-ownership-plan"
     ],
     [

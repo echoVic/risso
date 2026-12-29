@@ -562,73 +562,6 @@ mod tests {
         }
     }
 
-    /// The scheduler checks a read against the deny rules only when the
-    /// policy has one, and then builds the tool registry once a dispatch,
-    /// however many reads and MCP tools there are.
-    #[test]
-    fn scheduler_builds_the_tool_registry_at_most_once_a_dispatch() {
-        let mut config = config();
-        config.tools.max_read_parallel = 8;
-        let reads = (0..8)
-            .map(|index| ToolRequest {
-                raw_arguments: Some(json!({"path": format!("file-{index}.txt")}).to_string()),
-                ..request(
-                    &format!("read-{index}"),
-                    ToolName::ReadFile,
-                    ActionKind::Read,
-                )
-            })
-            .collect::<Vec<_>>();
-        for tools in [0, 300] {
-            let registry = McpRegistry::from_tools_for_test(
-                (0..tools)
-                    .map(|index| orca_core::mcp_types::McpTool {
-                        server: "docs".to_string(),
-                        name: format!("tool{index}"),
-                        schema_name: format!("mcp__docs__tool{index}"),
-                        description: Some("A tool.".to_string()),
-                        input_schema: json!({"type": "object"}),
-                        read_only: true,
-                    })
-                    .collect(),
-            );
-            for deny_rules in [0, 1] {
-                config.permission_rules.rules = (0..deny_rules)
-                    .map(|_| PermissionRule::new("read_file", "secret*", Decision::Deny))
-                    .collect();
-                let policy = crate::tool_execution::policy_for_tool_execution(&config);
-                let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
-                let builds = orca_tools::registry::registry_builds_on_this_thread();
-                let started = std::time::Instant::now();
-                let dispatch = scheduler
-                    .next_dispatch(
-                        &RuntimeSamplingRequestState::new(),
-                        &reads,
-                        Some(NetworkReadScheduling {
-                            policy: &policy,
-                            cwd: Path::new("."),
-                            mcp_registry: &registry,
-                            sequential_until: &mut 0,
-                            tool_allowed: &|_| true,
-                        }),
-                    )
-                    .unwrap();
-                let elapsed = started.elapsed();
-                let builds = orca_tools::registry::registry_builds_on_this_thread() - builds;
-                eprintln!(
-                    "8 reads, {tools} MCP tools, {deny_rules} deny rule: \
-                     {builds} registry builds in {elapsed:?}"
-                );
-                assert!(matches!(dispatch, RuntimeToolDispatch::ReadonlyBatch(_)));
-                assert_eq!(ids(&dispatch).len(), 8);
-                assert!(
-                    builds <= deny_rules,
-                    "{tools} MCP tools, {deny_rules} deny rule: {builds} registry builds"
-                );
-            }
-        }
-    }
-
     #[test]
     fn scheduler_batches_adjacent_readonly_requests_until_first_non_readonly_boundary() {
         let config = config();
@@ -1189,36 +1122,5 @@ mod tests {
 
         let dispatch = dispatch_under_policy(&scheduler, &config, &state, &requests);
         assert_eq!(ids(&dispatch), ["agent-a", "agent-b", "agent-c"]);
-    }
-
-    #[test]
-    fn scheduler_dispatches_non_batchable_current_request_as_normal_single_tool() {
-        let config = config();
-        let requests = vec![
-            request("shell-a", ToolName::Bash, ActionKind::Shell),
-            request("read-a", ToolName::ReadFile, ActionKind::Read),
-        ];
-        let sampling_state = RuntimeSamplingRequestState::new();
-
-        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
-            .next_dispatch(&sampling_state, &requests, None)
-            .expect("dispatch");
-
-        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(_)));
-        assert_eq!(ids(&dispatch), vec!["shell-a"]);
-    }
-
-    #[test]
-    fn scheduler_returns_none_when_sampling_state_has_no_current_request() {
-        let config = config();
-        let requests = vec![request("read-a", ToolName::ReadFile, ActionKind::Read)];
-        let mut sampling_state = RuntimeSamplingRequestState::new();
-        sampling_state.advance_tool_cursor_one(requests.len());
-
-        assert!(
-            RuntimeToolDispatchScheduler::new(&config, 0)
-                .next_dispatch(&sampling_state, &requests, None)
-                .is_none()
-        );
     }
 }

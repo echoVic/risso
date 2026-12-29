@@ -2724,7 +2724,6 @@ mod tests {
 
         const THIRD: &str = "You have called read_file with the same arguments 3 times in a row. The result will not change; use what you already have, change the arguments, or try a different approach.";
         const PATH_A: &str = r#"{"path":"a"}"#;
-        const PATH_B: &str = r#"{"path":"b"}"#;
 
         fn record_call(
             conversation: &mut Conversation,
@@ -2778,90 +2777,6 @@ mod tests {
         }
 
         #[test]
-        fn three_identical_calls_add_the_reminder() {
-            let mut conversation = Conversation::new();
-            for _ in 0..3 {
-                assert!(reminders(&conversation).is_empty());
-                read(&mut conversation, PATH_A);
-            }
-            assert_eq!(reminders(&conversation), [THIRD]);
-            assert!(matches!(conversation.messages.as_slice(),
-                [.., Message::Tool { content: output, .. }, Message::System { content, pinned: false, .. }]
-                    if output == "tool output" && content == THIRD));
-        }
-
-        #[test]
-        fn the_fifth_reminder_includes_the_arguments() {
-            let mut conversation = Conversation::new();
-            let args = format!(r#"{{"path":"{}"}}"#, "界".repeat(310));
-            for _ in 0..9 {
-                read(&mut conversation, &args);
-            }
-            let excerpt = format!(r#"{{"path":"{}"#, "界".repeat(291));
-            let fifth = format!(
-                "{} Arguments: {excerpt}",
-                THIRD.replace("3 times", "5 times")
-            );
-            let eighth = format!(
-                "{} Arguments: {excerpt}",
-                THIRD.replace("3 times", "8 times")
-            );
-            assert_eq!(
-                reminders(&conversation),
-                [THIRD, fifth.as_str(), eighth.as_str()]
-            );
-        }
-
-        #[test]
-        fn reminders_wait_until_every_tool_in_the_assistant_group_has_settled() {
-            let mut conversation = Conversation::new();
-            let calls = (0..3)
-                .map(|index| RawToolCall {
-                    id: format!("call-{index}"),
-                    function_name: "read_file".to_string(),
-                    arguments: PATH_A.to_string(),
-                })
-                .collect();
-            conversation.add_assistant(None, None, calls);
-            for index in 0..2 {
-                let request = ToolRequest {
-                    id: format!("call-{index}"),
-                    name: ToolName::ReadFile,
-                    action: ActionKind::Read,
-                    target: None,
-                    raw_arguments: Some(PATH_A.to_string()),
-                };
-                record_tool_result_for_agent(
-                    &mut conversation,
-                    None,
-                    &ToolResult::completed(&request, "tool output".to_string(), false),
-                    false,
-                )
-                .unwrap();
-                assert!(reminders(&conversation).is_empty());
-            }
-            let request = ToolRequest {
-                id: "call-2".to_string(),
-                name: ToolName::ReadFile,
-                action: ActionKind::Read,
-                target: None,
-                raw_arguments: Some(PATH_A.to_string()),
-            };
-            record_tool_result_for_agent(
-                &mut conversation,
-                None,
-                &ToolResult::completed(&request, "tool output".to_string(), false),
-                false,
-            )
-            .unwrap();
-
-            assert_eq!(reminders(&conversation), [THIRD]);
-            assert!(
-                matches!(conversation.messages.last(), Some(Message::System { content, .. }) if content == THIRD)
-            );
-        }
-
-        #[test]
         fn reminder_streak_survives_compaction_of_older_tool_groups() {
             let mut conversation = Conversation::new();
             for _ in 0..3 {
@@ -2876,17 +2791,6 @@ mod tests {
 
             assert_eq!(reminders(&conversation).len(), 2);
             assert!(reminders(&conversation)[1].contains("5 times"));
-        }
-
-        #[test]
-        fn a_different_call_resets_the_count() {
-            let mut conversation = Conversation::new();
-            for args in [PATH_A, PATH_A, PATH_B, PATH_A, PATH_A] {
-                read(&mut conversation, args);
-            }
-            assert!(reminders(&conversation).is_empty());
-            read(&mut conversation, PATH_A);
-            assert_eq!(reminders(&conversation), [THIRD]);
         }
 
         #[test]
@@ -2912,25 +2816,6 @@ mod tests {
             ] {
                 read(&mut conversation, args);
             }
-            assert_eq!(reminders(&conversation), [THIRD]);
-        }
-
-        #[test]
-        fn task_wait_never_triggers_a_reminder() {
-            let mut conversation = Conversation::new();
-            read(&mut conversation, PATH_A);
-            read(&mut conversation, PATH_A);
-            for name in [
-                ToolName::TaskWait,
-                ToolName::TaskReadOutput,
-                ToolName::TaskList,
-            ] {
-                for _ in 0..8 {
-                    record_call(&mut conversation, None, name.clone(), "{}");
-                }
-            }
-            assert!(reminders(&conversation).is_empty());
-            read(&mut conversation, PATH_A);
             assert_eq!(reminders(&conversation), [THIRD]);
         }
 

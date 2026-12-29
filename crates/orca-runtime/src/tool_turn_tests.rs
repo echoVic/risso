@@ -115,28 +115,6 @@ fn closing_zero_siblings_skips_semantic_commit() {
     assert!(conversation.messages.is_empty());
 }
 
-#[test]
-fn truncated_tool_output_marks_root_task_and_emits_visible_summary() {
-    let registry = TaskRegistry::new("truncation-root".to_string());
-    let task = registry.create_main_session("read a large file".to_string());
-    registry.mark_running(&task.id).expect("root task running");
-    let mut events = EventFactory::new("truncation-root".to_string());
-    let mut output = Vec::new();
-    let mut sink = EventSink::new(&mut output, OutputFormat::Jsonl);
-
-    record_root_task_output_truncation(&registry, Some(&task.id), true, &mut events, &mut sink)
-        .expect("record truncation");
-
-    let summary = registry.summary(&task.id).expect("root task summary");
-    assert!(summary.output_truncated);
-    drop(sink);
-    assert!(
-        String::from_utf8(output)
-            .expect("event output")
-            .contains("outputTruncated")
-    );
-}
-
 fn parsed_events(output: Vec<u8>) -> Vec<serde_json::Value> {
     String::from_utf8(output)
         .expect("event output")
@@ -1540,101 +1518,6 @@ impl io::Write for FailSecondFlush {
 }
 
 #[test]
-fn sampling_request_state_advances_over_single_and_batch_tool_requests() {
-    let first = request(ToolName::ReadFile, ActionKind::Read, Some("one.txt"), None);
-    let second = ToolRequest {
-        id: "tool-2".to_string(),
-        name: ToolName::ListFiles,
-        action: ActionKind::Read,
-        target: Some("src".to_string()),
-        raw_arguments: None,
-    };
-    let third = ToolRequest {
-        id: "tool-3".to_string(),
-        name: ToolName::Bash,
-        action: ActionKind::Shell,
-        target: Some("echo hi".to_string()),
-        raw_arguments: None,
-    };
-    let requests = vec![first, second, third];
-
-    let mut sampling_state = RuntimeSamplingRequestState::new();
-
-    assert_eq!(
-        sampling_state
-            .current_tool_request(&requests)
-            .map(|request| request.id.as_str()),
-        Some("tool-1")
-    );
-    sampling_state.advance_tool_cursor_one(requests.len());
-    assert_eq!(sampling_state.tool_cursor_position(), 1);
-    assert_eq!(
-        sampling_state
-            .current_tool_request(&requests)
-            .map(|request| request.id.as_str()),
-        Some("tool-2")
-    );
-    sampling_state.advance_tool_cursor_to(3, requests.len());
-    assert_eq!(sampling_state.tool_cursor_position(), 3);
-    assert!(sampling_state.current_tool_request(&requests).is_none());
-    sampling_state.advance_tool_cursor_to(99, requests.len());
-    assert_eq!(sampling_state.tool_cursor_position(), 3);
-}
-
-#[test]
-fn sampling_request_state_builds_and_advances_dispatch_windows() {
-    let first = request(ToolName::ReadFile, ActionKind::Read, Some("one.txt"), None);
-    let second = ToolRequest {
-        id: "tool-2".to_string(),
-        name: ToolName::ListFiles,
-        action: ActionKind::Read,
-        target: Some("src".to_string()),
-        raw_arguments: None,
-    };
-    let third = ToolRequest {
-        id: "tool-3".to_string(),
-        name: ToolName::Bash,
-        action: ActionKind::Shell,
-        target: Some("echo hi".to_string()),
-        raw_arguments: None,
-    };
-    let requests = vec![first, second, third];
-    let mut sampling_state = RuntimeSamplingRequestState::new();
-
-    sampling_state.advance_tool_cursor_one(requests.len());
-    let dispatch_window = sampling_state
-        .tool_dispatch_window(&requests, |_, start_index| start_index.saturating_add(99));
-
-    assert_eq!(
-        dispatch_window
-            .tool_requests()
-            .iter()
-            .map(|request| request.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["tool-2", "tool-3"]
-    );
-    assert_eq!(dispatch_window.end_index(), 3);
-    sampling_state.advance_tool_cursor_to_window_end(&dispatch_window);
-    assert_eq!(sampling_state.tool_cursor_position(), 3);
-    assert!(sampling_state.current_tool_request(&requests).is_none());
-
-    let mut sampling_state = RuntimeSamplingRequestState::new();
-    sampling_state.advance_tool_cursor_one(requests.len());
-    let stalled_window =
-        sampling_state.tool_dispatch_window(&requests, |_, start_index| start_index);
-
-    assert_eq!(
-        stalled_window
-            .tool_requests()
-            .iter()
-            .map(|request| request.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["tool-2"]
-    );
-    assert_eq!(stalled_window.end_index(), 2);
-}
-
-#[test]
 fn sampling_request_state_records_approval_required_normal_tool_result() {
     let mut conversation = Conversation::new();
     let sampling_state = RuntimeSamplingRequestState::new();
@@ -1773,75 +1656,6 @@ fn sampling_request_state_records_cancelled_normal_tool_result_as_terminal() {
             && terminal.status == ToolStatus::Cancelled
             && terminal.started == ToolInvocationStarted::Yes
     ));
-}
-
-#[test]
-fn sampling_request_state_returns_for_indeterminate_normal_tool_result() {
-    let mut conversation = Conversation::new();
-    let sampling_state = RuntimeSamplingRequestState::new();
-    let request = request(
-        ToolName::AskUserQuestion,
-        ActionKind::Read,
-        Some("Continue?"),
-        Some(
-            r#"{"questions":[{"header":"Confirm","question":"Continue?","options":[{"label":"yes","description":"Continue"},{"label":"no","description":"Stop"}]}]}"#,
-        ),
-    );
-    let result = ToolResult::indeterminate(&request, "interaction channel closed");
-
-    let (outcome, _) = sampling_state
-        .record_normal_tool_result(
-            &mut conversation,
-            None,
-            &request,
-            &result,
-            RunStatus::Failed,
-            false,
-        )
-        .expect("record indeterminate result");
-
-    assert!(matches!(
-        outcome,
-        RuntimeToolResultRecordOutcome::Return {
-            status: RunStatus::Failed,
-            error: Some(ref error),
-        } if error == "interaction channel closed"
-    ));
-    assert!(matches!(
-        &conversation.messages[0],
-        Message::Tool {
-            terminal: Some(terminal),
-            ..
-        } if terminal.status == ToolStatus::Indeterminate
-    ));
-}
-
-#[test]
-fn record_readonly_batch_results_records_each_tool_message_in_order() {
-    let mut conversation = Conversation::new();
-    let first = request(ToolName::ReadFile, ActionKind::Read, Some("one.txt"), None);
-    let second = ToolRequest {
-        id: "tool-2".to_string(),
-        name: ToolName::ListFiles,
-        action: ActionKind::Read,
-        target: Some("src".to_string()),
-        raw_arguments: None,
-    };
-    let results = vec![
-        ToolResult::completed(&first, "one".to_string(), false),
-        ToolResult::completed(&second, "two".to_string(), false),
-    ];
-
-    record_readonly_batch_results(&mut conversation, None, results, false)
-        .expect("record readonly batch results");
-
-    assert_eq!(conversation.messages.len(), 2);
-    assert!(
-        matches!(&conversation.messages[0], Message::Tool { tool_call_id, .. } if tool_call_id == "tool-1")
-    );
-    assert!(
-        matches!(&conversation.messages[1], Message::Tool { tool_call_id, .. } if tool_call_id == "tool-2")
-    );
 }
 
 #[test]

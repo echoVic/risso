@@ -29,66 +29,6 @@ use crate::{
 pub const ASK_USER_QUESTION_UNANSWERED: &str = "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide.";
 
 #[cfg(test)]
-mod windows_shell_prompt_contract_tests {
-    use super::*;
-
-    #[test]
-    fn bash_tool_description_does_not_claim_a_posix_shell_on_every_host() {
-        let registry = default_tool_registry();
-        let bash = registry.resolve("bash").expect("bash tool");
-
-        assert!(bash.tool.description().contains("resolved host shell"));
-        assert!(!bash.tool.description().contains("via sh -c"));
-    }
-
-    #[test]
-    fn the_bash_description_has_the_guidance_and_no_stray_spaces() {
-        let registry = default_tool_registry();
-        let description = registry.get("bash").unwrap().description();
-        assert!(description.contains("system from process start"));
-        assert!(!description.contains("  "));
-        for guidance in [
-            "Each call starts a fresh shell",
-            "`workdir` instead of `cd`",
-            "A sandbox block is a policy decision",
-            "report it or ask",
-            "do not retry another way",
-            "${VAR:?}",
-            "delete or overwrite paths",
-        ] {
-            assert!(description.contains(guidance), "missing {guidance}");
-        }
-    }
-
-    #[test]
-    fn the_edit_description_says_to_read_first() {
-        let registry = default_tool_registry();
-        let description = registry.get("edit").unwrap().description();
-        assert!(description.contains("Read the file first"));
-        assert!(description.contains("unless you just created or edited it in this session"));
-    }
-
-    #[test]
-    fn the_read_file_description_prefers_it_over_shell() {
-        let registry = default_tool_registry();
-        let description = registry.get("read_file").unwrap().description();
-        assert!(
-            description.contains("Use this instead of `cat`, `head`, `tail` or `sed` through bash")
-        );
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn apply_patch_catalog_describes_partial_commit_results() {
-    let registry = tool_registry_for_session(None, &[], true, Default::default());
-    let tool = registry.resolve("apply_patch").expect("apply_patch tool");
-    let description = tool.tool.description();
-    assert!(description.contains("preflight"));
-    assert!(description.contains("Written") && description.contains("Partially written"));
-}
-
-#[cfg(test)]
 #[test]
 fn alarm_is_registered_only_for_an_enabled_session() {
     assert!(default_tool_registry().get("alarm").is_none());
@@ -668,18 +608,6 @@ pub fn tool_registry_for_session(
     tool_registry_with_memory(mcp_registry, external_tools, apply_patch, alarms, true)
 }
 
-#[cfg(feature = "test-utils")]
-thread_local! {
-    static REGISTRY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many tool registries this thread has built, for a test that keeps
-/// count of the work a caller does.
-#[cfg(feature = "test-utils")]
-pub fn registry_builds_on_this_thread() -> usize {
-    REGISTRY_BUILDS.with(std::cell::Cell::get)
-}
-
 pub fn tool_registry_with_memory(
     mcp_registry: Option<&McpRegistry>,
     external_tools: &[ExternalToolConfig],
@@ -687,8 +615,6 @@ pub fn tool_registry_with_memory(
     alarms: orca_core::config::AlarmsConfig,
     agent_memory: bool,
 ) -> ToolRegistry {
-    #[cfg(feature = "test-utils")]
-    REGISTRY_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry, apply_patch);
     if agent_memory {

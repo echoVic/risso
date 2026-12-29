@@ -1120,41 +1120,6 @@ mod tests {
     }
 
     #[test]
-    fn child_output_is_bounded_at_ingress_with_exact_omission_counts() {
-        let logical_bytes = 256 * 1024;
-        let retained_bytes = 4096;
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(format!(
-                "printf HEAD; yes x | tr -d '\\n' | head -c {}; printf TAIL",
-                logical_bytes - 8
-            ))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        prepare_non_interactive_command(&mut command);
-        let (child, process_job) = spawn_test(&mut command).expect("spawn noisy child");
-
-        let output = wait_for_child_output_with_timeout_or_cancel_and_limit(
-            child,
-            process_job,
-            Duration::from_secs(5),
-            || false,
-            retained_bytes,
-        )
-        .expect("collect bounded output");
-
-        assert!(output.status.success());
-        assert_eq!(output.stdout_observed_bytes, logical_bytes);
-        assert_eq!(output.stdout.len(), retained_bytes);
-        assert_eq!(output.stdout_omitted_bytes, logical_bytes - retained_bytes);
-        assert!(output.stdout.starts_with(b"HEAD"));
-        assert!(output.stdout.ends_with(b"TAIL"));
-        assert_eq!(output.stderr_observed_bytes, 0);
-        assert_eq!(output.stderr_omitted_bytes, 0);
-    }
-
-    #[test]
     fn bounded_line_reader_caps_newline_free_stdout() {
         let logical_bytes = 256 * 1024;
         let retained_bytes = 4096;

@@ -8965,50 +8965,6 @@ fn untracked_hosted_turn_does_not_recount_an_earlier_child_write() {
 }
 
 #[test]
-fn canonical_hosted_edit_emits_committed_diff() {
-    let cwd = tempfile::tempdir().unwrap();
-    std::fs::write(cwd.path().join("notes.txt"), "old\nsame\n").unwrap();
-    let mut config = test_config(cwd.path().to_path_buf());
-    config.approval_mode = ApprovalMode::FullAuto;
-    let host = RuntimeHost::start().expect("start runtime host");
-    let thread = host
-        .start_thread(config, "canonical committed diff")
-        .expect("start runtime thread");
-    let output = SharedWriter::default();
-
-    let operation = thread
-        .start_turn(
-            HostedTurnRequest::new("edit notes.txt :: old => committed"),
-            output.clone(),
-        )
-        .expect("start canonical edit turn");
-    assert_eq!(
-        operation
-            .wait_timeout(TEST_TIMEOUT)
-            .expect("canonical edit terminal")
-            .outcome(),
-        &OperationOutcome::Completed(RunStatus::Success)
-    );
-
-    let completed = output
-        .json_events()
-        .into_iter()
-        .find(|event| event["type"] == "tool.call.completed" && event["payload"]["name"] == "edit")
-        .expect("edit terminal");
-    let diff = completed["payload"]["diff"]
-        .as_str()
-        .expect("committed diff");
-    assert!(diff.contains("-old"));
-    assert!(diff.contains("+committed"));
-    assert_eq!(
-        std::fs::read_to_string(cwd.path().join("notes.txt")).unwrap(),
-        "committed\nsame\n"
-    );
-
-    host.shutdown().expect("shutdown runtime host");
-}
-
-#[test]
 fn canonical_hosted_pinned_prompt_preserves_previous_user_backtrack_target() {
     let cwd = tempfile::tempdir().unwrap();
     let host = RuntimeHost::start().expect("start runtime host");

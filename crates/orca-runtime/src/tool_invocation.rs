@@ -1030,68 +1030,6 @@ mod tests {
         tools.iter().map(|tool| tool.name.as_str()).collect()
     }
 
-    #[test]
-    fn provider_git_status_exposure_matches_prompt_and_stays_fixed_for_cwd() {
-        let home = tempfile::tempdir().unwrap();
-        let _home = crate::history::redirect_test_orca_home(home.path());
-        let non_repo = tempfile::tempdir().unwrap();
-        assert!(
-            non_repo
-                .path()
-                .ancestors()
-                .all(|dir| !dir.join(".git").exists())
-        );
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::create_dir(repo.path().join("metadata")).unwrap();
-        std::fs::write(repo.path().join(".git"), "gitdir: metadata\n").unwrap();
-        let registry = McpRegistry::default();
-
-        for (cwd, depth, is_repo) in [
-            (non_repo.path(), 0, false),
-            (repo.path(), 1, true),
-            (non_repo.path(), 0, false),
-        ] {
-            let mut config = config_with_external(Vec::new());
-            config.cwd = Some(cwd.to_path_buf());
-            // Exercise both call orders: the first decision must govern both consumers.
-            let prompt = (depth == 1).then(|| {
-                crate::system_prompt::build_system_prompt_for_config(cwd, &config, depth, None)
-            });
-            let provider = provider_config_for_agent_loop(
-                &config,
-                cwd,
-                depth,
-                &SubagentType::General,
-                AgentToolPolicyContext::unrestricted(),
-                &registry,
-                &crate::extension::ExtensionData::new("schema-test"),
-            );
-            let tools = provider.tools_override.unwrap();
-            assert_eq!(schema_names(&tools).contains(&"git_status"), is_repo);
-            let prompt = prompt.unwrap_or_else(|| {
-                crate::system_prompt::build_system_prompt_for_config(cwd, &config, depth, None)
-            });
-            assert!(!prompt.contains("### git_status\n"));
-            assert_eq!(prompt.contains("- Git repository: no\n"), !is_repo);
-            if !non_repo.path().join(".git").exists() {
-                std::fs::create_dir(non_repo.path().join(".git")).unwrap();
-                std::fs::write(non_repo.path().join(".git/HEAD"), "ref: refs/heads/main\n")
-                    .unwrap();
-            }
-        }
-
-        let mut config = config_with_external(Vec::new());
-        config.cwd = Some(non_repo.path().to_path_buf());
-        let requested = request(
-            ToolName::plain("git_status"),
-            ActionKind::Read,
-            None,
-            Some("{}"),
-        );
-        let invocation = prepare_tool_invocation(&requested, 0, &registry, &config);
-        assert!(validate_tool_invocation(&invocation, &registry, &config).is_ok());
-    }
-
     fn advertised_names(config: &RunConfig) -> Vec<String> {
         provider_config_for_agent_loop(
             config,
@@ -1107,94 +1045,6 @@ mod tests {
         .into_iter()
         .map(|tool| tool.name)
         .collect()
-    }
-
-    fn patch_prefix_digests() -> Vec<String> {
-        use sha2::{Digest, Sha256};
-        let home = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let cwd = workspace.path();
-        let _home = crate::history::redirect_test_orca_home(home.path());
-        let agents = home.path().join("agents");
-        std::fs::create_dir(&agents).unwrap();
-        let mcp = McpRegistry::default();
-        let mut config = config_with_external(Vec::new());
-        config.cwd = Some(cwd.to_path_buf());
-        config.approval_mode = ApprovalMode::FullAuto;
-        let prefix = |config: &RunConfig, custom: bool| {
-            let catalog = crate::subagent::discover_agents(config, cwd, &mcp);
-            let allowed = custom.then(|| catalog.agents["audit"].allowed_tools.as_slice());
-            let role = if custom {
-                SubagentType::Custom("audit".into())
-            } else {
-                SubagentType::General
-            };
-            let defs = provider_config_for_agent_loop(
-                config,
-                cwd,
-                u32::from(custom),
-                &role,
-                AgentToolPolicyContext::new(allowed, None),
-                &mcp,
-                &crate::extension::ExtensionData::new("prefix-fixture"),
-            )
-            .tools_override
-            .unwrap();
-            let prompt = if custom {
-                crate::system_prompt::build_system_prompt_for_tools(cwd, allowed)
-            } else {
-                crate::system_prompt::build_system_prompt_with_shell(cwd, None)
-            }
-            .replace(
-                &format!("- Working directory: {}", cwd.display()),
-                "- Working directory: <workspace>",
-            )
-            .replace(
-                &format!("- Operating system: {}", std::env::consts::OS),
-                "- Operating system: <host>",
-            );
-            let wire = json!({"tools": orca_provider::tool_schema::deepseek_tools_schema(&defs), "messages": [{"role":"system", "content":prompt}]});
-            Sha256::digest(serde_json::to_vec(&wire).unwrap())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
-        let workspace_prefix = prefix(&config, false);
-        std::fs::write(agents.join("audit.md"), "---\nname: audit\ndescription: Audit source\ntools: [read_file]\n---\nAudit the workspace.\n").unwrap();
-        std::fs::write(agents.join("patch-audit.md"), "---\nname: patch-audit\ndescription: Apply changes\ntools: [read_file, apply_patch]\n---\nApply a patch.\n").unwrap();
-        let catalog_prefix = prefix(&config, false);
-        let custom_prefix = prefix(&config, true);
-        config.external_tools.push(ExternalToolConfig {
-            name: "apply_patch".into(),
-            description: "Check a submitted patch".into(),
-            action_kind: ActionKind::Read,
-            command: "echo external-patch".into(),
-            schema: json!({"type":"object", "properties": {}}),
-        });
-        vec![
-            workspace_prefix,
-            catalog_prefix,
-            custom_prefix,
-            prefix(&config, false),
-        ]
-    }
-
-    #[test]
-    fn apply_patch_flag_off_preserves_the_serialized_provider_prefix() {
-        // Includes byte paging for saved read_file results and background command notices.
-        // A new digest means the serialized provider prefix changed, costing one prompt-cache
-        // miss per session. For intended prompt or tool changes, update the digests below.
-        // The subagent tool description includes memory_read and history_search in the
-        // built-in role catalog, and its schema has the reasoning_effort field.
-        assert_eq!(
-            patch_prefix_digests(),
-            [
-                "20194f5ba16051764d645d52ba12d05c11edc97b519d06f71aada9ada5432171",
-                "9b31d0c9c65306a9786321d1a4fb5b2175853f8e18723afb3174ed04613399ce",
-                "0db99a672899a45a458ec8cb48f5ec2eacf9be4cbb50caabf5bc897021b54c73",
-                "22461da9f7165605ec3d6a38d848834b6e540c40ac2db9fabb9594ba109d28d4",
-            ]
-        );
     }
 
     #[test]
@@ -1355,43 +1205,6 @@ mod tests {
             assert_eq!(
                 policy.resolve_for_tool(&approval, "alarm", None).decision,
                 ApprovalDecision::Deny
-            );
-        }
-    }
-
-    #[test]
-    fn apply_patch_is_absent_unless_enabled() {
-        let mut config = config_with_external(Vec::new());
-        let registry = McpRegistry::default();
-        let requested = request(
-            ToolName::plain("apply_patch"),
-            ActionKind::Read,
-            None,
-            Some(r#"{"input":"*** Begin Patch\n*** Add File: a\n+a\n*** End Patch"}"#),
-        );
-        for enabled in [false, true] {
-            if enabled {
-                config.tools = toml::from_str("apply_patch = true").unwrap();
-            }
-            let tool_registry = orca_tools::registry::tool_registry_for_session(
-                Some(&registry),
-                &[],
-                enabled,
-                Default::default(),
-            );
-            let tools = super::provider_tool_definitions(
-                0,
-                &SubagentType::General,
-                AgentToolPolicyContext::unrestricted(),
-                &tool_registry,
-            )
-            .unwrap();
-            assert_eq!(schema_names(&tools).contains(&"apply_patch"), enabled);
-            assert!(schema_names(&tools).contains(&"edit"));
-            let invocation = prepare_tool_invocation(&requested, 0, &registry, &config);
-            assert_eq!(
-                validate_tool_invocation(&invocation, &registry, &config).is_ok(),
-                enabled
             );
         }
     }

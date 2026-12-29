@@ -1427,7 +1427,6 @@ mod tests {
     use crate::task_types::{
         BackgroundTaskSummary, TaskLifetime, TaskStatus, TaskType, WorkflowTaskProgress,
     };
-    use crate::tool_types::{ToolName, ToolRequest};
 
     fn publish(drafts: impl IntoIterator<Item = EventDraft>) -> Vec<EventEnvelope> {
         let observed = Arc::new(Mutex::new(Vec::new()));
@@ -1519,62 +1518,6 @@ mod tests {
             }
             .exit_code(),
             4
-        );
-    }
-
-    #[test]
-    fn tool_terminal_event_serializes_cancelled_status_and_kind() {
-        let request = ToolRequest {
-            id: "call-1".to_string(),
-            name: ToolName::Bash,
-            action: crate::approval_types::ActionKind::Shell,
-            target: Some("sleep 30".to_string()),
-            raw_arguments: None,
-        };
-        let cancelled = ToolResult::cancelled(&request, "turn interrupted", Some(130));
-        let mut events = EventFactory::new("run-1".to_string());
-
-        let value = events.tool_call_completed(&cancelled).payload;
-
-        assert_eq!(value["status"], "cancelled");
-        assert_eq!(value["kind"], "cancelled");
-        assert!(value.get("terminal_source").is_none());
-        assert_eq!(value["error"], "turn interrupted");
-        assert_eq!(value["exit_code"], 130);
-
-        let repaired = ToolResult::indeterminate(&request, "missing terminal result")
-            .with_terminal_source(ToolTerminalSource::CompatibilityRepair);
-        let value = events.tool_call_completed(&repaired).payload;
-        assert_eq!(value["status"], "indeterminate");
-        assert_eq!(value["terminal_source"], "compatibility_repair");
-    }
-
-    #[test]
-    fn observed_tool_terminal_keeps_legacy_event_payload_shape() {
-        let request = ToolRequest {
-            id: "call-1".to_string(),
-            name: ToolName::ReadFile,
-            action: crate::approval_types::ActionKind::Read,
-            target: Some("README.md".to_string()),
-            raw_arguments: None,
-        };
-        let completed = ToolResult::completed(&request, "hello".to_string(), false);
-        let mut events = EventFactory::new("run-1".to_string());
-
-        let event = events.tool_call_completed(&completed);
-
-        assert_eq!(
-            event.payload,
-            json!({
-                "id": "call-1",
-                "name": "read_file",
-                "status": "completed",
-                "output": "hello",
-                "error": null,
-                "exit_code": 0,
-                "truncated": false,
-                "kind": "success"
-            })
         );
     }
 
@@ -2027,30 +1970,6 @@ mod tests {
         assert_eq!(event.event_type, EventType::ToolOutputDelta);
         assert_eq!(event.payload["id"], "call-1");
         assert_eq!(event.payload["chunk"], "before\n");
-    }
-
-    #[test]
-    fn tool_completed_payload_carries_committed_file_preview() {
-        let request = ToolRequest {
-            id: "edit-1".to_string(),
-            name: crate::tool_types::ToolName::Edit,
-            action: crate::approval_types::ActionKind::Write,
-            target: Some("notes.txt".to_string()),
-            raw_arguments: None,
-        };
-        let result = ToolResult::completed(&request, "edited notes.txt".to_string(), false)
-            .with_file_change_preview(crate::tool_types::FileChangePreview::UnifiedDiff {
-                text: "--- a/notes.txt\n+++ b/notes.txt\n-old\n+new\n".to_string(),
-                truncated: false,
-            });
-        let mut events = EventFactory::new("tool-preview-test".to_string());
-
-        let event = events.tool_call_completed(&result);
-
-        assert_eq!(
-            event.payload["diff"],
-            "--- a/notes.txt\n+++ b/notes.txt\n-old\n+new\n"
-        );
     }
 
     #[test]

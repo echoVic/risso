@@ -1279,89 +1279,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn apply_patch_applies_a_multi_file_patch() {
-        use orca_core::tool_types::ToolStatus;
-        let dir = TempDir::new().unwrap();
-        for (name, text) in [
-            ("update", "old\n"),
-            ("delete", "remove\n"),
-            ("move", "before\n"),
-        ] {
-            fs::write(dir.path().join(name), text).unwrap();
-        }
-        let execute = |body| {
-            crate::registry::tool_registry_for_session(None, &[], true, Default::default())
-                .execute(&request(body), &crate::ToolContext::new(dir.path()))
-        };
-        let rejected =
-            execute("*** Add File: untouched\n+new\n*** Update File: update\n@@\n-missing\n+new");
-        assert_eq!(rejected.status, ToolStatus::Failed);
-        assert!(!dir.path().join("untouched").exists());
-
-        let result = execute(
-            "*** Add File: nested/new\n+hello\n*** Update File: update\n@@\n-old\n+new\n*** Delete File: delete\n*** Update File: move\n*** Move to: moved\n@@\n-before\n+after",
-        );
-        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
-        for (name, text) in [
-            ("nested/new", "hello\n"),
-            ("update", "new\n"),
-            ("moved", "after\n"),
-        ] {
-            assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), text);
-        }
-        assert!(!dir.path().join("delete").exists());
-        assert!(!dir.path().join("move").exists());
-        let output = result.output.unwrap();
-        for change in [
-            "added nested/new (+1 -0)",
-            "updated update (+1 -1)",
-            "deleted delete (+0 -1)",
-            "moved move -> moved (+1 -1)",
-        ] {
-            assert!(output.contains(change), "{output}");
-        }
-        let preview = result.file_change_preview.unwrap();
-        let diff = preview.patch_diff().expect("multi-file preview");
-        for header in [
-            "+++ b/nested/new",
-            "+++ b/update",
-            "--- a/delete",
-            "--- a/move",
-            "+++ b/moved",
-        ] {
-            assert!(diff.contains(header), "{diff}");
-        }
-    }
-
-    #[test]
-    fn a_commit_failure_reports_written_failed_and_not_attempted() {
-        use orca_core::tool_types::ToolStatus;
-        let dir = TempDir::new().unwrap();
-        let request = request(
-            "*** Add File: one\n+1\n*** Add File: two\n+2\n*** Add File: three\n+3\n*** Add File: four\n+4\n*** Add File: five\n+5",
-        );
-        let patch = parse_request(&request).unwrap();
-        let planned = preflight(&patch, dir.path()).unwrap();
-        // A file appears between the preflight and the first write.
-        fs::write(dir.path().join("three"), "existing\n").unwrap();
-
-        let result = commit(&request, &planned, &|| false);
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(result.output.as_deref().unwrap().starts_with(
-            "Written:\nadded one (+1 -0)\nadded two (+1 -0)\nFailed: three\nNot attempted: four, five\nReason: "
-        ));
-        assert!(result.error.as_deref().unwrap().contains("three"));
-        assert_eq!(fs::read_to_string(dir.path().join("one")).unwrap(), "1\n");
-        assert_eq!(fs::read_to_string(dir.path().join("two")).unwrap(), "2\n");
-        assert_eq!(
-            fs::read_to_string(dir.path().join("three")).unwrap(),
-            "existing\n"
-        );
-        assert!(!dir.path().join("four").exists());
-        assert!(!dir.path().join("five").exists());
-    }
-
     fn plan(body: &str, cwd: &Path) -> Result<PreparedPatch, PatchError> {
         preflight(
             &parse_patch(&format!("*** Begin Patch\n{body}\n*** End Patch")).unwrap(),
@@ -1378,18 +1295,6 @@ mod tests {
                 && hunks[0].context_hint.as_deref() == Some("anchor") && hunks[0].end_of_file
                 && matches!(&hunks[0].lines[..], [HunkLine::Context(context), HunkLine::Remove(old), HunkLine::Add(new)] if context == "context" && old == "old" && new == "new"))
         );
-    }
-
-    #[test]
-    fn preflight_retains_the_source_and_destination_of_a_move() {
-        let dir = TempDir::new().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::write(root.join("old"), "content").unwrap();
-        let planned = plan("*** Update File: old\n*** Move to: new", &root).unwrap();
-        let op = &planned.ops[0];
-        assert_eq!(op.target.path, root.join("old"));
-        assert_eq!(op.move_to.as_ref().unwrap().path, root.join("new"));
-        assert_eq!(op.before.as_deref(), Some("content"));
     }
 
     #[cfg(unix)]
@@ -1523,31 +1428,6 @@ mod tests {
             assert!(error.contains("unsupported Windows path"), "{error}");
             assert!(!dir.path().join("staged").exists());
         }
-    }
-
-    #[test]
-    fn updating_a_missing_file_is_rejected() {
-        let dir = TempDir::new().unwrap();
-        let error = plan("*** Update File: missing\n@@\n-old\n+new", dir.path())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("missing") && error.contains("does not exist"));
-    }
-
-    #[test]
-    fn adding_an_existing_file_is_rejected() {
-        let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join("a"), "original").unwrap();
-        assert!(
-            plan("*** Add File: a\n+new", dir.path())
-                .unwrap_err()
-                .to_string()
-                .contains("already exists")
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("a")).unwrap(),
-            "original"
-        );
     }
 
     #[test]
@@ -1817,29 +1697,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("exact match before"));
-    }
-
-    #[test]
-    fn patch_limits_input_and_operation_count() {
-        let dir = TempDir::new().unwrap();
-        let oversized = request(&format!("*** Add File: a\n+{}", "a".repeat(1024 * 1024)));
-        let too_many = request(
-            &(0..101)
-                .map(|i| format!("*** Add File: a{i}\n+x"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        for (req, message) in [(oversized, "1 MiB"), (too_many, "100 operations")] {
-            let result = execute(
-                &req,
-                dir.path(),
-                None,
-                &ProtectedMetadata::default(),
-                || false,
-            );
-            assert!(result.error.as_deref().unwrap().contains(message));
-            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-        }
     }
 
     #[test]

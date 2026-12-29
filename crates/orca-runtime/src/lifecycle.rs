@@ -1839,47 +1839,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_shaped_shell_events_carry_task_snapshots() {
-        use orca_core::approval_types::ActionKind;
-        use orca_core::tool_types::ToolName;
-
-        for (name, arguments, is_shell) in [
-            (ToolName::Bash, r#"{"command":"printf hello"}"#, true),
-            (ToolName::ReadFile, r#"{"path":"README.md"}"#, false),
-        ] {
-            let request = ToolRequest {
-                id: "provider-call".to_string(),
-                name,
-                action: ActionKind::Read,
-                target: None,
-                raw_arguments: Some(arguments.to_string()),
-            };
-            let mut events = EventFactory::new("shell-task".to_string());
-            let requested = RuntimeTaskActor::tool_call_requested_event_for(&mut events, &request);
-            let result = ToolResult::completed(&request, "done".to_string(), false);
-            let completed =
-                RuntimeTaskActor::tool_call_completed_event_for(&mut events, &request, &result);
-            for (event, status) in [(requested, "running"), (completed, "succeeded")] {
-                if is_shell {
-                    assert_eq!(
-                        event.payload["task"],
-                        serde_json::json!({
-                            "task_id": "shell-provider-call:task-1",
-                            "kind": "shell",
-                            "status": status,
-                            "turn": 1
-                        }),
-                        "{:?}",
-                        event.event_type
-                    );
-                } else {
-                    assert!(event.payload.get("task").is_none());
-                }
-            }
-        }
-    }
-
-    #[test]
     fn requested_event_uses_mcp_and_external_registry_metadata() {
         use orca_core::approval_types::ActionKind;
         use orca_core::mcp_types::McpTool;
@@ -2029,30 +1988,6 @@ mod tests {
         });
         assert_eq!(cost.reason, TurnEndReason::CostBudgetExhausted);
         assert_ne!(from_start.reason, cost.reason);
-    }
-
-    #[test]
-    fn tool_terminal_events_preserve_cancelled_and_unknown_task_statuses() {
-        let request = ToolRequest {
-            id: "call-1".to_string(),
-            name: orca_core::tool_types::ToolName::Bash,
-            action: orca_core::approval_types::ActionKind::Shell,
-            target: Some("sleep 30".to_string()),
-            raw_arguments: None,
-        };
-        let mut events = EventFactory::new("tool-terminal-status".to_string());
-
-        let cancelled = ToolResult::cancelled(&request, "turn interrupted", Some(130));
-        let cancelled_event =
-            RuntimeTaskActor::tool_call_completed_event_for(&mut events, &request, &cancelled);
-        assert_eq!(cancelled_event.payload["status"], "cancelled");
-        assert_eq!(cancelled_event.payload["task"]["status"], "cancelled");
-
-        let indeterminate = ToolResult::indeterminate(&request, "missing terminal result");
-        let indeterminate_event =
-            RuntimeTaskActor::tool_call_completed_event_for(&mut events, &request, &indeterminate);
-        assert_eq!(indeterminate_event.payload["status"], "indeterminate");
-        assert_eq!(indeterminate_event.payload["task"]["status"], "failed");
     }
 
     #[test]

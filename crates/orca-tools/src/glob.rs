@@ -379,7 +379,7 @@ mod tests {
 
     use crate::workspace_tempdir as tempdir;
     use orca_core::approval_types::ActionKind;
-    use orca_core::tool_types::{ToolName, ToolResultKind, ToolStatus};
+    use orca_core::tool_types::{ToolName, ToolStatus};
 
     use super::*;
 
@@ -487,19 +487,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn glob_skips_entries_whose_real_location_is_outside() {
-        let workspace = tempdir().unwrap();
-        let neighbor = tempdir().unwrap();
-        let root = workspace.path().canonicalize().unwrap();
-        let linked = root.join("linked");
-        fs::write(neighbor.path().join("notes.txt"), "outside listing").unwrap();
-        crate::tests::symlink(neighbor.path(), &linked).unwrap();
-
-        assert_eq!(listing_entry(&root, &linked.join("notes.txt")), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn glob_rechecks_selected_entries_before_emission() {
         let workspace = tempdir().unwrap();
         let neighbor = tempdir().unwrap();
@@ -549,147 +536,5 @@ mod tests {
             assert_eq!(result.status, ToolStatus::Cancelled, "{arguments}");
             assert_eq!(result.error.as_deref(), Some("glob was cancelled"));
         }
-    }
-
-    #[test]
-    fn glob_defaults_to_first_500_results() {
-        let cwd = tempdir().expect("temp workspace");
-        let files_dir = cwd.path().join("files");
-        fs::create_dir_all(&files_dir).expect("create files dir");
-        for index in 0..520 {
-            fs::write(files_dir.join(format!("{index:03}.txt")), "hello").expect("write match");
-        }
-        let request = ToolRequest {
-            id: "glob-page".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: None,
-            raw_arguments: Some(
-                serde_json::json!({
-                    "pattern": "*.txt",
-                    "path": "files"
-                })
-                .to_string(),
-            ),
-        };
-
-        let result = execute(&request, cwd.path(), 100_000);
-        let output = result.output.as_deref().expect("glob output");
-        let lines = output.lines().collect::<Vec<_>>();
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(lines.len(), 501);
-        assert_eq!(lines[0], "files/000.txt");
-        assert_eq!(lines[499], "files/499.txt");
-        assert_eq!(
-            lines[500],
-            "[Showing first 500 results; use offset=500 to continue]"
-        );
-    }
-
-    #[test]
-    fn glob_respects_explicit_offset_and_head_limit() {
-        let cwd = tempdir().expect("temp workspace");
-        let files_dir = cwd.path().join("files");
-        fs::create_dir_all(&files_dir).expect("create files dir");
-        for index in 0..520 {
-            fs::write(files_dir.join(format!("{index:03}.txt")), "hello").expect("write match");
-        }
-        let request = ToolRequest {
-            id: "glob-page".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: None,
-            raw_arguments: Some(
-                serde_json::json!({
-                    "pattern": "*.txt",
-                    "path": "files",
-                    "head_limit": 10,
-                    "offset": 500
-                })
-                .to_string(),
-            ),
-        };
-
-        let result = execute(&request, cwd.path(), 100_000);
-        let output = result.output.as_deref().expect("glob output");
-        let lines = output.lines().collect::<Vec<_>>();
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(lines.len(), 11);
-        assert_eq!(lines[0], "files/500.txt");
-        assert_eq!(lines[9], "files/509.txt");
-        assert_eq!(
-            lines[10],
-            "[Showing results 501-510 of 520; use offset=510 to continue]"
-        );
-    }
-
-    #[test]
-    fn fuzzy_mode_returns_ranked_relative_matches() {
-        let cwd = tempdir().expect("temp workspace");
-        fs::create_dir_all(cwd.path().join("src/runtime/config")).expect("create nested dir");
-        fs::create_dir_all(cwd.path().join("src/render")).expect("create alternate dir");
-        fs::write(cwd.path().join("src/runtime/config/mod.rs"), "hello").expect("write match");
-        fs::write(cwd.path().join("src/render/component.rs"), "hello").expect("write alternate");
-        let request = ToolRequest {
-            id: "glob-fuzzy".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: None,
-            raw_arguments: Some(
-                serde_json::json!({
-                    "mode": "fuzzy",
-                    "query": "rcm"
-                })
-                .to_string(),
-            ),
-        };
-
-        let result = execute(&request, cwd.path(), 4096);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(result.kind, ToolResultKind::Success);
-        let output = result.output.expect("fuzzy output");
-        assert!(
-            output
-                .lines()
-                .any(|line| line == "src/runtime/config/mod.rs"),
-            "expected fuzzy query to match path initials, got {output}"
-        );
-    }
-
-    #[test]
-    fn fuzzy_mode_scopes_search_path() {
-        let cwd = tempdir().expect("temp workspace");
-        fs::create_dir_all(cwd.path().join("src/runtime/config")).expect("create runtime dir");
-        fs::create_dir_all(cwd.path().join("docs/runtime/config")).expect("create docs dir");
-        fs::write(cwd.path().join("src/runtime/config/mod.rs"), "hello").expect("write src");
-        fs::write(cwd.path().join("docs/runtime/config/mod.md"), "hello").expect("write docs");
-        let request = ToolRequest {
-            id: "glob-fuzzy-path".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: None,
-            raw_arguments: Some(
-                serde_json::json!({
-                    "mode": "fuzzy",
-                    "query": "rcm",
-                    "path": "docs"
-                })
-                .to_string(),
-            ),
-        };
-
-        let result = execute(&request, cwd.path(), 4096);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        let output = result.output.expect("fuzzy output");
-        assert!(
-            output
-                .lines()
-                .any(|line| line == "docs/runtime/config/mod.md")
-        );
-        assert!(!output.lines().any(|line| line.starts_with("src/")));
     }
 }

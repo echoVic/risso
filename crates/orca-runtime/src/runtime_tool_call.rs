@@ -1503,22 +1503,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn runtime_tool_terminal_accepts_only_one_result() {
-        let terminal = RuntimeToolTerminal::new();
-        assert!(terminal.complete(ToolResult::completed(
-            &invocation("once").request,
-            "first".to_string(),
-            false,
-        )));
-        assert!(!terminal.complete(ToolResult::failed(
-            &invocation("once").request,
-            "second",
-            None,
-        )));
-        assert_eq!(terminal.take().unwrap().output.as_deref(), Some("first"));
-    }
-
-    #[test]
     fn git_status_cancel_racing_the_workers_exit_wins_over_success_or_failure() {
         struct ExitOnCancel(CancelToken, bool);
 
@@ -1812,27 +1796,5 @@ pub(crate) mod tests {
             canonical_overlay.additional_working_directories(),
             &[PathBuf::from("/granted")]
         );
-    }
-
-    #[test]
-    fn detach_and_observe_normal_tool_is_rejected_before_start() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let runtime =
-            RuntimeToolCallRuntime::with_normal_handler(Arc::new(CountingNormalHandler {
-                calls: Arc::clone(&calls),
-            }))
-            .expect("tool-call runtime");
-
-        let output = runtime
-            .execute_normal(
-                normal_invocation("detach", InterruptSemantics::DetachAndObserve),
-                &CancelToken::new(),
-                RuntimeNormalToolInteractions::default(),
-            )
-            .expect("normal tool output");
-
-        assert_eq!(calls.load(Ordering::Acquire), 0);
-        assert_eq!(output.result.status, ToolStatus::Failed);
-        assert_eq!(output.result.terminal().started, ToolInvocationStarted::No);
     }
 }

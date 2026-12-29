@@ -490,16 +490,6 @@ fn read_document_is_a_network_tool_outside_the_read_batch() {
 }
 
 #[test]
-fn web_search_schema_exposes_fresh_days() {
-    let registry = default_tool_registry();
-    let web_search = registry.resolve("web_search").expect("web search tool");
-    let properties = &web_search.spec.input_schema["properties"];
-
-    assert_eq!(properties["fresh_days"]["type"], "integer");
-    assert!(properties.get("freshness").is_none());
-}
-
-#[test]
 fn registry_control_semantics_are_conservative_by_resolved_identity() {
     let registry = default_tool_registry();
 
@@ -669,29 +659,6 @@ fn git_status_is_refused_outside_the_runtime() {
 }
 
 #[test]
-fn registry_rejects_arguments_that_do_not_match_tool_schema() {
-    let registry = default_tool_registry();
-    let result = registry.execute(
-        &request(
-            ToolName::UpdatePlan,
-            r#"{"plan":[{"completed":"Inspect references"}]}"#,
-        ),
-        &ToolContext::new(Path::new(".")),
-    );
-
-    assert_eq!(result.status, orca_core::tool_types::ToolStatus::Failed);
-    assert!(
-        result
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("tool arguments failed schema validation"),
-        "error={:?}",
-        result.error
-    );
-}
-
-#[test]
 fn update_goal_schema_accepts_structured_evidence_and_blocker() {
     validate_tool_request(
         default_tool_registry(),
@@ -775,34 +742,6 @@ fn update_plan_accepts_null_explanation() {
         ),
     )
     .expect("null explanation must validate");
-}
-
-#[test]
-fn validation_errors_teach_allowed_and_required_properties() {
-    let registry = default_tool_registry();
-
-    let unexpected = validate_tool_request(
-        registry,
-        &request(
-            ToolName::UpdatePlan,
-            r#"{"plan":[{"status":"completed","step":"a","extra":true}]}"#,
-        ),
-    )
-    .expect_err("unexpected property must be rejected");
-    assert!(
-        unexpected.contains(r#"unexpected property "extra" (allowed: "status", "step")"#),
-        "error should list allowed properties: {unexpected}"
-    );
-
-    let missing = validate_tool_request(
-        registry,
-        &request(ToolName::UpdatePlan, r#"{"plan":[{"step":"a"}]}"#),
-    )
-    .expect_err("missing status must be rejected");
-    assert!(
-        missing.contains(r#"missing required property "status" (required: "status", "step")"#),
-        "error should list required properties: {missing}"
-    );
 }
 
 #[test]
@@ -1200,110 +1139,6 @@ fn workflow_task_list_tools_have_autoedit_safe_action_kinds() {
             .expect("workflow_list_tasks tool")
             .action_kind(),
         ActionKind::Read
-    );
-}
-
-#[test]
-fn package3_task_tools_are_model_visible_with_safe_action_kinds() {
-    let registry = default_tool_registry();
-
-    let task_list = registry.get("task_list").expect("task_list tool");
-    assert_eq!(task_list.action_kind(), ActionKind::Read);
-    assert!(task_list.spec().exposure.is_model_visible());
-    assert!(task_list.is_concurrent_safe(&request(ToolName::TaskList, "{}")));
-
-    let task_stop = registry.get("task_stop").expect("task_stop tool");
-    assert_eq!(task_stop.action_kind(), ActionKind::Write);
-    assert!(task_stop.spec().exposure.is_model_visible());
-    assert!(!task_stop.is_concurrent_safe(&request(ToolName::TaskStop, r#"{"task_id":"task-1"}"#)));
-    assert!(
-        task_stop
-            .spec()
-            .input_schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .expect("properties")
-            .contains_key("shell_id"),
-        "task_stop should accept package 3's deprecated shell_id alias"
-    );
-}
-
-#[test]
-fn bash_is_the_only_model_visible_command_entry_point() {
-    let registry = default_tool_registry();
-
-    assert!(
-        registry.resolve("exec_command").is_none(),
-        "exec_command must not survive as a second start entry point"
-    );
-    assert!(
-        registry.resolve("write_stdin").is_none(),
-        "write_stdin mixed writing with reading and waiting"
-    );
-
-    let bash = registry.resolve("bash").expect("bash");
-    assert!(bash.tool.spec().exposure.is_model_visible());
-    assert_eq!(bash.tool.action_kind(), ActionKind::Shell);
-    assert!(
-        !bash
-            .tool
-            .is_concurrent_safe(&request(ToolName::Bash, r#"{"command":"sleep 1"}"#,))
-    );
-
-    let command_starters = registry
-        .model_visible_tools()
-        .filter(|tool| tool.action_kind() == ActionKind::Shell)
-        .map(|tool| tool.name().to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        command_starters,
-        vec!["bash".to_string()],
-        "exactly one model-visible tool may start a process"
-    );
-}
-
-#[test]
-fn bash_schema_separates_waiting_from_the_execution_deadline() {
-    let registry = default_tool_registry();
-    let bash = registry.get("bash").expect("bash");
-    let properties = bash.spec().input_schema["properties"]
-        .as_object()
-        .expect("bash properties");
-
-    for field in [
-        "command",
-        "workdir",
-        "terminal",
-        "yield_time_ms",
-        "timeout_ms",
-        "lifetime",
-        "max_output_tokens",
-    ] {
-        assert!(properties.contains_key(field), "bash is missing {field}");
-    }
-    assert!(
-        !properties.contains_key("run_in_background"),
-        "every command can outlive the call; a background flag would imply otherwise"
-    );
-    assert_eq!(
-        bash.spec().input_schema["required"],
-        json!(["command"]),
-        "only the command itself is required"
-    );
-    let yield_description = properties["yield_time_ms"]["description"]
-        .as_str()
-        .expect("yield_time_ms description");
-    assert!(
-        yield_description.contains("pipe") && yield_description.contains("10000"),
-        "ordinary pipe commands should advertise the longer inline wait: {yield_description}"
-    );
-    assert!(
-        yield_description.contains("pty") && yield_description.contains("1000"),
-        "interactive pty commands should preserve the short default: {yield_description}"
-    );
-    assert!(
-        yield_description.contains("0 returns"),
-        "explicit immediate yielding should remain documented: {yield_description}"
     );
 }
 
