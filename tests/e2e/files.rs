@@ -1254,6 +1254,8 @@ fn interrupt_git_status(mode: &str) {
         .open(wait)
         .unwrap();
     // Open the reader before git starts so its writer can open immediately.
+    // Do the first non-blocking read only after git.pid appears. Before a
+    // writer opens the FIFO, a read can report EOF even though git is alive.
     // An empty FIFO distinguishes a live writer from EOF across PID namespaces.
     let reader = fs::OpenOptions::new()
         .read(true)
