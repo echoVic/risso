@@ -181,11 +181,7 @@ fn search(
             search_file(file, None, &regex, max_line_bytes, &mut page, stop, true)
         }
         ReadTarget::Workspace(workspace) => {
-            let label = if Path::new(requested).is_absolute() {
-                workspace.path.as_path()
-            } else {
-                workspace.path.strip_prefix(cwd).unwrap_or(&workspace.path)
-            };
+            let label = workspace.path.strip_prefix(cwd).unwrap_or(&workspace.path);
             let search = || match open_directory(&workspace.root, &workspace.canonical) {
                 Ok(directory) if !stop() => {
                     let reads = IgnoreReads::new(stop);
@@ -1921,6 +1917,26 @@ mod tests {
         assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
         let output = result.output.as_deref().expect("grep output");
         assert!(output.contains("a.rs:1:needle in src"), "{output}");
+    }
+
+    #[test]
+    fn absolute_search_roots_report_workspace_relative_paths() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let cwd = workspace.path();
+        let src = cwd.join("src");
+        let file = src.join("lib.rs");
+        fs::create_dir(&src).unwrap();
+        fs::write(&file, "needle\n").unwrap();
+
+        for path in [cwd, src.as_path(), file.as_path()] {
+            let args = serde_json::json!({"pattern": "needle", "path": path});
+            let result = execute(&grep_request(&args.to_string()), cwd, 4096);
+            assert_eq!(
+                result.output.as_deref(),
+                Some("src/lib.rs:1:needle"),
+                "{args}"
+            );
+        }
     }
 
     #[test]
