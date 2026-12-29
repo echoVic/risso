@@ -349,12 +349,11 @@ impl Reply {
             move |request| {
                 let start = *started.get_or_insert(request.received);
                 attempt += 1;
-                let reply = poll(request, attempt);
                 assert!(
-                    reply.is_none() || request.received.duration_since(start) < LIMIT,
+                    request.received.duration_since(start) < LIMIT,
                     "timed out after {LIMIT:?} waiting for {condition} ({attempt} polls)"
                 );
-                reply
+                poll(request, attempt)
             },
             done,
         )

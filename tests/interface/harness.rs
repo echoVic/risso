@@ -151,9 +151,8 @@ fn harness_scripted_model_reports_a_panicking_reply() {
     assert!(!message.contains("thread(s) panicked"), "{message}");
 }
 
-#[test]
-fn harness_request_reads_the_latest_tool_result_and_saved_path() {
-    let request = |messages: Value| Request {
+fn request(messages: Value) -> Request {
+    Request {
         method: "POST".into(),
         path: "/chat/completions".into(),
         headers: Vec::new(),
@@ -161,7 +160,44 @@ fn harness_request_reads_the_latest_tool_result_and_saved_path() {
         multipart: None,
         received: Instant::now(),
         received_unix_ms: 0,
-    };
+    }
+}
+
+#[test]
+fn harness_poll_until_enforces_the_deadline_even_on_the_final_poll() {
+    // Drive the computed replies directly so the two request timestamps can
+    // straddle the exact deadline without spending 30 seconds on a timeout.
+    for (elapsed_ms, finished) in [(29_999, true), (30_000, true), (30_001, false)] {
+        let reply = Reply::poll_until(
+            "completion",
+            move |_, attempt| (attempt == 1 || !finished).then_some(Reply::Drop),
+            Reply::Hold,
+        );
+        let mut observation = request(json!([]));
+        let Reply::FromRequest(first) = reply else {
+            panic!("expected a computed poll");
+        };
+        let (Reply::Drop, Some(Reply::FromRequest(second))) = first(&observation) else {
+            panic!("expected a second poll");
+        };
+        observation.received += Duration::from_millis(elapsed_ms);
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| second(&observation)));
+        if elapsed_ms < 30_000 {
+            assert!(matches!(outcome, Ok((Reply::Hold, None))));
+        } else {
+            let Err(payload) = outcome else {
+                panic!("accepted a poll at {elapsed_ms} ms (finished: {finished})");
+            };
+            assert_eq!(
+                panic_message(payload),
+                "timed out after 30s waiting for completion (2 polls)"
+            );
+        }
+    }
+}
+
+#[test]
+fn harness_request_reads_the_latest_tool_result_and_saved_path() {
     let notice = "preview\n\n[42 bytes omitted. The full result is saved at /a folder/one;two.txt; \
                   read it with read_file using unit=bytes, offset and limit, or search it with grep.]";
     let envelope = json!({"task_id": "task-2", "next_cursor": 8000});
