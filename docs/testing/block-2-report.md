@@ -156,11 +156,11 @@
 
 ## 和别的块共用的行
 
-后面两块翻新时直接引用这些 ID。A 的行列在这里供接手时查，统计只算 B。[清单 B](cases/03-commands-web.md) · [清单 A 草案](../superpowers/plans/2026-12-27-block2-tools/02-files.md)
+后面两块翻新时直接引用这些 ID。A 的行列在这里供接手时查，本篇统计只算 B。文件工具的统计见[清单 A 报告](block-2a-report.md)。[清单 B](cases/03-commands-web.md) · [清单 A](cases/02-files.md)
 
-| 以后哪一块要用 | 清单 B | 接下来清单 A 要管的 |
+| 以后哪一块要用 | 清单 B | 清单 A |
 |---|---|---|
-| 5 权限与安全 | CMD-E-002 的工作区边界、CMD-E-008 的密钥、CMD-E-023 的脱敏、CMD-E-024 的跨会话读取、CMD-I-010 的外部内容标记 | FILE-E-001、FILE-E-002 的工作区边界 |
+| 5 权限与安全 | CMD-E-002 的工作区边界、CMD-E-008 的密钥、CMD-E-023 的脱敏、CMD-E-024 的跨会话读取、CMD-I-010 的外部内容标记 | FILE-E-001、FILE-E-002 的工作区边界，FILE-E-028 的受保护目录 |
 | 6 停止 | CMD-E-006 的进程树、CMD-E-015 的服务生命周期、CMD-E-019 的 Esc 取消 | FILE-E-026（运行时按 Esc）、FILE-U-003 里启动 git 之前就取消的情形 |
 
 CMD-I-010 和 CMD-I-013 只管网页和搜索结果交给模型时的样子。标记 id 的随机性、来源编码、伪造嵌套标记和并行抓取都留给块 5。93 个 `run_script` 测试交给块 4，15 个 `update_plan` 测试交给块 8 的计划面板，2 个 `ask_user_question` 测试交给块 12 的协议回答。
