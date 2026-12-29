@@ -79,7 +79,7 @@ Decision 8 (`RISSO_SHELL`) needs nothing outside the lists: CMD-U-004 keeps the 
 - **Release note**:
   - Under `## Changes`: "- **`glob` skips what `grep` skips.** It no longer lists `.git` or files your ignore rules exclude, and it lists hidden files and folders only when the pattern names them, such as `.github/**` or `**/.env`. Before, a pattern such as `**/*` listed Git's objects and ignored build output, which filled the output limit before the files you were looking for. `*` still matches across folders."
   - Under `## Compatibility`: "- A `glob` that relied on finding hidden or ignored files now returns fewer paths: name the hidden part in the pattern, or read an ignored file by its path." Then the shared line.
-- **Open detail**: grep lists a hidden entry that an ignore rule re-includes (`!.env`); the decision names only the pattern for glob. Default: implement the decision as written (pattern only). If A5's review wants the two tools to agree on `!` rules too, ask the owner first.
+- **Owner decision (2026-12-29)**: glob follows grep on `!` rules. It lists a hidden entry when the pattern names it or an ignore rule explicitly re-includes it (`!.env`). Re-included entries also appear in fuzzy results.
 
 ## 4. FILE-I-011: grep's `head_limit` description (A5)
 
@@ -221,7 +221,6 @@ Decision 8 (`RISSO_SHELL`) needs nothing outside the lists: CMD-U-004 keeps the 
 ## Open items the decisions did not settle
 
 - **FILE-L-001**: `B-l2-three-files` is not run before releases either, and decision 7 adds only K-1 to K-3. The owner chooses: add it to entry 15's command, or drop FILE-L-001 (TURN-L-001's `real-api-e2e.mjs` already has a real model read and change files). The row is unchanged for now.
-- **glob and `!` rules**: see entry 3, "Open detail".
 - **CMD-I-003's sentence**: entry 5 writes a narrower sentence than the decision's wording, because `limit: 0` and negative numbers are not moved to the nearest bound. If the owner wants the general sentence, `limit: 0` must first read one line: a product change with a release note.
 
 ## Appendix: section 5 of `decisions.md` (no decision was asked)

@@ -638,8 +638,11 @@ mod tests {
         // nothing. Measure with TMPDIR outside any git checkout: inside one,
         // the prompt gains git context and the prefix is 159 chars longer.
         // +179 (2026-12-22) for the sentence on `<external-data>` blocks in
-        // safety rule 6 (179 chars); the measured prefix is 30,394 chars.
-        let limit = if cfg!(windows) { 31_129 } else { 30_429 };
+        // safety rule 6 (179 chars); the measured prefix is 30,400 chars
+        // after the task_read_output description change.
+        // +190 (2026-12-29) for the glob and grep descriptions (165 + 14
+        // chars); the measured prefix is 30,579 chars with both changes.
+        let limit = if cfg!(windows) { 31_319 } else { 30_619 };
         assert!(
             prefix <= limit,
             "system + tool prefix is {prefix} chars (limit {limit})"

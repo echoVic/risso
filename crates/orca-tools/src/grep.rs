@@ -21,7 +21,8 @@ use serde::Deserialize;
 use crate::ResolvedWorkspacePath;
 use crate::spill::ReadTarget;
 use crate::workspace_ignore::{
-    IgnoreDirectory, IgnoreReads, WorkspaceIgnores, global_excludes_path,
+    DirectoryRules, IgnoreReads, WorkspaceIgnores, global_excludes_path, in_git_directory,
+    is_git_directory,
 };
 use crate::workspace_read::{is_resource_failure, open_directory, open_file_in};
 
@@ -165,12 +166,7 @@ fn search(
         Err(error) => return ToolResult::failed(request, error, None),
     };
     if let ReadTarget::Workspace(workspace) = &target
-        && [&workspace.path, &workspace.canonical]
-            .into_iter()
-            .any(|path| {
-                path.strip_prefix(&workspace.root)
-                    .is_ok_and(|relative| relative.iter().any(is_git_directory))
-            })
+        && in_git_directory(workspace)
     {
         return render_search(request, GrepPageCollector::new(0, 0, 0), max_bytes);
     }
@@ -286,14 +282,6 @@ fn contains_literal(hir: &Hir, byte: u8) -> bool {
     }
 }
 
-fn is_git_directory(name: &std::ffi::OsStr) -> bool {
-    if cfg!(windows) {
-        name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
-    } else {
-        name == ".git"
-    }
-}
-
 struct DirectorySearch<'a> {
     workspace: &'a ResolvedWorkspacePath,
     label: &'a Path,
@@ -348,7 +336,7 @@ impl DirectorySearch<'_> {
         // Keep only paths during discovery. Ordering happens as each entry is
         // inserted, so cancellation can interrupt it even in a flat directory.
         let mut files = BTreeSet::new();
-        let result = self.walk(directory, Path::new(""), None, &mut files, reads);
+        let result = self.walk(directory, Path::new(""), &mut Vec::new(), &mut files, reads);
         if should_stop() {
             return Ok(());
         }
@@ -416,7 +404,7 @@ impl DirectorySearch<'_> {
         &self,
         base: &VerifiedDirectory,
         relative: &Path,
-        parents: Option<&IgnoreDirectory<'_>>,
+        rules: &mut Vec<DirectoryRules>,
         files: &mut BTreeSet<OsString>,
         reads: &IgnoreReads<'_>,
     ) -> io::Result<()> {
@@ -430,10 +418,7 @@ impl DirectorySearch<'_> {
         }
         let directory = opened.as_ref().unwrap_or(base);
         let path = self.workspace.canonical.join(relative);
-        let ignores = IgnoreDirectory {
-            rules: self.ignores.directory(&path, directory, reads),
-            parent: parents,
-        };
+        rules.push(self.ignores.directory(&path, directory, reads));
         reads.check()?;
         let mut folders = Vec::new();
         let entries = directory.visit_entries(|entry| {
@@ -446,7 +431,7 @@ impl DirectorySearch<'_> {
             let is_dir = entry.kind == DirectoryEntryKind::Directory;
             if self
                 .ignores
-                .entry_ignored(&path.join(&entry.name), is_dir, entry.hidden, &ignores)
+                .entry_ignored(&path.join(&entry.name), is_dir, entry.hidden, rules)
             {
                 return Ok(());
             }
@@ -466,8 +451,9 @@ impl DirectorySearch<'_> {
         }
         drop(opened);
         for child in folders {
-            self.walk(base, &child, Some(&ignores), files, reads)?;
+            self.walk(base, &child, rules, files, reads)?;
         }
+        rules.pop();
         Ok(())
     }
 

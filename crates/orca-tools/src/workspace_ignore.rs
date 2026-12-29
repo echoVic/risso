@@ -7,9 +7,26 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use orca_platform::fs::VerifiedDirectory;
 
 use crate::{
-    open_workspace_file,
+    ResolvedWorkspacePath, open_workspace_file,
     workspace_read::{open_directory, open_file_in},
 };
+
+pub(crate) fn is_git_directory(name: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
+    } else {
+        name == ".git"
+    }
+}
+
+pub(crate) fn in_git_directory(workspace: &ResolvedWorkspacePath) -> bool {
+    [&workspace.path, &workspace.canonical]
+        .into_iter()
+        .any(|path| {
+            path.strip_prefix(&workspace.root)
+                .is_ok_and(|relative| relative.iter().any(is_git_directory))
+        })
+}
 
 pub(crate) struct IgnoreReads<'a> {
     pub stop: &'a dyn Fn() -> bool,
@@ -51,11 +68,6 @@ pub(crate) struct DirectoryRules {
     rules: [Option<Gitignore>; 3],
     git: bool,
     exclude: Option<Gitignore>,
-}
-
-pub(crate) struct IgnoreDirectory<'a> {
-    pub rules: DirectoryRules,
-    pub parent: Option<&'a IgnoreDirectory<'a>>,
 }
 
 impl<'a> WorkspaceIgnores<'a> {
@@ -134,13 +146,11 @@ impl<'a> WorkspaceIgnores<'a> {
         path: &Path,
         is_dir: bool,
         hidden: bool,
-        current: &IgnoreDirectory<'_>,
+        directories: &[DirectoryRules],
     ) -> bool {
-        let local =
-            std::iter::successors(Some(current), |entry| entry.parent).map(|entry| &entry.rules);
         let mut matches = [None; 4];
         let mut in_git = false;
-        for rules in local.chain(&self.ancestors) {
+        for rules in directories.iter().rev().chain(&self.ancestors) {
             for (index, matcher) in rules.rules.iter().enumerate() {
                 if index < 2 || !in_git {
                     first_match(&mut matches[index], matcher.as_ref(), path, is_dir);

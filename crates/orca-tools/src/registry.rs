@@ -829,7 +829,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
     ));
     let mut glob = safe_local_read_builtin_spec(
         "glob",
-        "Find files and directories by glob pattern or fuzzy path query. Use this for project file discovery.",
+        "Find files and directories by glob pattern or fuzzy path query. Use this for project file discovery. `*` also matches `/`. Skips `.git` and ignored files, and lists hidden files only when the pattern names them, such as `.github/**`, or a `!` rule re-includes them.",
         json!({
             "type": "object",
             "properties": {

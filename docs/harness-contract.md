@@ -506,7 +506,7 @@ Built-in tools:
 | Tool | Action | Description |
 |------|--------|-------------|
 | `read_file` | read | Reads UTF-8 file content, truncated at 8KB |
-| `glob` | read | Finds files and directories by glob pattern or `mode: "fuzzy"` path query, sorted as workspace-relative paths; returns `(no matches)` when the path is missing or no entries match |
+| `glob` | read | Finds files and directories by glob pattern or `mode: "fuzzy"` path query, sorted as workspace-relative paths; returns `(no matches)` when the path is missing or no entries match; skips `.git` and ignored entries as `grep` does, lists hidden entries only when the pattern names them or a `!` rule re-includes them, and `*` also matches `/` |
 | `list_files` | read | Compatibility alias for directory listing; returns sorted names and `(empty)` for missing directories |
 | `grep` | read | In-process byte regex search with line numbers and path-ordered pages. Returns `(no matches)` for an empty search. |
 | `git_status` | read | Runs `git status --short` in the session's sandbox |
@@ -546,7 +546,7 @@ Risso's HTTP clients for MCP servers follow a redirect only when it stays on the
 
 `grep` searches in process on every platform and orders results by native path for stable pagination. It uses byte regexes with Unicode enabled by default, accepts byte escapes in `(?-u:…)` groups, and refuses literal line breaks in patterns. It strips a UTF-8 BOM and decodes BOM-marked UTF-16. CRLF lines are matched without the CR, so `^needle$` matches `needle\r\n`. A single-file search includes the file name. Paths use forward slashes on Windows and keep literal backslashes on Unix. Recursive searches skip binary and unreadable files. An explicit binary match reports `binary file matches`, and a failed read of an explicit file reports the error. Lines above 16 MiB are skipped and counted in one note. Directory handles are bounded and sorting memory grows with the number of eligible paths. A search returns after 120 seconds even if a read stalls. The stalled read can keep the search worker alive until the read returns.
 
-`.git` is always skipped. Recursive searches skip hidden entries unless an ignore rule explicitly includes them. Risso reads regular ignore files of at most 1 MiB, with `.rgignore`, `.ignore`, `.gitignore`, `info/exclude`, and global excludes in that order. It reads ancestor `.ignore` and `.gitignore` files through the Git root. Ignore files above that root, `.jj`-only roots, and escaping of special characters in displayed file names are unsupported. Relative `core.excludesFile` paths resolve from the workspace. The default global excludes file is `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`.
+`grep` and `glob` always skip `.git` and apply these ignore rules. Both recursive `grep` and `glob` skip hidden entries unless an ignore rule explicitly includes them, as in `!.env`. `glob` also lists a hidden entry when its pattern names it with a part that starts with `.`, such as `.github/**` or `**/.env`. Risso reads regular ignore files of at most 1 MiB, with `.rgignore`, `.ignore`, `.gitignore`, `info/exclude`, and global excludes in that order. It reads ancestor `.ignore` and `.gitignore` files through the Git root. Ignore files above that root, `.jj`-only roots, and escaping of special characters in displayed file names are unsupported. Relative `core.excludesFile` paths resolve from the workspace. The default global excludes file is `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`.
 
 To decide whether an outside Git directory belongs to the workspace, Risso reads the workspace's `.git` pointer and checks the candidate `worktrees/<name>/gitdir` backlink or the candidate Git directory's own `config` for `core.worktree`. `config` can therefore be read before the association is established. The backlink must point to the workspace's `.git` file, or `core.worktree` must resolve to the workspace. The association gates `info/exclude`. System, global and XDG Git configuration can supply `core.excludesFile`. All these reads affect filtering only. Risso never returns their content to the model through search discovery.
 
@@ -616,7 +616,7 @@ External tools:
   `[tools] shell_timeout_secs` is set, it also stops the command after that
   many seconds, and the call fails with `timed out after Ns`.
 
-`glob` is the preferred file discovery tool. It accepts the existing `pattern` argument for glob searches and `{"mode":"fuzzy","query":"..."}` for fuzzy path discovery. `list_files` remains accepted for compatibility but is not recommended in the system prompt.
+`glob` is the preferred file discovery tool. It accepts the existing `pattern` argument for glob searches and `{"mode":"fuzzy","query":"..."}` for fuzzy path discovery. `list_files` remains accepted for compatibility but is not recommended in the system prompt. In a glob pattern `*` also matches `/`, so `*.rs` finds Rust files in subfolders too.
 
 Hook stdout protocol:
 - `{"action":"allow"}` allows the operation.
