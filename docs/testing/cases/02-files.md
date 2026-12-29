@@ -109,3 +109,23 @@
 | FILE-I-014 | 一个文件里有一行正好 16 MiB、一行 16 MiB 多一字节，两行都含要搜的词，词在显示时会被截掉的位置 | 正好 16 MiB 的那行照常算匹配，显示时截短并说明省略了多少；多一字节的那行跳过，结果末尾说明有 1 行超过 16 MiB 没有搜 | exec | 约定 | |
 | FILE-I-015 | Git 仓库里的 .gitignore 正好 1 MiB，另一次 1 MiB 多一字节，都列出同一个文件 | 正好 1 MiB 时规则生效，那个文件不出现在 grep 结果里；多一字节时整份忽略文件不读，那个文件出现 | exec | 约定 | |
 | FILE-I-016 | 在 Windows 上用驱动器相对路径 `C:foo` 读文件和搜索；子目录里的文件被 grep 和 glob 交回 | `C:foo` 被拒绝，说明不支持驱动器相对路径；交回的路径用 `/` 分隔 | exec（仅 Windows） | 约定 | |
+
+## 单测：纯逻辑，以及从外面触发不了的故障
+
+这一节列的是保留下来的单测主题，不是逐条测试。
+
+| ID | 主题 | 覆盖什么 | 在哪 | 为什么留在单测 |
+|---|---|---|---|---|
+| FILE-U-001 | 路径怎么解析 | Windows 上普通写法、`\\?\` 写法、UNC 和混用的分隔符都认成同一个位置，UNC 路径换成工作区自己的写法；macOS 上大小写或 Unicode 写法不同的工作区绝对路径照样能读 | `orca-tools` 的 `lib.rs` | 工作区路径的写法由测试工具定死，从外面换不了；macOS 那条只在 macOS 上成立，而清单的平台标注只有 Unix 和 Windows |
+| FILE-U-002 | 流式读文件 | 多字节字符被拆在两次读取之间；读到一半文件变长；按行读一个只有一行的 2 MiB 文件；最后一行没有换行时保留它的 CR；上限比省略标记还小时只留一段合法的开头 | `orca-tools` 的 `read_file.rs`、`file_admission.rs` | 每次读多少、读的时候文件怎么变，从外面控制不了 |
+| FILE-U-003 | grep 和 git_status 的分页与故障 | 跨读取块和线程批次续页不漏；文件描述符很少时搜很深的目录；搜索线程池起不来时重试；前一次搜索卡住后下一次照常完成；读卡住时 120 秒到点返回；git_status 在启动 git 之前就被取消时不启动 git（v0.5.32） | `orca-tools` 的 `grep.rs`、`git.rs` | 线程、描述符和读取的边界从外面控制不了；120 秒没法在 E2E 里等；取消落在启动之前是竞态 |
+| FILE-U-004 | Git 仓库的判断和忽略规则 | 工作区算不算 Git 仓库（根目录或上层的 `.git`、worktree 和子模块的 `.git` 文件、`GIT_DIR`、无效的标记），它决定给不给 git_status；忽略规则的先后、上层的规则到 Git 根为止、全局 excludes 的位置（XDG，相对路径从工作区算）、worktree 的 info/exclude 要先确认关联、不是 Git 仓库时只认 .ignore 和 .rgignore | `orca-tools` 的 `grep.rs`、`workspace_ignore.rs`，`orca-runtime` 的 `workspace_git.rs` | 组合很多，有的要改全局 Git 配置、设 `GIT_DIR` 或造 worktree |
+| FILE-U-005 | 行尾和补丁的规则 | CRLF 多数的判断（看前 64 KiB）和写回、不够多数时逐字节改；补丁的解析、三级宽松匹配、歧义、后面的宽松匹配不能压过前面的精确匹配、Unicode 等价名和大小写不敏感卷上的重复路径、保留文件末尾的换行；保留内容 64 MiB 和匹配工作量 256 MiB 的上限；准备好之后文件被编辑器另存、移动的目标在写失败前就设好权限 | `orca-tools` 的 `edit.rs`、`write_file.rs`、`apply_patch.rs` | 纯逻辑、组合多；上限要几十 MiB 的文件；准备好之后文件被改是竞态 |
+| FILE-U-006 | 输出的截断、参数校验和 `[tools]` 配置 | 按字节和按 token 截断以及提示的文字；很长的输出只留开头和结尾（零预算、一字节预算、标记放在哪）；改文件时 diff 的截短（超过 256 KiB）和省略（改动前后的文件超过 4 MiB），约定只说大的改动会截短，不写这两个数；参数校验器对 oneOf、anyOf 的组合和报错；`[tools]` 各项的读取和越界值的处理 | `orca-core` 的 `tool_types.rs`、`retained_output.rs`、`config/file.rs`，`orca-tools` 的 `file_admission.rs`、`registry_tests.rs` | 纯逻辑 |
+| FILE-U-007 | 一次回复里的多个调用 | 哪些调用一起跑（相邻的读一起、遇到写就断开、bash 和 MCP 总是单独跑、同一份文档的两次读先后跑、网页抓取成批时受剩余调用次数限制）；工作线程的顺序、汇合和崩溃；写事件失败时每个调用仍以已知的结果收尾；结果先记下再发出 | `orca-runtime` 的 `runtime_tool_scheduler.rs`、`runtime_tool_call.rs`、`tool_turn_tests.rs`、`controller_tests.rs`、`tool_execution.rs` | 组合多；工作线程崩溃、写事件失败从外面触发不了 |
+
+## 实测：真实模型，发布前跑
+
+| ID | 场景 | 期望 | 由什么覆盖 |
+|---|---|---|---|
+| FILE-L-001 | 真实模型在一个三个文件的小 Rust 项目里补上一个函数，不改测试，也不改别的函数 | 测试通过，测试文件没有被改 | `scripts/eval/capability/scenarios/B-l2-three-files` |
