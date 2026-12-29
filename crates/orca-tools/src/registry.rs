@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -297,18 +298,56 @@ pub struct ResolvedTool<'a> {
 }
 
 impl ResolvedTool<'_> {
-    fn validate_request(&self, request: &ToolRequest) -> Result<(), String> {
+    /// Only declared, optional top-level arguments of built-ins can be omitted.
+    /// An accepted null can carry meaning, e.g. removing a scheduled model pin.
+    pub(crate) fn omit_optional_nulls(&self, arguments: &mut Value) -> bool {
+        if matches!(
+            self.spec.name,
+            ToolName::Mcp(_) | ToolName::External(_) | ToolName::Namespaced { .. }
+        ) {
+            return false;
+        }
         let schema = &self.spec.input_schema;
+        let (Some(fields), Some(properties)) = (
+            arguments.as_object_mut(),
+            schema.get("properties").and_then(Value::as_object),
+        ) else {
+            return false;
+        };
+        let required = schema.get("required").and_then(Value::as_array);
+        let before = fields.len();
+        fields.retain(|key, value| {
+            !value.is_null()
+                || required.is_some_and(|names| names.iter().any(|name| name == key))
+                || properties
+                    .get(key)
+                    .is_none_or(|property| validate_value("$", value, property).is_ok())
+        });
+        fields.len() != before
+    }
+
+    fn validate_request<'a>(
+        &self,
+        request: &'a ToolRequest,
+    ) -> Result<Cow<'a, ToolRequest>, String> {
+        let schema = &self.spec.input_schema;
+        // Direct registry calls can bypass the runtime's request normalization.
+        // Pass exactly the arguments validated here to the executor.
+        let mut value = parse_arguments(request)?;
+        let mut effective = Cow::Borrowed(request);
+        if self.omit_optional_nulls(&mut value) {
+            effective.to_mut().raw_arguments = Some(value.to_string());
+        }
         if self.spec.name == ToolName::Glob && self.requested_name == ToolName::ListFiles {
             // Validate the object and its properties without glob's top-level
             // anyOf. The alias also needs glob's nullable field types checked:
             // unlike glob, its executor only reads the resolved target.
-            let value = parse_arguments(request)?;
             validate_object("$", &value, schema)?;
             serde_json::from_value::<glob::GlobArgs>(value).map_err(|error| error.to_string())?;
-            return Ok(());
+        } else {
+            validate_value("$", &value, schema)?;
         }
-        validate_arguments(request, schema)
+        Ok(effective)
     }
 }
 
@@ -398,19 +437,22 @@ impl ToolRegistry {
                 None,
             );
         };
-        if let Err(error) = resolved.validate_request(request) {
-            return ToolResult::invalid_input(
-                request,
-                format!("tool arguments failed schema validation: {error}"),
-            );
-        }
-        let mut result = resolved.tool.execute(request, ctx);
+        let effective = match resolved.validate_request(request) {
+            Ok(effective) => effective,
+            Err(error) => {
+                return ToolResult::invalid_input(
+                    request,
+                    format!("tool arguments failed schema validation: {error}"),
+                );
+            }
+        };
+        let mut result = resolved.tool.execute(&effective, ctx);
         if crate::tool_uses_mcp_registry(&resolved.spec.name) {
             crate::spill::shorten_result(&mut result, ctx.spill_dir);
         }
         if result.external.is_none() && !resolved.tool.writes_its_own_reply() {
             result.external =
-                crate::external_source::source_of(&resolved.spec.name, request, &result);
+                crate::external_source::source_of(&resolved.spec.name, &effective, &result);
         }
         result
     }
@@ -420,16 +462,12 @@ pub fn validate_tool_request(registry: &ToolRegistry, request: &ToolRequest) -> 
     let Some(resolved) = registry.resolve(request.name.as_str()) else {
         return Err(format!("unknown tool: {}", request.name.as_str()));
     };
-    resolved.validate_request(request)
+    resolved.validate_request(request).map(|_| ())
 }
 
 fn parse_arguments(request: &ToolRequest) -> Result<Value, String> {
     let raw = request.raw_arguments.as_deref().unwrap_or("{}");
     serde_json::from_str(raw).map_err(|error| format!("arguments are not valid JSON: {error}"))
-}
-
-fn validate_arguments(request: &ToolRequest, schema: &Value) -> Result<(), String> {
-    validate_value("$", &parse_arguments(request)?, schema)
 }
 
 fn validate_value(path: &str, value: &Value, schema: &Value) -> Result<(), String> {
@@ -878,7 +916,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                 {
                     "required": ["pattern"],
                     "properties": {
-                        "mode": { "enum": ["glob"] }
+                        "mode": { "enum": ["glob", null] }
                     }
                 },
                 {

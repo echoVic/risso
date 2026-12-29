@@ -806,6 +806,121 @@ fn validation_errors_teach_allowed_and_required_properties() {
 }
 
 #[test]
+fn optional_nulls_are_omitted_only_for_builtin_arguments_that_reject_null() {
+    let mut registry = tool_registry_for_session(
+        None,
+        &[],
+        false,
+        orca_core::config::AlarmsConfig {
+            interactive: true,
+            ..Default::default()
+        },
+    );
+    let schema = json!({"type":"object", "properties":{"offset":{"type":"integer"}}});
+    registry.register(McpProxyTool::new(McpTool {
+        server: "docs".into(),
+        name: "search".into(),
+        schema_name: "mcp__docs__search".into(),
+        description: None,
+        input_schema: schema.clone(),
+        read_only: true,
+    }));
+    registry.register(ExternalTool::new(ExternalToolConfig {
+        name: "lookup".into(),
+        description: "Look up a word".into(),
+        action_kind: ActionKind::Read,
+        command: "lookup".into(),
+        schema,
+    }));
+    let normalize = |name, args| {
+        crate::schema::normalize_tool_request(&registry, &request(name, args)).unwrap()
+    };
+
+    // An explicit null removes a schedule's model pin. The optional mode
+    // has no such meaning, and its enum accepts only strings.
+    let schedule = normalize(
+        ToolName::Schedule,
+        r#"{"action":"update","model":null,"mode":null}"#,
+    );
+    assert_eq!(
+        parse_arguments(&schedule).unwrap(),
+        json!({"action":"update", "model":null})
+    );
+    validate_tool_request(&registry, &schedule).unwrap();
+
+    for name in [
+        ToolName::Mcp("mcp__docs__search".into()),
+        ToolName::External("lookup".into()),
+    ] {
+        let args = r#"{ "offset": null }"#;
+        let call = normalize(name, args);
+        assert_eq!(call.raw_arguments.as_deref(), Some(args));
+        assert_eq!(
+            validate_tool_request(&registry, &call).unwrap_err(),
+            "$.offset: expected integer, got null"
+        );
+    }
+
+    let bad_path = normalize(
+        ToolName::ReadFile,
+        r#"{"path":null,"offset":null,"unknown":null}"#,
+    );
+    assert_eq!(
+        parse_arguments(&bad_path).unwrap(),
+        json!({"path":null,"unknown":null})
+    );
+    assert!(
+        validate_tool_request(&registry, &bad_path)
+            .unwrap_err()
+            .contains("unexpected property")
+    );
+    let required = normalize(ToolName::ReadFile, r#"{"path":null}"#);
+    assert_eq!(
+        validate_tool_request(&registry, &required).unwrap_err(),
+        "$.path: expected string, got null"
+    );
+    let nested = normalize(
+        ToolName::Schedule,
+        r#"{"action":"update","at":{"time":"09:30","days":null}}"#,
+    );
+    assert!(
+        validate_tool_request(&registry, &nested)
+            .unwrap_err()
+            .contains("$.at.days")
+    );
+}
+
+#[test]
+fn registry_omits_null_read_options_even_for_direct_calls() {
+    let registry = default_tool_registry();
+    let workspace = crate::workspace_tempdir().unwrap();
+    std::fs::write(workspace.path().join("note"), "line one\nline two").unwrap();
+    let read = request(
+        ToolName::ReadFile,
+        r#"{"path":"note","offset":null,"limit":null,"unit":null}"#,
+    );
+    validate_tool_request(registry, &read).unwrap();
+    let result = registry.execute(&read, &ToolContext::new(workspace.path()));
+    assert_eq!(
+        result.output.as_deref(),
+        Some("line one\nline two"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn glob_accepts_null_mode_with_a_pattern_including_all_strict_fields() {
+    let registry = default_tool_registry();
+    let glob = request(
+        ToolName::Glob,
+        r#"{"mode":null,"pattern":"*","query":null,"path":null,"offset":null,"head_limit":null}"#,
+    );
+    validate_tool_request(registry, &glob).unwrap();
+    let missing = request(ToolName::Glob, r#"{"mode":null,"query":"file"}"#);
+    assert!(validate_tool_request(registry, &missing).is_err());
+}
+
+#[test]
 fn validator_null_branch_only_accepts_null() {
     let registry = default_tool_registry();
     let check = |args| validate_tool_request(registry, &request(ToolName::Glob, args));
@@ -860,13 +975,7 @@ fn validator_rejects_arguments_that_match_multiple_one_of_branches() {
         ],
         "additionalProperties": false
     });
-    let result = validate_arguments(
-        &request(
-            ToolName::plain("custom_oneof"),
-            r#"{"path":"README.md","id":1}"#,
-        ),
-        &schema,
-    );
+    let result = validate_value("$", &json!({"path":"README.md","id":1}), &schema);
 
     assert!(
         result
@@ -890,10 +999,7 @@ fn validator_accepts_arguments_that_match_any_of_branch() {
         "additionalProperties": false
     });
 
-    let result = validate_arguments(
-        &request(ToolName::plain("custom_anyof"), r#"{"path":"README.md"}"#),
-        &schema,
-    );
+    let result = validate_value("$", &json!({"path":"README.md"}), &schema);
 
     assert!(result.is_ok(), "result={result:?}");
 }
@@ -913,7 +1019,7 @@ fn validator_rejects_arguments_that_match_no_any_of_branch() {
         "additionalProperties": false
     });
 
-    let result = validate_arguments(&request(ToolName::plain("custom_anyof"), r#"{}"#), &schema);
+    let result = validate_value("$", &json!({}), &schema);
 
     assert!(
         result

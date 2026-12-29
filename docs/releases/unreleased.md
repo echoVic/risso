@@ -7,6 +7,7 @@
 ## Fixes
 
 - Tool argument validation now checks `null` and lists of allowed types. Before, a value of the wrong type, such as `head_limit: "abc"` in `glob`, could pass validation and fail inside the tool.
+- Before, `read_file` refused `offset: null`, `limit: null` and `unit: null`, and `glob` refused `mode: null` alongside a pattern. Built-in tools now treat an optional top-level argument set to `null` as omitted unless its schema gives `null` a meaning.
 - A `list_files` call with only a `path`, as older prompts made it, failed schema validation; it lists the folder again.
 - Stopping a running `git_status` call now marks it as cancelled even when Git exits before the runtime receives the stop request.
 - `git_status` now keeps both ends of long output within the configured byte limit, including the notice that counts the omitted bytes. The cut preserves whole UTF-8 characters.
@@ -25,6 +26,6 @@
 ## Compatibility
 
 - A `glob` that relied on finding hidden or ignored files now returns fewer paths: name the hidden part in the pattern, or read an ignored file by its path.
-- The updated descriptions of `task_read_output`, `glob`, `grep` and, in sessions that enable it, `apply_patch` change the cached request prefix once per session after upgrading.
+- The updated definitions of `task_read_output`, `glob`, `grep` and, in sessions that enable it, `apply_patch` change the cached request prefix once per session after upgrading.
 - Pipe commands the model starts now have closed stdin. A background command kept alive by reading stdin (for example, `read` or `cat`) exits immediately. Use `sleep` to keep a command running or a PTY for input (`terminal: "pty"` in `bash`).
 - The harness contract documents the numeric bounds. The harness contract and the JSONL page now list what `tool.call.completed` promises: `id`, `name`, `status` (completed, failed, denied or cancelled), `output`, `truncated`, `error`, `exit_code` and `diff`. They also document `tool.output.delta`, which carries a running command's output. Other fields and status values, such as `kind` or `running`, are internal and may change.
