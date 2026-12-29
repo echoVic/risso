@@ -649,6 +649,7 @@ fn file_e_012_numbered_crlf_pages_cover_the_file_and_byte_pages_are_refused() {
         page("first", 1),
         page("second", 101),
         page("third", 201),
+        page("last", 300),
         page("past", 301),
         call(
             "bytes",
@@ -674,12 +675,13 @@ fn file_e_012_numbered_crlf_pages_cover_the_file_and_byte_pages_are_refused() {
         .map(|(i, text)| format!("{}: {text}", i + 1))
         .collect();
     assert_eq!(pages.join("\n"), numbered.join("\n"));
+    assert_eq!(tool_result(&requests[4], "last"), "300: row 300");
     assert_eq!(completion(&run, "past")["status"], "completed");
     assert_eq!(
-        tool_result(&requests[4], "past"),
+        tool_result(&requests[5], "past"),
         "[file has 300 lines; requested offset 301 is past end]"
     );
-    let failure = error(&requests[5]);
+    let failure = error(&requests[6]);
     assert!(
         failure.contains("byte paging is only available for saved tool results"),
         "{failure}"
@@ -687,7 +689,7 @@ fn file_e_012_numbered_crlf_pages_cover_the_file_and_byte_pages_are_refused() {
 }
 
 #[test]
-fn file_e_013_whole_reads_truncate_above_8192_bytes_even_with_history() {
+fn file_e_013_whole_and_ranged_reads_truncate_above_8192_bytes() {
     const LIMIT: usize = 8192;
     let env = TestEnv::new();
     let exact = format!("head\n{}end", "一行!\n".repeat(1023));
@@ -699,9 +701,17 @@ fn file_e_013_whole_reads_truncate_above_8192_bytes_even_with_history() {
     let model = ScriptedModel::start([
         read_file("exact", "exact.txt"),
         read_file("over", "over.txt"),
+        call(
+            "range",
+            "read_file",
+            json!({"path": "over.txt", "offset": 2, "limit": 1023}),
+        ),
         answer("done"),
     ]);
-    let run = env.exec(&model).prompt("Read both files in full.").run();
+    let run = env
+        .exec(&model)
+        .prompt("Read both files, then lines 2 through 1024 of over.txt.")
+        .run();
     run.expect(0, "success");
     let requests = model.finish();
     assert!(
@@ -710,6 +720,12 @@ fn file_e_013_whole_reads_truncate_above_8192_bytes_even_with_history() {
     );
     assert_page_cut(&requests[2], &over, LIMIT);
     assert_eq!(completion(&run, "over")["truncated"], true);
+    let numbered = (2..=1024)
+        .map(|n| format!("{n}: 一行!"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_page_cut(&requests[3], &numbered, LIMIT);
+    assert_eq!(completion(&run, "range")["truncated"], true);
 
     let long = format!("start{}{} end", " a".repeat(7000), " b".repeat(7000));
     assert!(saved_result_tokens(&long) > 12_500);
@@ -791,6 +807,13 @@ fn file_e_015_failed_reads_report_each_requested_path_and_leave_the_workspace_in
             "{path}: {failure}"
         );
     }
+    let missing = tool_result(&requests[1], "absent");
+    let reason = fs::symlink_metadata(env.workspace().join("absent.txt")).unwrap_err();
+    assert_eq!(reason.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        missing.contains(&reason.to_string()) && !missing.contains("path changed"),
+        "{missing}"
+    );
     let mut names: Vec<_> = fs::read_dir(env.workspace())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -1163,6 +1186,20 @@ fn file_e_024_grep_honors_ignore_rules_and_git_boundaries_from_a_subfolder_too()
     );
     assert_eq!(tool_result(&requests[2], "git"), "(no matches)");
     assert_eq!(tool_result(&requests[4], "sub"), "visible.txt:1:needle");
+
+    let plain = TestEnv::new();
+    plain.write(".gitignore", "git.txt\n");
+    plain.write(".ignore", "skip.txt\n");
+    plain.write("git.txt", "needle\n");
+    plain.write("skip.txt", "needle\n");
+    let requests = run(
+        &plain,
+        [
+            call("plain", "grep", json!({"pattern": "needle"})),
+            answer("done"),
+        ],
+    );
+    assert_eq!(tool_result(&requests[1], "plain"), "git.txt:1:needle");
 }
 
 #[test]

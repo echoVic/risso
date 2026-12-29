@@ -426,6 +426,9 @@ fn file_i_005_jsonl_and_text_report_each_read_and_the_empty_search() {
 #[test]
 fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_cancellation() {
     let env = TestEnv::new();
+    env.write_user_config("[tools]\napply_patch = true\n");
+    env.write("large.txt", &"x".repeat(8 * 1024 * 1024));
+    let patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n-after\n+patched\n*** End Patch";
     // Allow for a cold PowerShell start before checking the exit code.
     let command =
         |unix, windows| json!({"command": platform_command(unix, windows), "yield_time_ms": 30000});
@@ -444,6 +447,12 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
             "edit",
             json!({"path":"note.txt", "old_text":"before", "new_text":"after"}),
         ),
+        call("patch", "apply_patch", json!({"input": patch})),
+        call(
+            "large",
+            "write_file",
+            json!({"path":"large.txt", "content":"small\n"}),
+        ),
         call("zero", "bash", success.clone()),
         call("three", "bash", failure),
         answer("done"),
@@ -461,6 +470,8 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
             ("missing", "read_file", "failed"),
             ("new", "write_file", "completed"),
             ("change", "edit", "completed"),
+            ("patch", "apply_patch", "completed"),
+            ("large", "write_file", "completed"),
             ("zero", "bash", "completed"),
             ("three", "bash", "failed"),
         ],
@@ -477,13 +488,16 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
             );
         }
     }
-    assert_eq!(completed[4]["exit_code"], 0);
-    assert_eq!(completed[5]["exit_code"], 3);
+    assert_eq!(completed[6]["exit_code"], 0);
+    assert_eq!(completed[7]["exit_code"], 3);
     for (payload, changes) in [
         (completed[2], &["+before"][..]),
         (completed[3], &["-before", "+after"][..]),
+        (completed[4], &["-after", "+patched"][..]),
     ] {
-        let diff = payload["diff"].as_str().expect("unified diff");
+        let diff = payload["diff"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing unified diff: {payload}"));
         let mut lines = diff.lines();
         let old = lines.next().expect("old file header");
         let new = lines.next().expect("new file header");
@@ -500,6 +514,12 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
         );
         assert_eq!(lines.collect::<Vec<_>>(), changes, "{diff}");
     }
+    let note = completed[5]["diff"].as_str().expect("omitted diff note");
+    assert!(
+        note.starts_with("[Diff preview omitted for large.txt: input exceeds ")
+            && note.ends_with(" bytes]"),
+        "{note}"
+    );
 
     let marker = command("printf ran > skipped", "Set-Content skipped ran");
     let model = ScriptedModel::start([calls(&[
@@ -675,6 +695,20 @@ fn file_i_009_glob_applies_ignores_and_matches_only_named_or_reincluded_hidden_e
     assert_eq!(requests[5].last_tool_content(), Some("(no matches)"));
     assert_eq!(requests[6].last_tool_content(), Some("(no matches)"));
     assert_eq!(requests[7].last_tool_content(), Some("src/artifact.rs"));
+
+    let plain = TestEnv::new();
+    plain.write(".gitignore", "git.rs\n");
+    plain.write(".ignore", "skip.rs\n");
+    plain.write("git.rs", "");
+    plain.write("skip.rs", "");
+    let requests = run(
+        &plain,
+        [
+            call("plain", "glob", json!({"pattern": "*.rs"})),
+            answer("done"),
+        ],
+    );
+    assert_eq!(requests[1].last_tool_content(), Some("git.rs"));
 }
 
 #[test]
