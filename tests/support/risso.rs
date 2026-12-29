@@ -226,9 +226,6 @@ impl TestEnv {
         self.git(&["init", "-q"]);
         self.git(&["config", "--local", "user.name", "Fixture"]);
         self.git(&["config", "--local", "user.email", "fixture@example.org"]);
-        // FILE-E-025 cuts status output through UTF-8 names, so keep the
-        // actual bytes in the output instead of Git's octal escapes.
-        self.git(&["config", "--local", "core.quotePath", "false"]);
         if let Some(rules) = gitignore {
             self.write(".gitignore", rules);
         }

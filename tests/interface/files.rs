@@ -94,7 +94,7 @@ fn harness_git_repo_commits_the_workspace_with_local_identity_and_ignore_rules()
     env.write("sub/ignored", "untracked");
     assert_eq!(env.git(&["status", "--short"]), "");
     env.write("新文件", "untracked");
-    assert_eq!(env.git(&["status", "--short"]).trim_end(), "?? 新文件");
+    assert_eq!(env.git(&["status", "--short", "-z"]), "?? 新文件\0");
     env.write("sub/tracked", "second");
     env.write("search-only", "Git can see this");
     env.git_commit("second commit");
