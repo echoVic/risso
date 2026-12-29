@@ -38,10 +38,23 @@ risso exec --output-format jsonl "运行测试套件" |
 
 ## 工具请求元数据
 
-`tool.call.requested` 包含 `name`、`action` 和 `target`，与 server 模式一致。
+`tool.call.requested` 包含 `id`、`name`、`action`、`target` 和 `raw_arguments`，与 server 模式一致。
 MCP 和外部工具的 action 使用执行会话或轮次中的工具定义。目标把 MCP 资源写成
 `server:uri`、skill 写成 `id` 参数（通常是 skill 的目录名）、工作流优先写成脚本路径，否则写名称或草稿 id。
 内联工作流代码使用 `<inline workflow>`，不匹配带 pattern 的权限规则；整个工具的规则仍生效。
+
+## 工具调用完成时的字段
+
+执行结束后，Risso 发出 `tool.call.completed` 事件，包含以下字段。
+
+- `id`（与本次调用的 `tool.call.requested` 相同）和 `name`。
+- `status`（`completed`、`failed`、`denied` 或 `cancelled`）。
+- `output` 和 `truncated`。
+- `error` 在调用失败、被拒绝或被取消时说明原因，调用成功时为 `null`。
+- 对于 `bash`，命令结束后，`exit_code` 是命令的退出码。
+- 调用改动了文件时，`diff` 以统一 diff 格式显示改动。改动较大时，Risso 会缩短 diff。文件太大、无法比较时，Risso 会用一条说明代替 diff。
+
+其他字段和状态值供内部使用，可能会变化。
 
 ## 工具输出
 

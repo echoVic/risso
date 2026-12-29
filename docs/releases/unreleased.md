@@ -26,4 +26,4 @@
 - A `glob` that relied on finding hidden or ignored files now returns fewer paths: name the hidden part in the pattern, or read an ignored file by its path.
 - The updated descriptions of `task_read_output`, `glob`, `grep` and, in sessions that enable it, `apply_patch` change the cached request prefix once per session after upgrading.
 - Pipe commands the model starts now have closed stdin. A background command kept alive by reading stdin (for example, `read` or `cat`) exits immediately. Use `sleep` to keep a command running or a PTY for input (`terminal: "pty"` in `bash`).
-- The harness contract documents the numeric bounds, and the harness contract and JSONL page document `tool.output.delta`.
+- The harness contract documents the numeric bounds. The harness contract and the JSONL page now list what `tool.call.completed` promises: `id`, `name`, `status` (completed, failed, denied or cancelled), `output`, `truncated`, `error`, `exit_code` and `diff`. They also document `tool.output.delta`, which carries a running command's output. Other fields and status values, such as `kind` or `running`, are internal and may change.

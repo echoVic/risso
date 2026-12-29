@@ -112,7 +112,7 @@ When the model emits tool calls, Risso's runtime:
 <Steps>
 <Step>
 
-**Validates** each call against the tool schema (correct arguments, valid paths, etc.)
+**Validates** arguments against the tool schema, including required fields and types
 
 </Step>
 <Step>
@@ -133,7 +133,7 @@ When the model emits tool calls, Risso's runtime:
 </Steps>
 
 
-Orla supports **parallel tool execution** — if the model issues multiple independent tool calls, they execute concurrently.
+Risso can run read-only calls such as `read_file`, `glob` and `grep` in parallel. It returns their results to the model in call order.
 
 ### Phase 4: Approval Check
 
@@ -163,38 +163,17 @@ If approval is required:
 
 ### Phase 5: Execution Settlement
 
-Once approved (or auto-approved), tools execute:
+The tools available to the model depend on the session and its configuration.
 
+- **Files** — `read_file` reads a file, `write_file` creates or replaces one, and `edit` replaces exact text. Enable `apply_patch` to change several files at once, including moves and deletions.
+- **Search** — `glob` finds paths by pattern or fuzzy query. `grep` searches file contents with a regular expression. In a Git workspace, `git_status` lists changes.
+- **Commands** — `bash` starts a fresh host shell under the active approval and sandbox policies. `yield_time_ms` limits how long the call waits. If the command is still running, use `task_wait` or `task_read_output` to follow it. The command has a ten-minute cap by default (`[tools] shell_timeout_secs`, at most one hour). An earlier `timeout_ms` or parent task deadline takes precedence.
+- **Web and documents** — `web_search` finds pages, `web_fetch` reads a URL, and `read_document` sends a workspace document or image to DeepSeek OCR.
+- **MCP** — configured servers can provide additional tools.
 
-<Steps>
-<Step>
+The model receives a `tool` message with the call's ID and result text. For example, a successful read returns file text, a search with no matches returns `(no matches)`, and a failed read returns a message starting with `ERROR:`. A command's result text contains JSON with its task ID, state and output.
 
-**File operations** — read, write, edit, move, delete
-
-</Step>
-<Step>
-
-**Shell commands** — run in a sandboxed subprocess with timeout
-
-</Step>
-<Step>
-
-**Search tools** — grep, glob, semantic code search
-
-</Step>
-<Step>
-
-**MCP tools** — calls to configured MCP servers
-
-</Step>
-</Steps>
-
-
-Each execution produces a **result object** containing:
-- `status`: `success` | `error` | `timeout`
-- `stdout` / `stderr`: command output
-- `artifacts`: list of changed files, created files, etc.
-- `duration_ms`: execution time
+In JSONL, `tool.call.completed` reports the call's status (`completed`, `failed`, `denied` or `cancelled`). A command can outlive the call. Its exit code is available once it ends.
 
 #### Multi-file patches
 
@@ -330,49 +309,12 @@ Risso automatically retries certain failures:
 | API rate limit | Exponential backoff | 3 |
 | API timeout | Linear backoff | 2 |
 | Transient network error | Immediate retry | 2 |
-| Tool execution timeout | Extend timeout by 50% | 1 |
-| File I/O error | Retry with fresh handle | 1 |
+| Command reaches its execution deadline | Stop the command and report the timeout | 0 |
+| File read or write error | Return the error to the model | 0 |
 
-### Error Escalation
+### Tool errors
 
-When automatic retries are exhausted:
-
-
-<Steps>
-<Step title={"**Non-critical errors** (e"}>
-
-g., a grep that found nothing) — the model sees the error and adapts its plan
-
-</Step>
-<Step title={"**Critical errors** (e"}>
-
-g., disk full, permission denied) — the turn enters a "blocked" state
-
-</Step>
-<Step>
-
-**The model** can propose workarounds or request user help
-
-</Step>
-<Step>
-
-**The user** can cancel, modify the approach, or fix the underlying issue
-
-</Step>
-</Steps>
-
-
-### Recovery Example
-
-```
-Model: [calls write_file("src/config/app.rs")]
-Runtime: Permission denied — src/config/ is read-only
-Runtime: [error: EACCES]
-
-Model: Let me try an alternative approach.
-Model: [calls shell("mkdir -p src/config && cp /tmp/app.rs src/config/app.rs")]
-Runtime: [success] → 0 bytes written
-```
+If `read_file` fails because a path is missing, the model can call `glob` to find the file and issue a new read with the corrected path.
 
 ---
 

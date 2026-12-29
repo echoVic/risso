@@ -521,6 +521,7 @@ Built-in tools:
 | `task_stop` | write | Requests that a running background task stop. Accepts `task_id` or the deprecated alias `shell_id`. |
 | `edit` | write | Exact text replacement under the active approval policy and sandbox |
 | `write_file` | write | Creates or overwrites a file under the active approval policy and sandbox |
+| `apply_patch` | write | Off unless `[tools] apply_patch = true`. Adds, updates, moves or deletes workspace files in one patch of at most 100 operations and 1 MiB. Preflight errors prevent all writes. A write failure can leave changes listed under Written or Partially written. |
 | `subagent` | agent | Runs a synchronous child agent with `description` and `prompt`, returning the child summary |
 | `Workflow` | agent | Starts a background dynamic workflow |
 | `report_blocker` | agent | Declares a terminal blocker with `kind` and `summary`; offered only in headless `risso exec` root runs outside goal mode |
@@ -595,9 +596,9 @@ questionnaire and contain non-empty answers. Questions the user explicitly
 chooses to leave unanswered are omitted from the array.
 
 Tool events:
-- `tool.call.requested` — emitted before execution, contains `name`, `action`, `target`
+- `tool.call.requested` — emitted before execution, contains `id`, `name`, `action`, `target`, `raw_arguments`
 - `tool.output.delta` — emitted while a tool produces output, such as a running `bash` command. It contains `id` (the call's id) and `chunk` (the next piece of output). A call's chunks, in order, are the display output it streamed while it ran, and they all come before its `tool.call.completed`. Not every tool streams; a call's result is in the `output` field of its `tool.call.completed` (a preview). Text output prints each chunk as it arrives.
-- `tool.call.completed` — emitted after execution, contains `name`, `status` (completed/failed/denied), `output`, `truncated`
+- `tool.call.completed` — emitted after execution, contains `id` (the same as the call's `tool.call.requested`), `name`, `status` (completed/failed/denied/cancelled), `output`, `truncated`, `error` (why a failed, denied or cancelled call ended; null when the call completed), `exit_code` (for `bash`, the command's exit code once it has ended), and `diff` when the call changed a file (a unified diff of the change; a large change's diff is shortened, or replaced by a note when the file is too large to compare). Other fields and status values are internal and may change.
 
 Requested-tool metadata uses the executing session or turn's tool definitions,
 including writable MCP and shell-classified external tools. Resource targets
