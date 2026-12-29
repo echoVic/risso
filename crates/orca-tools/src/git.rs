@@ -106,6 +106,10 @@ pub fn status_capture_limit(max_bytes: usize) -> usize {
 #[derive(Debug, Default)]
 pub struct StatusRun {
     pub stdout: String,
+    /// Original retained bytes, needed only when stdout was decoded lossily.
+    pub stdout_source: Option<Vec<u8>>,
+    /// Display offset of the collector's gap, if any.
+    pub stdout_gap: Option<usize>,
     pub stderr: String,
     pub exit_code: Option<i32>,
     pub success: bool,
@@ -120,10 +124,9 @@ pub struct StatusRun {
 impl StatusRun {
     /// The collector retains raw bytes. Discard only partial characters at
     /// the gap before decoding, counting those bytes as part of the gap too.
-    pub fn with_stdout(mut self, bytes: &[u8], head_bytes: usize, omitted: usize) -> Self {
+    pub fn with_stdout(self, bytes: &[u8], head_bytes: usize, omitted: usize) -> Self {
         if omitted == 0 {
-            self.stdout = String::from_utf8_lossy(bytes).into_owned();
-            return self;
+            return self.decode_stdout(bytes, &[], 0);
         }
         let (head, tail) = bytes.split_at(head_bytes);
         // An incomplete UTF-8 character has at most three bytes. Check only
@@ -138,10 +141,20 @@ impl StatusRun {
             end = lead;
         }
         let start = tail.iter().take_while(|byte| **byte & 0xc0 == 0x80).count();
-        self.stdout = String::from_utf8_lossy(&head[..end]).into_owned();
-        self.stdout
-            .push_str(&String::from_utf8_lossy(&tail[start..]));
-        self.stdout_omitted_bytes = omitted + (head.len() - end) + start;
+        self.decode_stdout(
+            &head[..end],
+            &tail[start..],
+            omitted + (head.len() - end) + start,
+        )
+    }
+
+    fn decode_stdout(mut self, head: &[u8], tail: &[u8], omitted: usize) -> Self {
+        let mut text = String::from_utf8_lossy(head).into_owned();
+        self.stdout_gap = (omitted != 0).then_some(text.len());
+        text.push_str(&String::from_utf8_lossy(tail));
+        self.stdout_source = (text.len() != head.len() + tail.len()).then(|| [head, tail].concat());
+        self.stdout = text;
+        self.stdout_omitted_bytes = omitted;
         self
     }
 
@@ -150,26 +163,54 @@ impl StatusRun {
         if self.stdout_omitted_bytes == 0 && text.trim().is_empty() {
             text = "(no changes)".to_owned();
         }
-        let total = text.len() + self.stdout_omitted_bytes;
-        if self.stdout_omitted_bytes == 0 && total <= max_bytes {
+        if self.stdout_omitted_bytes == 0 && text.len() <= max_bytes {
             return (text, self.output_omitted);
         }
 
         // Reserve the widest possible count before choosing either end.
         // As for read_file, a limit too small for a notice gets a prefix.
         let notice = |count| format!("\n[{count} bytes of output omitted]\n");
-        let reserve = notice(total).len();
+        let source_len = self.stdout_source.as_ref().map_or(text.len(), Vec::len);
+        let reserve = notice(source_len + self.stdout_omitted_bytes).len();
         let budget = max_bytes.min(text.len());
+        let head_end = self.stdout_gap.unwrap_or(text.len());
+        let tail_start = self.stdout_gap.unwrap_or(0);
         if budget < reserve {
-            text.truncate(text.floor_char_boundary(budget));
+            text.truncate(text.floor_char_boundary(budget.min(head_end)));
             return (text, true);
         }
         let side = (budget - reserve) / 2;
-        let head = &text[..text.floor_char_boundary(side)];
-        let tail = &text[text.ceil_char_boundary(text.len() - side)..];
-        let marker = notice(total - head.len() - tail.len());
+        // Lossy decoding can expand just one end. Neither displayed end may
+        // cross the gap already left by the collector.
+        let head = &text[..text.floor_char_boundary(side.min(head_end))];
+        let tail = &text[text.ceil_char_boundary((text.len() - side).max(tail_start))..];
+        let cut = head.len()..text.len() - tail.len();
+        let cut_bytes = self
+            .stdout_source
+            .as_deref()
+            .map_or(cut.len(), |source| source_bytes_in_cut(source, cut));
+        let marker = notice(self.stdout_omitted_bytes + cut_bytes);
         (format!("{head}{marker}{tail}"), true)
     }
+}
+
+// Only replacements inside the cut inflate its length. A literal U+FFFD
+// belongs to the valid part of a chunk and needs no correction.
+fn source_bytes_in_cut(source: &[u8], cut: std::ops::Range<usize>) -> usize {
+    let replacement_len = char::REPLACEMENT_CHARACTER.len_utf8();
+    let mut bytes = cut.len();
+    let mut offset = 0;
+    for chunk in source.utf8_chunks() {
+        offset += chunk.valid().len();
+        if offset >= cut.end {
+            break;
+        }
+        if cut.contains(&offset) {
+            bytes -= replacement_len - chunk.invalid().len();
+        }
+        offset += replacement_len;
+    }
+    bytes
 }
 
 /// The `git_status` result for `run`: the short status, or `(no changes)`,
@@ -453,6 +494,45 @@ mod tests {
 
         assert_eq!(run.stdout_omitted_bytes, 13);
         assert_eq!(run.stdout, "bad\u{fffd}nametail");
+    }
+
+    #[test]
+    fn git_status_counts_source_bytes_but_limits_decoded_text() {
+        // With core.quotePath=false the middle path contains one invalid byte.
+        let mut bytes = format!("?? {}\n?? middle-", "a".repeat(70)).into_bytes();
+        bytes.extend_from_slice(b"\xff\n");
+        bytes.extend_from_slice(format!("?? {}\n", "z".repeat(70)).as_bytes());
+        let run = StatusRun::default().with_stdout(&bytes, bytes.len(), 0);
+        let (text, truncated) = run.output(100);
+        assert!(truncated);
+        assert_eq!(
+            text,
+            format!(
+                "?? {}\n[92 bytes of output omitted]\n{}\n",
+                "a".repeat(31),
+                "z".repeat(33)
+            )
+        );
+
+        // Invalid bytes kept at either end take three display bytes apiece.
+        // A real U+FFFD in the gap still counts as three source bytes.
+        bytes[4] = 0xff;
+        bytes[156] = 0xff;
+        bytes[78..81].copy_from_slice("\u{fffd}".as_bytes());
+        for removed in [0, 8] {
+            let retained = [&bytes[..76], &bytes[76 + removed..]].concat();
+            let run = StatusRun::default().with_stdout(&retained, 76, removed);
+            let (text, truncated) = run.output(100);
+            assert!(truncated && text.len() <= 100);
+            assert_eq!(
+                text,
+                format!(
+                    "?? a\u{fffd}{}\n[96 bytes of output omitted]\n{}\u{fffd}zz\n",
+                    "a".repeat(27),
+                    "z".repeat(28)
+                )
+            );
+        }
     }
 
     #[test]

@@ -2368,6 +2368,11 @@ fn spawn_output_reader<R: Read + Send + 'static>(
                 }
                 Ok(0) => break,
                 Ok(n) => {
+                    if stream == ShellOutputStream::Stdout
+                        && output_store.capture_stdout(&buffer[..n])
+                    {
+                        continue;
+                    }
                     pending.extend_from_slice(&buffer[..n]);
                     drain_valid_utf8_output(&output_store, &task_id, stream, &mut pending);
                 }
@@ -2519,6 +2524,26 @@ fn process_exit_code(status: ShellExitStatus) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_status_stdout_capture_preserves_raw_filename_bytes() {
+        use orca_core::retained_output::RetainedOutput;
+
+        let bytes = b"?? middle-\xff\n";
+        let capture = Arc::new(std::sync::Mutex::new(RetainedOutput::new(128)));
+        let store = TaskOutputStore::with_stdout_capture(Arc::clone(&capture));
+        spawn_output_reader(
+            bytes.as_slice(),
+            store,
+            "git-status".into(),
+            ShellOutputStream::Stdout,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+        .join()
+        .unwrap();
+        assert_eq!(capture.lock().unwrap().snapshot().bytes, bytes);
+    }
 
     #[test]
     fn unavailable_shell_launch_error_keeps_probe_evidence() {

@@ -177,14 +177,19 @@ impl TaskOutputStore {
         route.map_or(Ok(()), |route| route.set_cursor(shell_id, cursor))
     }
 
+    /// Private Git sessions need the source bytes before the shell decodes them.
+    pub(crate) fn capture_stdout(&self, bytes: &[u8]) -> bool {
+        let Some(capture) = &self.stdout_capture else {
+            return false;
+        };
+        capture
+            .lock()
+            .expect("stdout capture poisoned")
+            .append(bytes);
+        true
+    }
+
     pub fn append_stdout(&self, task_id: &str, content: &str) -> io::Result<()> {
-        if let Some(capture) = &self.stdout_capture {
-            capture
-                .lock()
-                .expect("stdout capture poisoned")
-                .append(content.as_bytes());
-            return Ok(());
-        }
         self.append(task_id, TaskOutputStream::Stdout, content)
     }
 
