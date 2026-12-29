@@ -4,10 +4,10 @@ use std::fs;
 
 use serde_json::json;
 
-use crate::command_tools::{call, error, run};
+use crate::command_tools::{assert_page_cut, call, error, run, spill_dir};
 use crate::inspect::messages;
-use crate::risso::TestEnv;
-use crate::scripted_model::{Reply, Request, ScriptedModel, answer, calls};
+use crate::risso::{ExecRun, TestEnv};
+use crate::scripted_model::{Reply, Request, ScriptedModel, answer, calls, saved_result_tokens};
 
 /// What the tool sent back to the model for call `id`, in the request after
 /// the call.
@@ -620,6 +620,223 @@ fn file_e_011_patch_limits_admit_exactly_100_operations_and_one_mib() {
         env.read("large.txt") == line,
         "incorrect 1 MiB patch result"
     );
+}
+
+fn read_file(id: &str, path: &str) -> Reply {
+    call(id, "read_file", json!({"path": path}))
+}
+
+fn completion<'a>(run: &'a ExecRun, id: &str) -> &'a serde_json::Value {
+    run.events_of("tool.call.completed")
+        .into_iter()
+        .map(|event| &event["payload"])
+        .find(|payload| payload["id"] == id)
+        .unwrap_or_else(|| panic!("missing completion for {id}"))
+}
+
+#[test]
+fn file_e_012_numbered_crlf_pages_cover_the_file_and_byte_pages_are_refused() {
+    let env = TestEnv::new();
+    let lines: Vec<_> = (1..=300).map(|n| format!("row {n}")).collect();
+    env.write("lines.txt", &format!("{}\r\n", lines.join("\r\n")));
+    let page = |id: &str, offset| {
+        call(
+            id,
+            "read_file",
+            json!({"path": "lines.txt", "offset": offset, "limit": 100}),
+        )
+    };
+    let model = ScriptedModel::start([
+        page("first", 1),
+        page("second", 101),
+        page("third", 201),
+        page("past", 301),
+        call(
+            "bytes",
+            "read_file",
+            json!({"path": "lines.txt", "unit": "bytes", "offset": 1, "limit": 100}),
+        ),
+        answer("done"),
+    ]);
+    let run = env.exec(&model).prompt("Page through lines.txt.").run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    let pages = [
+        tool_result(&requests[1], "first"),
+        tool_result(&requests[2], "second"),
+        tool_result(&requests[3], "third"),
+    ];
+    for page in pages {
+        assert_eq!(page.split('\n').count(), 100);
+    }
+    let numbered: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, text)| format!("{}: {text}", i + 1))
+        .collect();
+    assert_eq!(pages.join("\n"), numbered.join("\n"));
+    assert_eq!(completion(&run, "past")["status"], "completed");
+    assert_eq!(
+        tool_result(&requests[4], "past"),
+        "[file has 300 lines; requested offset 301 is past end]"
+    );
+    let failure = error(&requests[5]);
+    assert!(
+        failure.contains("byte paging is only available for saved tool results"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn file_e_013_whole_reads_truncate_above_8192_bytes_even_with_history() {
+    const LIMIT: usize = 8192;
+    let env = TestEnv::new();
+    let exact = format!("head\n{}end", "一行!\n".repeat(1023));
+    let over = format!("{exact}!");
+    assert_eq!(exact.len(), LIMIT);
+    assert_eq!(over.len(), LIMIT + 1);
+    env.write("exact.txt", &exact);
+    env.write("over.txt", &over);
+    let model = ScriptedModel::start([
+        read_file("exact", "exact.txt"),
+        read_file("over", "over.txt"),
+        answer("done"),
+    ]);
+    let run = env.exec(&model).prompt("Read both files in full.").run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    assert!(
+        tool_result(&requests[1], "exact") == exact,
+        "8192-byte read changed"
+    );
+    assert_page_cut(&requests[2], &over, LIMIT);
+    assert_eq!(completion(&run, "over")["truncated"], true);
+
+    let long = format!("start{}{} end", " a".repeat(7000), " b".repeat(7000));
+    assert!(saved_result_tokens(&long) > 12_500);
+    env.write("long.txt", &long);
+    let model = ScriptedModel::start([read_file("long", "long.txt"), answer("done")]);
+    let run = env
+        .exec(&model)
+        .arg("--save-history")
+        .prompt("Read long.txt in full.")
+        .run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    assert_page_cut(&requests[1], &long, LIMIT);
+    assert_eq!(completion(&run, "long")["truncated"], true);
+    assert!(requests[1].saved_result_path().is_none());
+    let dir = spill_dir(&env, &run);
+    assert!(!dir.try_exists().unwrap() || fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+#[test]
+fn file_e_014_invalid_utf8_and_pdf_reads_fail_but_a_text_doc_reads_normally() {
+    let env = TestEnv::new();
+    // The bad byte is outside both ends of the retained preview.
+    let mut binary = vec![b'x'; 128 * 1024];
+    binary[64 * 1024] = 0xff;
+    env.write_bytes("data.bin", &binary);
+    env.write_bytes("report.pdf", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n%%EOF\n");
+    env.write("notes.doc", "Plain text.\n");
+    let model = ScriptedModel::start([
+        read_file("binary", "data.bin"),
+        read_file("pdf", "report.pdf"),
+        read_file("text", "notes.doc"),
+        answer("Finished reading."),
+    ]);
+    let run = env.exec(&model).prompt("Read the three files.").run();
+    run.expect(0, "success");
+    assert_eq!(run.message_text(), "Finished reading.");
+    let requests = model.finish();
+    let invalid = error(&requests[1]);
+    assert!(
+        invalid.contains("does not contain valid UTF-8"),
+        "{invalid}"
+    );
+    let pdf = error(&requests[2]);
+    assert!(
+        pdf.contains("PDF") && pdf.contains("read it with read_document"),
+        "{pdf}"
+    );
+    assert_eq!(tool_result(&requests[3], "text"), "Plain text.\n");
+}
+
+#[test]
+fn file_e_015_failed_reads_report_each_requested_path_and_leave_the_workspace_intact() {
+    let env = TestEnv::new();
+    let original = env.read("README.md");
+    let folder = env.workspace().join("empty-dir");
+    fs::create_dir(&folder).unwrap();
+    let reads = [
+        ("absent", "absent.txt"),
+        ("directory", "empty-dir"),
+        ("missing-parent", "missing/a.txt"),
+        ("file-parent", "README.md/x"),
+        ("backtrack", "README.md/../README.md"),
+    ];
+    let model = ScriptedModel::start(
+        reads
+            .iter()
+            .map(|(id, path)| read_file(id, path))
+            .chain([answer("Finished trying all paths.")]),
+    );
+    let run = env.exec(&model).prompt("Try reading each path.").run();
+    run.expect(0, "success");
+    assert_eq!(run.message_text(), "Finished trying all paths.");
+    let requests = model.finish();
+    for ((id, path), request) in reads.into_iter().zip(&requests[1..]) {
+        let failure = tool_result(request, id);
+        assert!(
+            failure.starts_with("ERROR:") && failure.contains(path),
+            "{path}: {failure}"
+        );
+    }
+    let mut names: Vec<_> = fs::read_dir(env.workspace())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["README.md", "empty-dir"]);
+    assert_eq!(env.read("README.md"), original);
+    assert!(fs::read_dir(folder).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn file_e_016_read_follows_a_workspace_recreated_at_the_same_path() {
+    use crate::command_tools::result;
+    use crate::risso::platform_command;
+
+    let env = TestEnv::new();
+    // Literal targets let Risso check both deletions before the command runs.
+    let path = format!(
+        "'{}'",
+        env.workspace().display().to_string().replace('\'', "'\\''")
+    );
+    let recreate = platform_command(
+        &format!(
+            "rm {path}/README.md && cd .. && rmdir {path} && mkdir {path} && \
+             printf 'recloned\\n' > {path}/README.md"
+        ),
+        "",
+    );
+    let model = ScriptedModel::start([
+        call("recreate", "bash", json!({"command": recreate})),
+        read_file("read", "README.md"),
+        answer("done"),
+    ]);
+    // TestEnv's --mode full-auto lets the command write the workspace's parent.
+    let run = env
+        .exec(&model)
+        .prompt("Recreate the workspace and read its new README.")
+        .run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    let command = result(&requests[1]);
+    assert_eq!(command["exit_code"], 0, "{command}");
+    assert_eq!(env.read("README.md"), "recloned\n");
+    assert_eq!(tool_result(&requests[2], "read"), "recloned\n");
 }
 
 #[test]
