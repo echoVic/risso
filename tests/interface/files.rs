@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::command_tools::{call, error, run};
+use crate::command_tools::{call, command_id, error, result, run, task_id};
 use crate::inspect::messages;
 use crate::risso::{ExecRun, TestEnv, platform_command};
-use crate::scripted_model::{Request, ScriptedModel, answer, calls};
+use crate::scripted_model::{Reply, Request, ScriptedModel, answer, calls};
 
 fn tools(request: &Request) -> &[Value] {
     request.json()["tools"]
@@ -449,6 +449,11 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
         ),
         call("patch", "apply_patch", json!({"input": patch})),
         call(
+            "overwrite",
+            "write_file",
+            json!({"path":"note.txt", "content":"replaced\n"}),
+        ),
+        call(
             "large",
             "write_file",
             json!({"path":"large.txt", "content":"small\n"}),
@@ -471,6 +476,7 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
             ("new", "write_file", "completed"),
             ("change", "edit", "completed"),
             ("patch", "apply_patch", "completed"),
+            ("overwrite", "write_file", "completed"),
             ("large", "write_file", "completed"),
             ("zero", "bash", "completed"),
             ("three", "bash", "failed"),
@@ -488,12 +494,13 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
             );
         }
     }
-    assert_eq!(completed[6]["exit_code"], 0);
-    assert_eq!(completed[7]["exit_code"], 3);
+    assert_eq!(completed[7]["exit_code"], 0);
+    assert_eq!(completed[8]["exit_code"], 3);
     for (payload, changes) in [
         (completed[2], &["+before"][..]),
         (completed[3], &["-before", "+after"][..]),
         (completed[4], &["-after", "+patched"][..]),
+        (completed[5], &["-patched", "+replaced"][..]),
     ] {
         let diff = payload["diff"]
             .as_str()
@@ -503,7 +510,7 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
         let new = lines.next().expect("new file header");
         assert!(
             matches!(old, "--- a/note.txt" | "--- note.txt")
-                || (payload["name"] == "write_file" && old == "--- /dev/null"),
+                || (payload["id"] == "new" && old == "--- /dev/null"),
             "{diff}"
         );
         assert!(matches!(new, "+++ b/note.txt" | "+++ note.txt"), "{diff}");
@@ -514,7 +521,7 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
         );
         assert_eq!(lines.collect::<Vec<_>>(), changes, "{diff}");
     }
-    let note = completed[5]["diff"].as_str().expect("omitted diff note");
+    let note = completed[6]["diff"].as_str().expect("omitted diff note");
     assert!(
         note.starts_with("[Diff preview omitted for large.txt: input exceeds ")
             && note.ends_with(" bytes]"),
@@ -605,7 +612,7 @@ fn latest_reminders<'a>(request: &'a Request, id: &str) -> Vec<&'a str> {
 }
 
 #[test]
-fn file_i_008_repeat_reminders_follow_identical_reads_reset_on_change_and_exempt_task_list() {
+fn file_i_008_repeat_reminders_count_consecutive_reads_and_ignore_task_polls() {
     let env = TestEnv::new();
     env.write("other.txt", "another file");
     let reads = (1..=11).map(|n| {
@@ -636,13 +643,87 @@ fn file_i_008_repeat_reminders_follow_identical_reads_reset_on_change_and_exempt
         assert_eq!(reminders, expected, "read {n}");
     }
 
-    let polls = (1..=8).map(|n| call(&format!("poll-{n}"), "task_list", json!({})));
-    let requests = run(&env, polls.chain([answer("done")]));
-    for (n, request) in requests.iter().enumerate().skip(1) {
-        let reminders = latest_reminders(request, &format!("poll-{n}"));
-        assert!(request.last_tool_json().expect("task_list result")["tasks"].is_array());
-        assert!(reminders.is_empty(), "task_list {n}: {reminders:?}");
+    let third = latest_reminders(&requests[3], "read-3");
+    // Poll a finished command. Running calls are exempt even without the polling rule.
+    let mut replies = vec![call(
+        "command",
+        "bash",
+        json!({"command":"exit 0", "yield_time_ms":30000}),
+    )];
+    let paths = [
+        "README.md",
+        "README.md",
+        "other.txt",
+        "README.md",
+        "README.md",
+    ];
+    for (i, path) in paths.iter().enumerate() {
+        replies.push(call(
+            &format!("read-{i}"),
+            "read_file",
+            json!({"path":path}),
+        ));
     }
+    let tools = ["task_wait", "task_read_output", "task_list"];
+    for tool in tools {
+        for n in 1..=8 {
+            replies.push(Reply::from_request(move |request| {
+                let args = match tool {
+                    "task_wait" => {
+                        json!({"task_ids":[command_id(request, "command")], "wait_ms":0})
+                    }
+                    "task_read_output" => {
+                        json!({"task_id":command_id(request, "command"), "cursor":0})
+                    }
+                    _ => json!({}),
+                };
+                call(&format!("{tool}-{n}"), tool, args)
+            }));
+        }
+    }
+    replies.push(call(
+        "after-polls",
+        "read_file",
+        json!({"path":"README.md"}),
+    ));
+    replies.push(answer("done"));
+
+    let requests = run(&env, replies);
+    let command = result(&requests[1]);
+    assert_eq!(command["exit_code"], 0);
+    let mut results = requests[2..].iter();
+    for (i, path) in paths.iter().enumerate() {
+        let request = results.next().expect("read result");
+        assert_eq!(request.last_tool_content(), Some(env.read(path).as_str()));
+        let reminders = latest_reminders(request, &format!("read-{i}"));
+        assert!(reminders.is_empty(), "A,A,B,A,A at {i}: {reminders:?}");
+    }
+    for tool in tools {
+        for n in 1..=8 {
+            let request = results.next().expect("poll result");
+            let poll = result(request);
+            if tool == "task_list" {
+                assert!(poll["tasks"].is_array());
+            } else {
+                let task = if tool == "task_wait" {
+                    &poll["tasks"][0]
+                } else {
+                    &poll
+                };
+                assert_eq!(task_id(task), task_id(&command));
+                assert_eq!(task["exit_code"], 0, "{tool} {n}: {poll}");
+            }
+            let reminders = latest_reminders(request, &format!("{tool}-{n}"));
+            assert!(reminders.is_empty(), "{tool} {n}: {reminders:?}");
+        }
+    }
+    let after = results.next().expect("read after the polls");
+    assert_eq!(after.last_tool_content(), Some("# Test workspace\n"));
+    assert_eq!(
+        latest_reminders(after, "after-polls"),
+        third,
+        "polls must preserve the two-read streak"
+    );
 }
 
 #[test]

@@ -626,10 +626,10 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `the_fifth_reminder_includes_the_arguments` | delete: FILE-I-008 |
 | `reminders_wait_until_every_tool_in_the_assistant_group_has_settled` | delete: FILE-I-008 |
 | `reminder_streak_survives_compaction_of_older_tool_groups` | other: conversations on disk |
-| `a_different_call_resets_the_count` | delete: FILE-I-008 |
+| `a_different_call_resets_the_count` | delete: FILE-I-008 (A, A, B, A, A gives no reminder because changing the path resets the streak) |
 | `a_user_message_resets_the_count` | other: turn |
 | `argument_key_order_does_not_change_the_key` | other: final sweep |
-| `task_wait_never_triggers_a_reminder` | delete: FILE-I-008 |
+| `task_wait_never_triggers_a_reminder` | delete: FILE-I-008 (eight calls each to task_wait, task_read_output and task_list give no reminder and preserve the read streak) |
 | `the_reminder_survives_resume_as_a_system_message` | other: conversations on disk |
 | `tool_result_persistence_failure_keeps_the_live_result_and_marks_degraded` | other: conversations on disk |
 | `record_assistant_response_rejects_empty_payload` | other: turn |
@@ -1446,7 +1446,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `write_creates_file` | delete: FILE-E-003 |
 | `write_creates_parent_dirs` | delete: FILE-E-003 |
 | `write_rejects_path_escape` | other: permissions and safety |
-| `overwrite_emits_committed_file_change_preview` | delete: FILE-I-006 |
+| `overwrite_emits_committed_file_change_preview` | delete: FILE-I-006 (the write_file overwrite of note.txt produces a unified diff naming the file with -patched and +replaced) |
 | `a_relative_link_to_a_file_outside_is_refused_and_the_file_is_kept` | other: permissions and safety |
 | `a_dangling_folder_link_outside_is_refused_and_nothing_is_created` | other: permissions and safety |
 | `a_parent_component_after_a_link_is_taken_out_before_the_link_is_followed` | other: permissions and safety |

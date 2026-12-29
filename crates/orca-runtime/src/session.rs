@@ -2826,6 +2826,19 @@ mod tests {
                 let mut writer = SessionWriter::start(cwd.path(), "mock", None, "prompt").unwrap();
                 writer.enter_turn(TurnId::new());
                 let mut conversation = Conversation::new();
+                // Resume rebuilds the streak separately from the live tool loop.
+                for (poll, args) in [
+                    (ToolName::TaskWait, r#"{"task_ids":["task-1"]}"#),
+                    (ToolName::TaskReadOutput, r#"{"task_id":"task-1"}"#),
+                ] {
+                    record_call(&mut conversation, Some(&mut writer), poll, args);
+                    let transcript = history::load_session("latest").unwrap();
+                    let resumed = history::resume_conversation(&transcript, "system prompt".into());
+                    assert!(
+                        resumed.repeat_tool_streak.is_none(),
+                        "poll started a streak: {args}"
+                    );
+                }
                 for _ in 0..3 {
                     record_call(
                         &mut conversation,
