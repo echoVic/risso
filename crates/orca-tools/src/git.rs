@@ -126,10 +126,17 @@ impl StatusRun {
             return self;
         }
         let (head, tail) = bytes.split_at(head_bytes);
-        let end = match std::str::from_utf8(head) {
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            _ => head.len(),
-        };
+        // An incomplete UTF-8 character has at most three bytes. Check only
+        // that suffix so an invalid byte earlier in a path cannot hide it.
+        let last_lead = (head.len().saturating_sub(3)..head.len())
+            .rev()
+            .find(|&i| head[i] & 0xc0 != 0x80);
+        let mut end = head.len();
+        if let Some(lead) = last_lead
+            && std::str::from_utf8(&head[lead..]).is_err_and(|error| error.error_len().is_none())
+        {
+            end = lead;
+        }
         let start = tail.iter().take_while(|byte| **byte & 0xc0 == 0x80).count();
         self.stdout = String::from_utf8_lossy(&head[..end]).into_owned();
         self.stdout
@@ -425,6 +432,29 @@ mod tests {
                 .is_some_and(|error| error.contains("safe.bareRepository")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn git_status_capture_counts_both_partial_characters_at_the_gap() {
+        // The gap removes the last byte of 乙 and the first byte of 丙.
+        let full = "甲乙丙丁".as_bytes();
+        let retained = [&full[..5], &full[7..]].concat();
+        let run = StatusRun::default().with_stdout(&retained, 5, 2);
+
+        assert_eq!(run.stdout, "甲丁");
+        assert_eq!(run.stdout_omitted_bytes, "乙丙".len());
+    }
+
+    #[test]
+    fn git_status_capture_trims_a_split_character_after_an_invalid_byte() {
+        // The head ends three bytes into a four-byte character. An earlier
+        // invalid byte in a path is decoded lossily and stays in the head.
+        let head = b"bad\xffname\xf0\x9f\x98";
+        let retained = [head.as_slice(), b"tail"].concat();
+        let run = StatusRun::default().with_stdout(&retained, head.len(), 10);
+
+        assert_eq!(run.stdout_omitted_bytes, 13);
+        assert_eq!(run.stdout, "bad\u{fffd}nametail");
     }
 
     #[test]

@@ -1183,18 +1183,26 @@ fn file_e_025_git_status_reports_changes_counts_omitted_bytes_and_reports_a_clea
     env.write("new.txt", "new\n");
     assert_eq!(status(), " M README.md\n?? new.txt\n");
 
-    // Each added status line takes 32 bytes. Both cuts land inside Chinese
-    // characters before rounding to UTF-8 boundaries.
+    // With 36-byte lines, retaining the first and last 4 KiB of Git's raw
+    // output splits a Chinese character on each side of the gap.
     for i in 0..400 {
-        env.write(&format!("中文文件名测试{i:03}.txt"), "new\n");
+        env.write(&format!("中文文件名测试{i:03}abcd.txt"), "new\n");
     }
     let full = env.git(&["status", "--short"]);
-    assert!(full.len() > 8192 && full.contains("中文文件名测试"));
+    let side = 4 * 1024;
+    assert!(full.len() > 2 * side && full.contains("中文文件名测试"));
+    assert!(!full.is_char_boundary(side), "capture must split the head");
+    assert!(
+        !full.is_char_boundary(full.len() - side),
+        "capture must split the tail"
+    );
     let long = status();
     env.git_commit("all changes");
     assert_eq!(status(), "(no changes)");
 
-    let page = long.strip_suffix("\n[output truncated]").unwrap_or(&long);
+    let page = long
+        .strip_suffix("\n[output truncated]")
+        .expect("git_status truncation mark");
     let (head, rest) = page.split_once("\n[").expect("omission after the head");
     let (notice, tail) = rest.split_once("]\n").expect("tail after the omission");
     assert!(head.contains("中文") && full.starts_with(head));
