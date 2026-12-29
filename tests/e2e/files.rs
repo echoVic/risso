@@ -840,6 +840,336 @@ fn file_e_016_read_follows_a_workspace_recreated_at_the_same_path() {
 }
 
 #[test]
+fn file_e_017_glob_sorts_workspace_paths_and_completes_empty_searches() {
+    let env = TestEnv::new();
+    for path in [
+        "z.rs",
+        "src/main.rs",
+        "src/deep/库.rs",
+        "a.rs",
+        "src/notes.txt",
+    ] {
+        env.write(path, "");
+    }
+    let model = ScriptedModel::start([
+        calls(&[
+            ("all", "glob", r#"{"pattern":"**/*.rs"}"#),
+            ("empty", "glob", r#"{"pattern":"**/*.rs","path":""}"#),
+            ("src", "glob", r#"{"pattern":"**/*.rs","path":"src"}"#),
+            (
+                "missing",
+                "glob",
+                r#"{"pattern":"**/*.rs","path":"missing"}"#,
+            ),
+            ("absent", "glob", r#"{"pattern":"**/*.py"}"#),
+        ]),
+        answer("done"),
+    ]);
+    let run = env.exec(&model).prompt("Find the Rust files.").run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    let src = "src/deep/库.rs\nsrc/main.rs";
+    for id in ["all", "empty"] {
+        assert_eq!(
+            tool_result(&requests[1], id),
+            format!("a.rs\n{src}\nz.rs"),
+            "{id}"
+        );
+    }
+    assert_eq!(tool_result(&requests[1], "src"), src);
+    for id in ["missing", "absent"] {
+        assert_eq!(tool_result(&requests[1], id), "(no matches)", "{id}");
+        assert_eq!(completion(&run, id)["status"], "completed", "{id}");
+    }
+}
+
+/// Follow the first page's continuation and check every record before it.
+fn next_page(tool: &'static str, pattern: &'static str, expected: &[String]) -> Reply {
+    let count = expected.len();
+    let expected = expected.join("\n");
+    Reply::from_request(move |request| {
+        let page = tool_result(request, "first");
+        let page = page.strip_suffix("\n[output truncated]").unwrap_or(page);
+        let (records, notice) = page.rsplit_once('\n').expect("page and continuation");
+        assert_eq!(records, expected);
+        let offset: usize = notice
+            .split_once("use offset=")
+            .and_then(|(_, rest)| rest.strip_suffix(" to continue]"))
+            .unwrap_or_else(|| panic!("missing offset in {notice}"))
+            .parse()
+            .unwrap();
+        assert_eq!(offset, count);
+        call("next", tool, json!({"pattern": pattern, "offset": offset}))
+    })
+}
+
+#[test]
+fn file_e_018_glob_pages_after_500_and_zero_returns_all_paths() {
+    let env = TestEnv::new();
+    let paths: Vec<_> = (0..500).map(|i| format!("set/{i:03}.rs")).collect();
+    for path in &paths {
+        env.write(path, "");
+    }
+    env.write("z.rs", "");
+    let requests = run(
+        &env,
+        [
+            call("first", "glob", json!({"pattern": "**/*.rs"})),
+            next_page("glob", "**/*.rs", &paths),
+            call(
+                "exact",
+                "glob",
+                json!({"pattern": "**/*.rs", "path": "set"}),
+            ),
+            call(
+                "all",
+                "glob",
+                json!({"pattern": "**/*.rs", "head_limit": 0}),
+            ),
+            answer("done"),
+        ],
+    );
+    assert_eq!(tool_result(&requests[2], "next"), "z.rs");
+    let first = paths.join("\n");
+    assert_eq!(tool_result(&requests[3], "exact"), first);
+    assert_eq!(tool_result(&requests[4], "all"), format!("{first}\nz.rs"));
+}
+
+#[test]
+fn file_e_019_fuzzy_glob_ranks_paths_and_scopes_the_query_to_docs() {
+    let env = TestEnv::new();
+    for path in [
+        "rcm.txt",
+        "runtime/config/mod.rs",
+        "docs/runtime/config/mod.md",
+        "docs/.rcm",
+        "mcr.txt",
+    ] {
+        env.write(path, "");
+    }
+    fs::create_dir(env.workspace().join("docs/rcm")).unwrap();
+    let requests = run(
+        &env,
+        [
+            call("all", "glob", json!({"mode": "fuzzy", "query": "rcm"})),
+            call(
+                "docs",
+                "glob",
+                json!({"mode": "fuzzy", "query": "rcm", "path": "docs"}),
+            ),
+            answer("done"),
+        ],
+    );
+    assert_eq!(
+        tool_result(&requests[1], "all"),
+        "rcm.txt\ndocs/rcm/\nruntime/config/mod.rs\ndocs/runtime/config/mod.md"
+    );
+    assert_eq!(
+        tool_result(&requests[2], "docs"),
+        "docs/rcm/\ndocs/runtime/config/mod.md"
+    );
+}
+
+#[test]
+fn file_e_020_grep_without_rg_reports_workspace_relative_lines_for_every_search_root() {
+    let env = TestEnv::new();
+    let empty_bin = env.root().join("empty-bin");
+    fs::create_dir(&empty_bin).unwrap();
+    env.write("src/z.rs", "// examples\nload_config();\n");
+    env.write("src/a.rs", "fn load_config() {}\n\nload_config();\n");
+    env.write("main.rs", "let config = load_config();\n");
+    let absolute = json!({"pattern": "load_config", "path": env.workspace().join("src")});
+    let model = ScriptedModel::start([
+        calls(&[
+            ("all", "grep", r#"{"pattern":"load_config"}"#),
+            ("empty", "grep", r#"{"pattern":"load_config","path":""}"#),
+            ("dot", "grep", r#"{"pattern":"load_config","path":"."}"#),
+            ("src", "grep", r#"{"pattern":"load_config","path":"./src"}"#),
+            ("absolute", "grep", &absolute.to_string()),
+            (
+                "file",
+                "grep",
+                r#"{"pattern":"load_config","path":"src/z.rs"}"#,
+            ),
+            (
+                "missing",
+                "grep",
+                r#"{"pattern":"load_config","path":"missing"}"#,
+            ),
+            ("absent", "grep", r#"{"pattern":"missing_function"}"#),
+        ]),
+        answer("done"),
+    ]);
+    let run = env
+        .exec(&model)
+        .env("PATH", empty_bin)
+        .prompt("Find load_config.")
+        .run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    let file = "src/z.rs:2:load_config();";
+    let src = format!("src/a.rs:1:fn load_config() {{}}\nsrc/a.rs:3:load_config();\n{file}");
+    for id in ["all", "empty", "dot"] {
+        assert_eq!(
+            tool_result(&requests[1], id),
+            format!("main.rs:1:let config = load_config();\n{src}"),
+            "{id}"
+        );
+    }
+    assert_eq!(tool_result(&requests[1], "file"), file);
+    for id in ["missing", "absent"] {
+        assert_eq!(tool_result(&requests[1], id), "(no matches)", "{id}");
+        assert_eq!(completion(&run, id)["status"], "completed", "{id}");
+    }
+    for id in ["src", "absolute"] {
+        assert_eq!(tool_result(&requests[1], id), src, "{id}");
+    }
+}
+
+#[test]
+fn file_e_021_grep_treats_leading_dashes_as_patterns_and_dash_as_a_file() {
+    let env = TestEnv::new();
+    env.write("script.sh", "touch pwned\n");
+    env.write("notes.txt", "option --pre=sh\n");
+    env.write("lib.rs", "fn load() -> Result<()> {\n");
+    env.write("-", "first\nneedle in dash\n");
+    let requests = run(
+        &env,
+        [
+            call("option", "grep", json!({"pattern": "--pre=sh"})),
+            call("arrow", "grep", json!({"pattern": "-> Result"})),
+            call("regex", "grep", json!({"pattern": "-> Res.lt"})),
+            call("dash", "grep", json!({"pattern": "needle", "path": "-"})),
+            answer("done"),
+        ],
+    );
+    assert!(!env.workspace().join("pwned").try_exists().unwrap());
+    assert_eq!(
+        tool_result(&requests[1], "option"),
+        "notes.txt:1:option --pre=sh"
+    );
+    for (index, id) in [(2, "arrow"), (3, "regex")] {
+        assert_eq!(
+            tool_result(&requests[index], id),
+            "lib.rs:1:fn load() -> Result<()> {"
+        );
+    }
+    assert_eq!(tool_result(&requests[4], "dash"), "-:2:needle in dash");
+}
+
+#[test]
+fn file_e_022_grep_pages_in_path_order_only_when_there_are_more_than_250_hits() {
+    let env = TestEnv::new();
+    let mut expected = Vec::new();
+    for path in ["a", "b"] {
+        let lines: Vec<_> = (1..=125).map(|i| format!("item {i}")).collect();
+        env.write(path, &lines.join("\n"));
+        expected.extend(
+            lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| format!("{path}:{}:{line}", i + 1)),
+        );
+    }
+    env.write("c", "extra\n");
+    let requests = run(
+        &env,
+        [
+            call("first", "grep", json!({"pattern": "item|extra"})),
+            next_page("grep", "item|extra", &expected),
+            call("exact", "grep", json!({"pattern": "item"})),
+            answer("done"),
+        ],
+    );
+    assert_eq!(tool_result(&requests[2], "next"), "c:1:extra");
+    assert_eq!(tool_result(&requests[3], "exact"), expected.join("\n"));
+}
+
+#[test]
+fn file_e_023_grep_resumes_at_the_first_line_outside_the_byte_budget() {
+    let env = TestEnv::new();
+    let lines: Vec<_> = (1..=32)
+        .map(|i| format!("hit {i:02} {}", "x".repeat(400)))
+        .collect();
+    env.write("log", &lines.join("\n"));
+    let expected: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("log:{}:{line}", i + 1))
+        .collect();
+    // 19 records and the notice fit in 8 KiB. A 20th record alone crosses the limit.
+    assert!(expected[..19].join("\n").len() + 60 <= 8192);
+    assert!(expected[..20].join("\n").len() > 8192);
+    let requests = run(
+        &env,
+        [
+            call("first", "grep", json!({"pattern": "hit"})),
+            next_page("grep", "hit", &expected[..19]),
+            answer("done"),
+        ],
+    );
+    assert_eq!(tool_result(&requests[2], "next"), expected[19..].join("\n"));
+
+    env.write_user_config("[tools]\noutput_truncation = { mode = \"bytes\", limit = 128 }\n");
+    let model = ScriptedModel::start([
+        call("tiny", "grep", json!({"pattern": "hit 01"})),
+        answer("done"),
+    ]);
+    let run = env.exec(&model).prompt("Look up the first hit.").run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    assert_eq!(completion(&run, "tiny")["status"], "failed");
+    let failure = error(&requests[1]);
+    assert!(failure.contains("output budget is too small"), "{failure}");
+}
+
+#[test]
+fn file_e_024_grep_honors_ignore_rules_and_git_boundaries_from_a_subfolder_too() {
+    let env = TestEnv::new();
+    env.git_repo(
+        Some("/sub/ignored.txt\n"),
+        Some("skip.txt\n!.keep\n!.git/\n"),
+    );
+    for path in [
+        "sub/ignored.txt",
+        "sub/visible.txt",
+        "skip.txt",
+        ".hidden",
+        ".keep",
+        ".git/private.txt",
+    ] {
+        env.write(path, "needle\n");
+    }
+    let model = ScriptedModel::start([
+        call("root", "grep", json!({"pattern": "needle"})),
+        call(
+            "git",
+            "grep",
+            json!({"pattern": "needle", "path": ".git/private.txt"}),
+        ),
+        answer("done"),
+        call("sub", "grep", json!({"pattern": "needle"})),
+        answer("done"),
+    ]);
+    env.exec(&model)
+        .prompt("Search the repository.")
+        .run()
+        .expect(0, "success");
+    env.exec(&model)
+        .current_dir(&env.workspace().join("sub"))
+        .prompt("Search this folder.")
+        .run()
+        .expect(0, "success");
+    let requests = model.finish();
+    assert_eq!(
+        tool_result(&requests[1], "root"),
+        ".keep:1:needle\nsub/visible.txt:1:needle"
+    );
+    assert_eq!(tool_result(&requests[2], "git"), "(no matches)");
+    assert_eq!(tool_result(&requests[4], "sub"), "visible.txt:1:needle");
+}
+
+#[test]
 fn file_e_028_write_tools_keep_repository_and_agent_settings_read_only() {
     let env = TestEnv::new();
     // What the shell sandbox keeps read-only: repository metadata, including

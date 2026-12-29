@@ -1023,6 +1023,13 @@
       "windows-test-portability"
     ],
     [
+      "interface-files-unreadable-mode",
+      "tests/interface/files.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "risso-run-limit-kill-unix-libc",
       "tests/support/risso.rs",
       "unix_libc_process",
