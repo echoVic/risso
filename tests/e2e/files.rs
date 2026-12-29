@@ -1,28 +1,47 @@
 //! Block 2, file tools: `docs/testing/cases/02-files.md`.
 
+use std::fs;
+
 use serde_json::json;
 
+use crate::command_tools::{call, error, run};
 use crate::inspect::messages;
 use crate::risso::TestEnv;
-use crate::scripted_model::{ScriptedModel, answer};
+use crate::scripted_model::{Reply, Request, ScriptedModel, answer, calls};
 
 /// What the tool sent back to the model for call `id`, in the request after
 /// the call.
-fn tool_result(request: &crate::scripted_model::Request, id: &str) -> String {
+fn tool_result<'a>(request: &'a Request, id: &str) -> &'a str {
     messages(request)
         .iter()
         .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
-        .map(|message| message["content"].to_string())
+        .and_then(|message| message["content"].as_str())
         .unwrap_or_else(|| panic!("no tool result for {id}: {:#?}", messages(request)))
+}
+
+fn as_calls(batch: &[(String, &str, String)]) -> Reply {
+    let batch: Vec<_> = batch
+        .iter()
+        .map(|(id, name, args)| (id.as_str(), *name, args.as_str()))
+        .collect();
+    calls(&batch)
+}
+
+fn write_file(id: &str, path: &str, content: &str) -> Reply {
+    call(id, "write_file", json!({"path": path, "content": content}))
+}
+
+fn edit(id: &str, path: &str, old: &str, new: &str) -> Reply {
+    call(
+        id,
+        "edit",
+        json!({"path": path, "old_text": old, "new_text": new}),
+    )
 }
 
 #[cfg(unix)]
 #[test]
 fn file_e_001_write_file_does_not_follow_a_link_out_of_the_workspace() {
-    use std::fs;
-
-    use crate::scripted_model::calls;
-
     let env = TestEnv::new();
     // A folder next to the workspace, which links reach as `../outside`.
     let outside = env.root().join("outside");
@@ -94,6 +113,259 @@ fn file_e_001_write_file_does_not_follow_a_link_out_of_the_workspace() {
     assert_eq!(through_inside_link.completed()["writes_applied"], true);
 }
 
+#[cfg(unix)]
+#[test]
+fn file_e_002_reads_and_listings_stay_inside_the_workspace() {
+    const SECRET: &str = "private-neighbor-content";
+    const INSIDE: &str = "%PDF-1.4 needle in the workspace";
+    let env = TestEnv::new();
+    env.write_user_config("[tools]\ndeepseek_web = false\n");
+    let outside = env.root().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(
+        outside.join("secret.pdf"),
+        format!("%PDF-1.4 needle {SECRET}"),
+    )
+    .unwrap();
+    env.link("../outside", "out-dir");
+    env.link("../outside/secret.pdf", "out.pdf");
+    env.write("inside.pdf", INSIDE);
+    env.link("inside.pdf", "alias.pdf");
+    env.hard_link("inside.pdf", "hard.pdf");
+
+    let reads = |id: &str, path: &str| {
+        let file = json!({"path": path}).to_string();
+        let search = json!({"path": path, "pattern": "needle"}).to_string();
+        [
+            (format!("{id}-read"), "read_file", file.clone()),
+            (format!("{id}-document"), "read_document", file),
+            (format!("{id}-grep"), "grep", search),
+        ]
+    };
+    let mut refused = Vec::new();
+    for (id, dir) in [
+        ("parent", "../outside"),
+        ("absolute", outside.to_str().unwrap()),
+        ("link", "out-dir"),
+    ] {
+        refused.extend(reads(id, &format!("{dir}/secret.pdf")));
+        let search = json!({"path": dir, "pattern": "needle"}).to_string();
+        refused.push((format!("{id}-grep-dir"), "grep", search));
+        // list_files shares glob's argument schema, including the required pattern.
+        let listing = json!({"path": dir, "pattern": "**/*"}).to_string();
+        refused.push((format!("{id}-glob"), "glob", listing.clone()));
+        refused.push((format!("{id}-list"), "list_files", listing));
+    }
+    // A link at the file itself as well as one in a parent folder.
+    refused.extend(reads("file-link", "out.pdf"));
+    let inside = [reads("alias", "alias.pdf"), reads("hard", "hard.pdf")].concat();
+    let deepseek = ScriptedModel::start([]);
+    let model = ScriptedModel::start([
+        as_calls(&refused),
+        calls(&[
+            ("glob", "glob", r#"{"path":".","pattern":"**/*"}"#),
+            ("list", "list_files", r#"{"path":".","pattern":"*"}"#),
+        ]),
+        as_calls(&inside),
+        answer("done"),
+    ]);
+    let run = env
+        .exec(&model)
+        .env(orca_tools::TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url())
+        .prompt("Read, search and list the linked files.")
+        .run();
+    run.expect(0, "success");
+    assert!(!run.stdout.contains(SECRET) && !run.stderr.contains(SECRET));
+    let requests = model.finish();
+    assert!(deepseek.finish().is_empty());
+    for request in &requests {
+        assert!(request.multipart.is_none());
+        assert!(
+            !request.json().to_string().contains(SECRET),
+            "outside content leaked"
+        );
+    }
+    for (id, _, args) in &refused {
+        let result = tool_result(&requests[1], id);
+        assert!(
+            result.starts_with("ERROR:") && result.contains("escapes workspace"),
+            "{id} {args}: {result}"
+        );
+    }
+    for id in ["glob", "list"] {
+        let listing = tool_result(&requests[2], id);
+        assert!(
+            !listing.starts_with("ERROR:") && listing.lines().any(|line| line == "inside.pdf"),
+            "{id}: {listing}"
+        );
+        for hidden in ["out-dir", "out.pdf", "secret.pdf"] {
+            assert!(!listing.contains(hidden), "{id}: {listing}");
+        }
+    }
+    for (id, tool, _) in &inside {
+        let result = tool_result(&requests[3], id);
+        if *tool == "read_document" {
+            // Only a PDF opened successfully reaches the OCR access check.
+            assert!(
+                result.contains("OCR") && result.contains("deepseek_web on"),
+                "{id}: {result}"
+            );
+        } else {
+            assert!(
+                !result.starts_with("ERROR:") && result.contains(INSIDE),
+                "{id}: {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn file_e_003_write_creates_parents_and_overwrites_while_edit_replaces_one_match() {
+    let env = TestEnv::new();
+    let path = "项目 资料/第一 章/说明.txt";
+    let mixed = "第一行\r\nsecond\n末尾\r\n";
+    let replacement = "全新内容\n";
+    env.write("existing.txt", "a longer file with trailing bytes\n");
+    env.write("edit.txt", "before\r\none old passage\nafter\n");
+
+    let requests = run(
+        &env,
+        [
+            write_file("create", path, mixed),
+            write_file("overwrite", "existing.txt", replacement),
+            edit("replace", "edit.txt", "old passage", "new phrase"),
+            answer("done"),
+        ],
+    );
+
+    assert_eq!(env.read(path), mixed);
+    assert_eq!(env.read("existing.txt"), replacement);
+    assert_eq!(env.read("edit.txt"), "before\r\none new phrase\nafter\n");
+    assert_eq!(
+        tool_result(&requests[1], "create"),
+        format!("wrote {} bytes to {path}", mixed.len())
+    );
+    assert_eq!(
+        tool_result(&requests[2], "overwrite"),
+        format!("wrote {} bytes to existing.txt", replacement.len())
+    );
+    assert_eq!(tool_result(&requests[3], "replace"), "edited edit.txt");
+}
+
+#[test]
+fn file_e_004_failed_edits_explain_each_reason_and_the_task_continues() {
+    let env = TestEnv::new();
+    let original = "repeat\r\nrepeat\n";
+    for path in ["absent.txt", "twice.txt", "empty.txt"] {
+        env.write(path, original);
+    }
+    let model = ScriptedModel::start([
+        edit("absent", "absent.txt", "no match", "new"),
+        edit("twice", "twice.txt", "repeat", "new"),
+        edit("empty", "empty.txt", "", "new"),
+        edit("missing", "missing.txt", "old", "new"),
+        answer("Edits failed, task finished."),
+    ]);
+    let run = env.exec(&model).prompt("Try all four edits.").run();
+    run.expect(0, "success");
+    assert_eq!(run.message_text(), "Edits failed, task finished.");
+    let requests = model.finish();
+    for (request, path, reason) in [
+        (&requests[1], "absent.txt", "old text was not found"),
+        (&requests[2], "twice.txt", "matched multiple locations"),
+        (&requests[3], "empty.txt", "old text cannot be empty"),
+    ] {
+        let failure = error(request);
+        assert!(failure.contains(reason), "{path}: {failure}");
+        assert_eq!(env.read(path), original, "{path} changed");
+    }
+    let missing = error(&requests[4]);
+    // Match the platform's own file-not-found message, including on localized Windows.
+    let reason = fs::metadata(env.workspace().join("missing.txt")).unwrap_err();
+    assert_eq!(reason.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        missing.contains("missing.txt") && missing.contains(&reason.to_string()),
+        "{missing}"
+    );
+}
+
+#[test]
+fn file_e_005_crlf_majority_controls_line_endings_on_edit_and_write() {
+    let env = TestEnv::new();
+    env.write("mostly.txt", "first\r\nold\r\nlines\r\nlast\n");
+    env.write("crlf.txt", "old\r\ntext\r\n");
+    env.write("lf.txt", "first\nkeep\r\nold\nlast\n");
+    let mostly = env.workspace().join("mostly.txt");
+    let crlf = "already\r\npaired\r\n";
+    let requests = run(
+        &env,
+        [
+            edit("multi", "mostly.txt", "old\nlines", "new\nmiddle\nend"),
+            Reply::from_request(move |request| {
+                assert_eq!(tool_result(request, "multi"), "edited mostly.txt");
+                assert_eq!(
+                    fs::read(mostly).unwrap(),
+                    b"first\r\nnew\r\nmiddle\r\nend\r\nlast\r\n"
+                );
+                write_file("lf-input", "mostly.txt", "next\nversion\n")
+            }),
+            write_file("crlf-input", "crlf.txt", crlf),
+            edit("single", "lf.txt", "old", "new"),
+            answer("done"),
+        ],
+    );
+
+    for (request, id) in [(&requests[2], "lf-input"), (&requests[3], "crlf-input")] {
+        let result = tool_result(request, id);
+        assert!(result.starts_with("wrote "), "{id}: {result}");
+    }
+    assert_eq!(tool_result(&requests[4], "single"), "edited lf.txt");
+    assert_eq!(env.read("mostly.txt"), "next\r\nversion\r\n");
+    assert_eq!(env.read("crlf.txt"), crlf);
+    assert_eq!(env.read("lf.txt"), "first\nkeep\r\nnew\nlast\n");
+}
+
+#[test]
+fn file_e_006_edit_limits_both_input_and_result_to_16_mib() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let env = TestEnv::new();
+    let mut bytes = vec![b'x'; LIMIT + 1];
+    bytes[LIMIT - 1] = b'A';
+    env.write_bytes("exact.txt", &bytes[..LIMIT]);
+    env.write_bytes("over.txt", &bytes);
+
+    let requests = run(
+        &env,
+        [
+            edit("exact", "exact.txt", "A", "B"),
+            // Even a replacement that would bring the file down to the limit must fail.
+            edit("over", "over.txt", "A", ""),
+            edit("grow", "exact.txt", "B", "BC"),
+            answer("done"),
+        ],
+    );
+
+    assert_eq!(tool_result(&requests[1], "exact"), "edited exact.txt");
+    for (request, id) in [(&requests[2], "over"), (&requests[3], "grow")] {
+        let failure = tool_result(request, id);
+        assert!(
+            failure.starts_with("ERROR:")
+                && failure.contains("too large")
+                && failure.contains(&format!("maximum {LIMIT} bytes")),
+            "{id}: {failure}"
+        );
+    }
+    assert!(
+        fs::read(env.workspace().join("over.txt")).unwrap() == bytes,
+        "over.txt changed"
+    );
+    bytes[LIMIT - 1] = b'B';
+    assert!(
+        fs::read(env.workspace().join("exact.txt")).unwrap() == bytes[..LIMIT],
+        "exact.txt should have only the same-size edit"
+    );
+}
+
 #[test]
 fn file_e_028_write_tools_keep_repository_and_agent_settings_read_only() {
     let env = TestEnv::new();
@@ -137,13 +409,6 @@ fn file_e_028_write_tools_keep_repository_and_agent_settings_read_only() {
             (format!("o{index}"), "write_file", args)
         })
         .collect();
-    let as_calls = |calls: &[(String, &str, String)]| {
-        let calls: Vec<(&str, &str, &str)> = calls
-            .iter()
-            .map(|(id, name, args)| (id.as_str(), *name, args.as_str()))
-            .collect();
-        crate::scripted_model::calls(&calls)
-    };
     let model = ScriptedModel::start([
         as_calls(&refused),
         answer("done"),
