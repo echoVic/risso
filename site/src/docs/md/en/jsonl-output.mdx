@@ -66,8 +66,10 @@ Risso emits `tool.call.completed` after execution. It contains the following fie
 - `output` and `truncated`.
 - `error` (why a failed, denied or cancelled call ended, or null when the call completed).
 - `exit_code` (for `bash`, the command's exit code once it has ended).
-- `diff` when the call changed a file. This is a unified diff of the change.
   Risso shortens a large diff or replaces it with a note when the file is too large to compare.
+- `diff` when `write_file`, `edit` or `apply_patch` changed a file. This optional preview is a unified diff.
+  Risso shortens a large diff or replaces it with a note when the file is too large to compare.
+  A call without `diff` may still have changed files, for example through a `bash` command.
 
 Other fields and status values are internal and may change.
 
