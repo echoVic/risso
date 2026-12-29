@@ -154,9 +154,15 @@ python3 scripts/eval/capability/run.py --provider deepseek --binary "$risso_bin"
   --scenarios K-1-web-search,K-2-web-fetch,K-3-read-document-ocr --out "$eval_out"
 ```
 
-These three scenarios show that the real DeepSeek still accepts Risso's search,
-fetch and OCR requests. The runner exits zero even when a scenario fails. Check
-that K-1, K-2 and K-3 each print `attempt 1: pass`. Record their result with
+These three scenarios run Risso's web tools against the real services. K-3
+shows that DeepSeek still accepts Risso's OCR upload. K-1 passes with any search
+backend, so run it with `BRAVE_SEARCH_API_KEY` unset and check in its trajectory
+under `$eval_out` that `web_search` was answered by DeepSeek: after a DeepSeek
+failure Exa answers, and the result starts with a note saying so. K-2 fetches a
+page that answers directly, so it checks `web_fetch` end to end but not
+DeepSeek's Fetch API, which Risso calls only when a direct request fails. The
+runner exits zero even when a scenario fails. Check that K-1, K-2 and K-3 each
+print `attempt 1: pass`. Record their result with
 the others and delete `$eval_out` afterwards.
 
 `real-api-e2e.mjs` bounds each non-Goal command with `--timeout-ms` (default

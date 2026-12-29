@@ -596,7 +596,7 @@ chooses to leave unanswered are omitted from the array.
 
 Tool events:
 - `tool.call.requested` — emitted before execution, contains `name`, `action`, `target`
-- `tool.output.delta` — emitted while a tool produces output, such as a running `bash` command. It contains `id` (the call's id) and `chunk` (the next piece of output). A call's chunks, joined in order, are the output it produced during the call, and they all come before its `tool.call.completed`. Text output prints each chunk as it arrives.
+- `tool.output.delta` — emitted while a tool produces output, such as a running `bash` command. It contains `id` (the call's id) and `chunk` (the next piece of output). A call's chunks, in order, are the display output it streamed while it ran, and they all come before its `tool.call.completed`. Not every tool streams; a call's result is in the `output` field of its `tool.call.completed` (a preview). Text output prints each chunk as it arrives.
 - `tool.call.completed` — emitted after execution, contains `name`, `status` (completed/failed/denied), `output`, `truncated`
 
 Requested-tool metadata uses the executing session or turn's tool definitions,
