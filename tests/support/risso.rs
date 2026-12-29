@@ -48,6 +48,10 @@ const SCRUBBED_PREFIXES: [&str; 3] = ["RISSO_", "ORCA_", "DEEPSEEK_"];
 /// Proxy variables, in any case: a proxy would carry the run's requests past
 /// the scripted model.
 const PROXY_VARIABLES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+/// Configuration locations that can point Git and grep at the caller's
+/// global ignore rules even with the test's own account home.
+const GIT_CONFIG_LOCATIONS: [&str; 3] =
+    ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"];
 /// The product's web search key: a caller's key would send a search to Brave.
 const WEB_SEARCH_KEY: &str = "BRAVE_SEARCH_API_KEY";
 /// How many lines of output, and events, a failure message shows.
@@ -377,10 +381,7 @@ pub(crate) fn is_scrubbed(name: &OsStr) -> bool {
         || PROXY_VARIABLES.contains(&name.as_str())
         || name == WEB_SEARCH_KEY
         || GIT_REPOSITORY_ENV.contains(&name.as_str())
-        || matches!(
-            name.as_str(),
-            "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "XDG_CONFIG_HOME"
-        )
+        || GIT_CONFIG_LOCATIONS.contains(&name.as_str())
 }
 
 /// One `risso exec` run, set up before it starts:

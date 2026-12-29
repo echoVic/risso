@@ -706,7 +706,13 @@ fn harness_scrub_covers_prefixes_proxies_search_and_git_in_any_case() {
             "the caller's {name} would reach a run"
         );
     }
-    for name in ["PATH", "HOME"] {
+    for name in [
+        "PATH",
+        "HOME",
+        "GIT_CONFIG_NOSYSTEM",
+        "XDG_DATA_HOME",
+        "USERPROFILE",
+    ] {
         assert!(
             !is_scrubbed(OsStr::new(name)),
             "the scrub must leave {name} alone"
