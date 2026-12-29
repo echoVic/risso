@@ -46,23 +46,35 @@ fn changed_field(expected: &Value, actual: &Value) -> String {
     }
 }
 
-fn check_tool_snapshot(actual: &[Value]) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/interface/snapshots/default-exec-tools.json");
-    let pretty = || format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
+fn check_tool_snapshots(default: &[Value], patch: &Value) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/interface/snapshots");
+    let snapshots = [
+        ("default-exec-tools.json", default),
+        ("apply-patch-tool.json", std::slice::from_ref(patch)),
+    ];
+    let pretty = |tools: &[Value]| format!("{}\n", serde_json::to_string_pretty(tools).unwrap());
     if std::env::var_os("RISSO_UPDATE_TOOL_SNAPSHOT").as_deref() == Some("1".as_ref()) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, pretty()).unwrap();
-        panic!("{} was rewritten and must be reviewed", path.display());
+        fs::create_dir_all(&dir).unwrap();
+        for (name, actual) in snapshots {
+            fs::write(dir.join(name), pretty(actual)).unwrap();
+        }
+        panic!(
+            "Tool snapshots in {} were rewritten and must be reviewed",
+            dir.display()
+        );
     }
-    let expected: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    if actual != expected {
+    for (name, actual) in snapshots {
+        let expected: Vec<Value> =
+            serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap();
+        if actual == expected {
+            continue;
+        }
         // TestEnv removes its workspace on panic. Keep only this diagnostic.
         let file = tempfile::tempdir()
             .unwrap()
             .keep()
             .join("actual-tools.json");
-        fs::write(&file, pretty()).unwrap();
+        fs::write(&file, pretty(actual)).unwrap();
         let index = actual
             .iter()
             .zip(&expected)
@@ -79,8 +91,8 @@ fn check_tool_snapshot(actual: &[Value]) {
             _ => format!("function.name expected {expected_name}, got {actual_name}"),
         };
         panic!(
-            "tools[{index}] {difference} differs; actual tools: {}\n\
-             After reviewing the tool change, rerun with RISSO_UPDATE_TOOL_SNAPSHOT=1 to regenerate the snapshot.",
+            "{name}: tools[{index}] {difference} differs; actual tools: {}\n\
+             After reviewing the tool change, rerun with RISSO_UPDATE_TOOL_SNAPSHOT=1 to regenerate the snapshots.",
             file.display()
         );
     }
@@ -101,8 +113,8 @@ fn workspace_contents(folder: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     contents
 }
 
-// RISSO_UPDATE_TOOL_SNAPSHOT=1 rewrites the snapshot and then fails the test.
-// The rewritten file must be reviewed, so a green run always compared it.
+// RISSO_UPDATE_TOOL_SNAPSHOT=1 rewrites both snapshots and then fails the test.
+// A green run always compared the reviewed files.
 #[test]
 fn file_i_001_default_exec_tools_match_the_snapshot_and_apply_patch_is_opt_in() {
     let env = TestEnv::new();
@@ -119,7 +131,6 @@ fn file_i_001_default_exec_tools_match_the_snapshot_and_apply_patch_is_opt_in() 
         ],
     );
     let default = tools(&requests[0]);
-    check_tool_snapshot(default);
     assert!(default.iter().any(|tool| tool_name(tool) == "git_status"));
     for hidden in ["list_files", "apply_patch", "run_script"] {
         assert!(
@@ -139,7 +150,8 @@ fn file_i_001_default_exec_tools_match_the_snapshot_and_apply_patch_is_opt_in() 
         .iter()
         .position(|tool| tool_name(tool) == "apply_patch")
         .expect("apply_patch enabled");
-    definitions.remove(patch_index);
+    let patch_tool = definitions.remove(patch_index);
+    check_tool_snapshots(default, &patch_tool);
     for (original, enabled) in default.iter().zip(&definitions) {
         assert_eq!(
             original.to_string(),
@@ -724,6 +736,48 @@ fn file_i_008_repeat_reminders_count_consecutive_reads_and_ignore_task_polls() {
         third,
         "polls must preserve the two-read streak"
     );
+
+    let batch = calls(&[
+        ("a1", "read_file", r#"{"path":"README.md"}"#),
+        ("a2", "read_file", r#"{"path":"README.md"}"#),
+        ("a3", "read_file", r#"{"path":"README.md"}"#),
+        ("b", "read_file", r#"{"path":"other.txt"}"#),
+    ]);
+    let long_args = json!({"path": "界".repeat(310)});
+    let long_reads = (1..=8).map(|n| call(&format!("long-{n}"), "read_file", long_args.clone()));
+    let requests = run(
+        &env,
+        [batch]
+            .into_iter()
+            .chain(long_reads)
+            .chain([answer("done")]),
+    );
+    let history = messages(&requests[1]);
+    let assistant = history
+        .iter()
+        .rposition(|message| message["role"] == "assistant")
+        .expect("reply with four reads");
+    for (index, id) in ["a1", "a2", "a3", "b"].into_iter().enumerate() {
+        let message = &history[assistant + 1 + index];
+        assert_eq!(message["role"], "tool", "expected result {id}: {message}");
+        assert_eq!(message["tool_call_id"], id);
+    }
+    assert_eq!(
+        latest_reminders(&requests[1], "b"),
+        third,
+        "four-read batch"
+    );
+
+    // The opening {"path":" uses nine characters of the 300-character allowance.
+    let excerpt = format!(r#"{{"path":"{}"#, "界".repeat(291));
+    for n in [5, 8] {
+        let reminder = third[0].replace("3 times", &format!("{n} times"));
+        assert_eq!(
+            latest_reminders(&requests[n + 1], &format!("long-{n}")),
+            [format!("{reminder} Arguments: {excerpt}")],
+            "long arguments on read {n}"
+        );
+    }
 }
 
 #[test]

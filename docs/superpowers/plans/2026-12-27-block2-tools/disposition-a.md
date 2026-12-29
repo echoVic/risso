@@ -623,8 +623,8 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `agent_memory_prompt_uses_the_starting_project_and_setting` | other: memory |
 | `bootstrap_agent_conversation_for_loop_builds_prompt_and_user_turn` | other: turn |
 | `three_identical_calls_add_the_reminder` | delete: FILE-I-008 |
-| `the_fifth_reminder_includes_the_arguments` | delete: FILE-I-008 |
-| `reminders_wait_until_every_tool_in_the_assistant_group_has_settled` | delete: FILE-I-008 |
+| `the_fifth_reminder_includes_the_arguments` | delete: FILE-I-008 (the fifth and eighth reminders include the full short arguments or the first 300 characters of long arguments) |
+| `reminders_wait_until_every_tool_in_the_assistant_group_has_settled` | delete: FILE-I-008 (three identical reads and one different read in one reply give a single three-call reminder after all four results) |
 | `reminder_streak_survives_compaction_of_older_tool_groups` | other: conversations on disk |
 | `a_different_call_resets_the_count` | delete: FILE-I-008 (A, A, B, A, A gives no reminder because changing the path resets the streak) |
 | `a_user_message_resets_the_count` | other: turn |
@@ -1334,7 +1334,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `the_bash_description_has_the_guidance_and_no_stray_spaces` | delete: FILE-I-001 |
 | `the_edit_description_says_to_read_first` | delete: FILE-I-001 |
 | `the_read_file_description_prefers_it_over_shell` | delete: FILE-I-001 |
-| `apply_patch_catalog_describes_partial_commit_results` | delete: FILE-I-001 |
+| `apply_patch_catalog_describes_partial_commit_results` | delete: FILE-I-001 (the opt-in apply_patch snapshot checks the description, including Written and Partially written, and the parameter schema) |
 | `alarm_is_registered_only_for_an_enabled_session` | other: workflows, Goal and schedules |
 
 ### `crates/orca-tools/src/registry_tests.rs`
