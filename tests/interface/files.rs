@@ -2,7 +2,66 @@
 
 use std::fs;
 
+use serde_json::json;
+
+use crate::command_tools::{call, error, run};
 use crate::risso::TestEnv;
+use crate::scripted_model::answer;
+
+#[test]
+fn file_i_004_malformed_patches_identify_the_bad_delimiters_or_operation_and_line() {
+    let env = TestEnv::new();
+    env.write_user_config("[tools]\napply_patch = true\n");
+    let original = "context\r\nlast\r\n";
+    env.write("README.md", original);
+
+    // Missing delimiters and empty patches have no operation to identify.
+    // Inside a patch, expect the operation number and the offending header.
+    let markers = "expected *** Begin Patch and *** End Patch";
+    for (input, reason) in [
+        ("*** Add File: new.txt\n+new", markers),
+        ("*** Add File: new.txt\n+new\n*** End Patch", markers),
+        ("*** Begin Patch\n*** Add File: new.txt\n+new", markers),
+        ("", "patch is empty"),
+        (
+            "*** Begin Patch\n*** End Patch",
+            "patch has no file operations",
+        ),
+        (
+            "*** Begin Patch\n*** Rename File: README.md\n*** End Patch",
+            "operation 1 (*** Rename File: README.md): expected an Add File, Delete File or Update File header",
+        ),
+        (
+            "*** Begin Patch\n*** Add File: first.txt\n+one\n\
+             *** Update File: README.md\n@@\n context\n*** End Patch",
+            "operation 2 (*** Update File: README.md): hunk has no additions or removals",
+        ),
+        (
+            "*** Begin Patch\n*** Add File: first.txt\n+one\n*** Add File: second.txt\n+two\n\
+             *** Update File: README.md\n*** End Patch",
+            "operation 3 (*** Update File: README.md): expected at least one @@ hunk",
+        ),
+    ] {
+        let requests = run(
+            &env,
+            [
+                call("patch", "apply_patch", json!({"input": input})),
+                answer("done"),
+            ],
+        );
+        let failure = error(&requests[1]);
+        assert!(
+            failure.contains(reason),
+            "{input:?}: expected {reason:?} in {failure}"
+        );
+        assert_eq!(
+            fs::read_dir(env.workspace()).unwrap().count(),
+            1,
+            "{input:?}"
+        );
+        assert_eq!(env.read("README.md"), original, "{input:?}");
+    }
+}
 
 #[test]
 fn harness_link_reaches_the_target_folder() {

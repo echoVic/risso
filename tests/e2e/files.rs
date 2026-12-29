@@ -393,6 +393,235 @@ fn file_e_006_edit_limits_both_input_and_result_to_16_mib() {
     );
 }
 
+fn apply_patch(env: &TestEnv, input: &str, status: &str) -> String {
+    env.write_user_config("[tools]\napply_patch = true\n");
+    let model = ScriptedModel::start([
+        call("patch", "apply_patch", json!({"input": input})),
+        answer("done"),
+    ]);
+    let run = env.exec(&model).prompt("Apply the patch.").run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    let result = tool_result(&requests[1], "patch");
+    let completed = run.events_of("tool.call.completed");
+    assert_eq!(completed.len(), 1, "{result}");
+    assert_eq!(completed[0]["payload"]["status"], status, "{result}");
+    result.to_owned()
+}
+
+fn assert_patch_refused(env: &TestEnv, input: &str, reason: &str) {
+    // These fixtures start with only regular files at the root. Even an
+    // empty directory left behind by an earlier operation is a change.
+    let files = || {
+        fs::read_dir(env.workspace())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file(), "{entry:?}");
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = files();
+    let result = apply_patch(env, input, "failed");
+    assert_eq!(files(), before, "{reason}");
+    assert!(
+        result.starts_with("ERROR:") && result.contains(reason),
+        "expected {reason:?} in {result}"
+    );
+}
+
+#[test]
+fn file_e_007_one_patch_adds_updates_deletes_and_moves_with_line_counts() {
+    let env = TestEnv::new();
+    env.write("update.txt", "keep\nold\n");
+    env.write("delete.txt", "first\nsecond\nthird\n");
+    env.write("old.txt", "head\nleft\nright\ntail\n");
+    let result = apply_patch(
+        &env,
+        "*** Begin Patch
+*** Add File: new/notes.txt
++one
++two
+*** Update File: update.txt
+@@
+-old
++new
++extra
+*** Delete File: delete.txt
+*** Update File: old.txt
+*** Move to: moved.txt
+@@
+-left
+-right
++both
+*** End Patch",
+        "completed",
+    );
+
+    assert_eq!(env.read("new/notes.txt"), "one\ntwo\n");
+    assert_eq!(env.read("update.txt"), "keep\nnew\nextra\n");
+    assert!(!env.exists("delete.txt"));
+    assert!(!env.exists("old.txt"));
+    assert_eq!(env.read("moved.txt"), "head\nboth\ntail\n");
+    assert_eq!(
+        result,
+        "created directory new\n\
+         added new/notes.txt (+2 -0)\n\
+         updated update.txt (+2 -1)\n\
+         deleted delete.txt (+0 -3)\n\
+         moved old.txt -> moved.txt (+1 -2)"
+    );
+}
+
+#[test]
+fn file_e_008_a_bad_third_operation_refuses_the_whole_patch() {
+    let env = TestEnv::new();
+    env.write("second.txt", "before\r\n");
+    env.write("target.txt", "same\nmiddle\nsame\n");
+    for (third, reason) in [
+        (
+            "*** Update File: target.txt\n@@\n absent\n+new",
+            "operation 3 (update target.txt): hunk 1: context was not found",
+        ),
+        (
+            "*** Add File: target.txt\n+new",
+            "operation 3 (add target.txt): target.txt already exists",
+        ),
+        (
+            "*** Update File: missing.txt\n@@\n-old\n+new",
+            "operation 3 (update missing.txt): missing.txt does not exist",
+        ),
+        (
+            "*** Delete File: second.txt",
+            "operation 3 (delete second.txt): repeated path: second.txt",
+        ),
+        (
+            "*** Update File: target.txt\n@@\n same\n+new",
+            "operation 3 (update target.txt): hunk 1: context matched multiple locations",
+        ),
+    ] {
+        let input = format!(
+            "*** Begin Patch\n\
+             *** Add File: new/first.txt\n+first\n\
+             *** Update File: second.txt\n@@\n-before\n+after\n\
+             {third}\n*** End Patch"
+        );
+        assert_patch_refused(&env, &input, reason);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn file_e_009_a_write_failure_reports_written_failed_and_unattempted_files() {
+    let env = TestEnv::new();
+    let _guard = env.read_only_dir("locked");
+    let result = apply_patch(
+        &env,
+        "*** Begin Patch\n\
+         *** Add File: first.txt\n+one\n\
+         *** Add File: locked/second.txt\n+two\n\
+         *** Add File: third.txt\n+three\n\
+         *** End Patch",
+        "failed",
+    );
+
+    assert_eq!(env.read("first.txt"), "one\n");
+    assert!(!env.exists("locked/second.txt"));
+    assert!(!env.exists("third.txt"));
+    let reason = std::io::Error::from_raw_os_error(libc::EACCES);
+    assert_eq!(
+        result,
+        format!(
+            "Written:\nadded first.txt (+1 -0)\n\
+             Failed: locked/second.txt\n\
+             Not attempted: third.txt\n\
+             Reason: {reason}"
+        )
+    );
+}
+
+#[test]
+fn file_e_010_hints_trailing_spaces_and_end_of_file_locate_hunks_in_crlf_text() {
+    let env = TestEnv::new();
+    // Each target also occurs earlier, outside the hinted section, without
+    // the matching context, or away from the end of the file.
+    env.write(
+        "sections.txt",
+        "first\r\nold\r\nsecond\r\nold\r\nother\r\nvalue\r\ncontext \t\r\nvalue\r\n\
+         last\r\npair\r\nseparator\r\nlast\r\npair\r\n",
+    );
+    apply_patch(
+        &env,
+        "*** Begin Patch
+*** Update File: sections.txt
+@@ second
+-old
++new
+@@
+ context
+-value
++changed
+@@
+-last
+-pair
++final
++lines
+*** End of File
+*** End Patch",
+        "completed",
+    );
+    assert_eq!(
+        env.read("sections.txt"),
+        "first\r\nold\r\nsecond\r\nnew\r\nother\r\nvalue\r\ncontext \t\r\nchanged\r\n\
+         last\r\npair\r\nseparator\r\nfinal\r\nlines\r\n"
+    );
+}
+
+#[test]
+fn file_e_011_patch_limits_admit_exactly_100_operations_and_one_mib() {
+    use std::fmt::Write;
+
+    let operations = |count: usize| {
+        let mut input = String::from("*** Begin Patch\n");
+        for i in 1..=count {
+            writeln!(input, "*** Add File: {i}.txt\n+file {i}").unwrap();
+        }
+        input.push_str("*** End Patch");
+        input
+    };
+    let env = TestEnv::new();
+    assert_patch_refused(&env, &operations(101), "exceeds 100 operations");
+    apply_patch(&env, &operations(100), "completed");
+    for i in 1..=100 {
+        assert_eq!(env.read(&format!("{i}.txt")), format!("file {i}\n"));
+    }
+
+    // Count the decoded patch in UTF-8 bytes, including its delimiters.
+    // Short words keep the tokenizer from processing one enormous token.
+    const MIB: usize = 1024 * 1024;
+    let prefix = "*** Begin Patch\n*** Add File: large.txt\n+";
+    let suffix = "\n*** End Patch";
+    let length = MIB - prefix.len() - suffix.len();
+    let mut line = String::from("文件");
+    let word = " configuration";
+    line.push_str(&word.repeat(length.div_ceil(word.len())));
+    line.truncate(length);
+    let exact = format!("{prefix}{line}{suffix}");
+    let over = format!("{prefix}{line}x{suffix}");
+    assert_eq!(exact.len(), MIB);
+    assert_eq!(over.len(), MIB + 1);
+
+    let env = TestEnv::new();
+    assert_patch_refused(&env, &over, "exceeds 1 MiB");
+    apply_patch(&env, &exact, "completed");
+    line.push('\n');
+    assert!(
+        env.read("large.txt") == line,
+        "incorrect 1 MiB patch result"
+    );
+}
+
 #[test]
 fn file_e_028_write_tools_keep_repository_and_agent_settings_read_only() {
     let env = TestEnv::new();
