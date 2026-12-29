@@ -62,9 +62,25 @@ fn harness_read_only_dir_restores_permissions_before_cleanup() {
 
 #[test]
 fn harness_git_repo_commits_the_workspace_with_local_identity_and_ignore_rules() {
+    use std::ffi::OsStr;
+
     let env = TestEnv::new();
+    // Check the overrides even on runners with no global or system config.
+    let git = env.git_command();
+    let sets = |name: &str, value: &OsStr| {
+        git.get_envs()
+            .any(|(key, setting)| key == name && setting == Some(value))
+    };
+    assert!(sets("HOME", env.account().as_os_str()));
+    assert!(sets("GIT_CONFIG_NOSYSTEM", OsStr::new("1")));
+
     env.write("sub/tracked", "first");
     env.git_repo(Some("sub/ignored\n"), Some("search-only\n"));
+    let config = env.git(&["config", "--list", "--show-scope"]);
+    assert!(!config.is_empty());
+    for entry in config.lines() {
+        assert_eq!(entry.split_whitespace().next(), Some("local"));
+    }
     assert_eq!(env.read(".gitignore"), "sub/ignored\n");
     assert_eq!(env.read(".ignore"), "search-only\n");
     assert_eq!(

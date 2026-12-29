@@ -237,10 +237,10 @@ impl TestEnv {
         self.git(&["commit", "-qm", message]);
     }
 
-    /// Run Git in the same isolated workspace as Risso.
-    pub fn git(&self, args: &[&str]) -> String {
+    /// Git with the fixture's account home and repository-local configuration.
+    pub(crate) fn git_command(&self) -> Command {
         let mut command = self.workspace_command("git", std::env::vars_os());
-        command.args(args).env("GIT_CONFIG_NOSYSTEM", "1");
+        command.env("GIT_CONFIG_NOSYSTEM", "1");
         // These override the local identity or install the caller's hooks.
         for name in [
             "GIT_AUTHOR_NAME",
@@ -251,6 +251,13 @@ impl TestEnv {
         ] {
             command.env_remove(name);
         }
+        command
+    }
+
+    /// Run Git in the same isolated workspace as Risso.
+    pub fn git(&self, args: &[&str]) -> String {
+        let mut command = self.git_command();
+        command.args(args);
         let description = format!("git {args:?}");
         let finished = run_to_end(command, &description, None, RUN_LIMIT, None);
         assert_eq!(
