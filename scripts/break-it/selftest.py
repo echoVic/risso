@@ -2,6 +2,8 @@
 
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -165,6 +167,67 @@ class Runner(unittest.TestCase):
         self.assertEqual((self.root / "results/a.new.log").read_text(), "changed\ncreated\n")
         self.assertEqual(self.tracked.read_text(), "original\n")
         self.assertEqual(list(existing.iterdir()), [])
+
+    def test_termination_stops_the_suite_before_restoring(self):
+        (self.root / "a.patch").write_text(
+            "--- a/tracked\n+++ b/tracked\n@@ -1 +1 @@\n-original\n+changed\n"
+        )
+        # The child reports readiness once both handlers are installed. Cargo
+        # waits for it, so signalling only cargo leaves the runner blocked.
+        self.cargo.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import signal
+
+parent = os.getpid()
+def stop(sig, frame):
+    if os.getpid() == parent:
+        os.wait()
+    print(signal.Signals(sig).name, Path("tracked").read_text().strip(),
+          Path(".git/break-it.lock").is_dir(), flush=True)
+    raise SystemExit()
+
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, stop)
+if os.fork() == 0:
+    os.write(int(os.environ["READY_FD"]), str(os.getpgrp()).encode())
+signal.pause()
+""")
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                self.interrupt_suite(sig)
+
+    def interrupt_suite(self, sig):
+        read_fd, ready_fd = os.pipe()
+        group = None
+        runner = subprocess.Popen(
+            [*self.command, "a"], env=dict(self.env, READY_FD=str(ready_fd)),
+            pass_fds=(ready_fd,), start_new_session=True,
+        )
+        os.close(ready_fd)
+        try:
+            self.assertTrue(select.select([read_fd], [], [], 10)[0], "suite never started")
+            group = int(os.read(read_fd, 32))
+            runner.send_signal(sig)
+            self.assertEqual(runner.wait(timeout=10), 128 + sig)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(group, 0)
+            group = None
+            log = self.root / "results/a.new.log"
+            self.assertEqual(log.read_text().splitlines(), [f"{sig.name} changed True"] * 2)
+            self.assertEqual(self.tracked.read_text(), "original\n")
+            self.assertFalse((self.tree / ".git/break-it.lock").exists())
+            self.assertFalse((self.root / "results/a.done").exists())
+        finally:
+            os.close(read_fd)
+            if runner.poll() is None:
+                runner.kill()
+                runner.wait()
+            if group is not None:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 if __name__ == "__main__":

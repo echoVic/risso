@@ -83,13 +83,38 @@ if $restore_only; then
     exit 0
 fi
 
+suite_pid=
+terminate() {
+    trap '' INT TERM HUP
+    local signal=$1 status=$2 pid=$suite_pid
+    # A trap can run between starting our only background job and saving $!.
+    if [[ $pid == starting ]]; then
+        pid=$(jobs -p)
+    fi
+    if [[ -n $pid ]]; then
+        # Signal the suite's whole process group. The leader can exit before
+        # its children, so give the group time to finish before restoring.
+        kill -s "$signal" -- "-$pid" 2>/dev/null || true
+        local deadline=$((SECONDS + 5))
+        while kill -0 -- "-$pid" 2>/dev/null; do
+            if (( SECONDS >= deadline )); then
+                kill -KILL -- "-$pid" 2>/dev/null || true
+                break
+            fi
+            sleep 0.05
+        done
+        wait "$pid" 2>/dev/null || true
+    fi
+    exit "$status"
+}
+
 require_clean
 mkdir "$scratch" || die "worktree already in use: $scratch"
 echo "$$" > "$scratch/pid"
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'terminate INT 130' INT
+trap 'terminate TERM 143' TERM
+trap 'terminate HUP 129' HUP
 
 # Parse once before patching. Preserve quoted filter expressions without eval.
 python3 -I - "$suites" > "$scratch/suites" <<'PY'
@@ -127,7 +152,15 @@ run_suites() {
             nextest_args+=("$arg")
         done
         rc=0
-        "${nextest_args[@]}" </dev/null > "$out/$id.$suite.log" 2>&1 || rc=$?
+        # Job control gives the suite its own process group and keeps SIGINT
+        # enabled. Bash runs traps promptly while waiting on a background job.
+        suite_pid=starting
+        set -m
+        "${nextest_args[@]}" </dev/null > "$out/$id.$suite.log" 2>&1 &
+        suite_pid=$!
+        set +m
+        wait "$suite_pid" || rc=$?
+        suite_pid=
         echo "$rc" > "$out/$id.$suite.rc"
     done < "$scratch/suites"
 }
