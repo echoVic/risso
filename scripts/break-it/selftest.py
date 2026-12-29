@@ -172,24 +172,33 @@ class Runner(unittest.TestCase):
         (self.root / "a.patch").write_text(
             "--- a/tracked\n+++ b/tracked\n@@ -1 +1 @@\n-original\n+changed\n"
         )
-        # The child reports readiness once both handlers are installed. Cargo
-        # waits for it, so signalling only cargo leaves the runner blocked.
+        # The leader exits immediately. The child must still see the patch
+        # and lock a second later, just before it leaves the group.
         self.cargo.write_text("""#!/usr/bin/env python3
 import os
 from pathlib import Path
 import signal
+import time
 
-parent = os.getpid()
-def stop(sig, frame):
-    if os.getpid() == parent:
-        os.wait()
+def report(sig):
     print(signal.Signals(sig).name, Path("tracked").read_text().strip(),
           Path(".git/break-it.lock").is_dir(), flush=True)
-    raise SystemExit()
 
-for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-    signal.signal(sig, stop)
+def leader_stop(sig, frame):
+    report(sig)
+    os._exit(0)
+
+def child_stop(sig, frame):
+    time.sleep(1)
+    report(sig)
+    os._exit(0)
+
+signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+for sig in signals:
+    signal.signal(sig, leader_stop)
 if os.fork() == 0:
+    for sig in signals:
+        signal.signal(sig, child_stop)
     os.write(int(os.environ["READY_FD"]), str(os.getpgrp()).encode())
 signal.pause()
 """)
