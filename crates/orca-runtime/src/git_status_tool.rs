@@ -781,7 +781,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn git_status_in_the_sandbox_fits_both_ends_and_the_count_in_the_model_message() {
+    fn git_status_in_the_sandbox_fits_both_ends_and_the_count_before_the_truncation_mark() {
         let _home = crate::history::isolated_test_orca_home();
         let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit, true);
         let mut full = String::from(" M tracked.txt\n");
@@ -794,8 +794,11 @@ mod tests {
         let result = execute(&request(), &config, &workspace, 128, || false);
         assert!(result.truncated);
         let text = crate::agent_common::format_tool_result_for_model(&result);
-        assert!(text.len() <= 128, "{text}");
-        let (head, rest) = text.split_once("\n[").unwrap();
+        let page = text
+            .strip_suffix("\n[output truncated]")
+            .expect("git_status truncation mark");
+        assert!(page.len() <= 128, "{page}");
+        let (head, rest) = page.split_once("\n[").unwrap();
         let (count, tail) = rest.split_once(" bytes of output omitted]\n").unwrap();
         assert!(head.starts_with(" M tracked.txt\n?? file-000") && full.starts_with(head));
         assert!(!tail.is_empty() && full.ends_with(tail));

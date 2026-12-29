@@ -1353,16 +1353,10 @@ fn file_e_027_configured_byte_limit_applies_to_read_grep_glob_and_git_status() {
         (4, "glob", "search-result-000.txt"),
         (5, "status", "?? search-result-000.txt"),
     ] {
-        let result = tool_result(&requests[index], id);
-        // Git includes its notice in the byte budget. The runtime appends
-        // a separate truncation flag to grep and glob pages.
-        let page = if id == "status" {
-            result
-        } else {
-            result
-                .strip_suffix("\n[output truncated]")
-                .unwrap_or(result)
-        };
+        // The runtime adds the mark after the tool fits its page to the limit.
+        let page = tool_result(&requests[index], id)
+            .strip_suffix("\n[output truncated]")
+            .unwrap_or_else(|| panic!("missing truncation mark for {id}"));
         assert!(page.starts_with(first), "{id}: {page}");
         assert!(
             page.len() <= LIMIT,

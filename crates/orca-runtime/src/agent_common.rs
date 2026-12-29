@@ -5,7 +5,7 @@ use orca_core::config::RunConfig;
 use orca_core::goal_types::ThreadGoal;
 use orca_core::subagent_config::DelegationPolicy;
 use orca_core::subagent_types::SubagentType;
-use orca_core::tool_types::{ToolName, ToolResult};
+use orca_core::tool_types::ToolResult;
 use orca_tools::skills;
 
 use crate::instructions::ProjectInstructions;
@@ -518,11 +518,9 @@ pub fn format_tool_result_for_model(result: &ToolResult) -> String {
                 .filter(|spill| spill.matches_call(&result.id))
             {
                 spill.render(&mark(spill.preview(output)))
-            } else if result.truncated && result.name != ToolName::GitStatus {
+            } else if result.truncated {
                 format!("{}\n[output truncated]", mark(output))
             } else {
-                // git_status budgets its own byte-count notice between the
-                // two ends. A second notice would exceed that limit.
                 mark(output)
             }
         }
