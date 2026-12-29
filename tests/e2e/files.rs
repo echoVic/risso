@@ -821,7 +821,8 @@ fn file_e_016_read_follows_a_workspace_recreated_at_the_same_path() {
         read_file("read", "README.md"),
         answer("done"),
     ]);
-    // TestEnv's default `--mode full-auto` runs commands without the sandbox, which would refuse removing the workspace folder itself.
+    // TestEnv's default `--mode full-auto` runs commands without the sandbox,
+    // which would refuse removing the workspace folder itself.
     let run = env
         .exec(&model)
         .prompt("Recreate the workspace and read its new README.")
