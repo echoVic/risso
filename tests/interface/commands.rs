@@ -519,12 +519,15 @@ fn cmd_i_008_unknown_and_missing_task_ids_fail_the_call_and_the_turn_continues()
 #[test]
 fn cmd_i_009_a_late_wait_and_read_preserve_the_exit_before_the_deadline() {
     let env = TestEnv::new();
-    // The deadline starts before launch, including PowerShell startup.
     let deadline_ms = if cfg!(windows) { 2_000 } else { 500 };
     let wait_ms = deadline_ms + 500;
     let requests = run(
         &env,
         [
+            // The deadline starts before launch. Warm PowerShell in this run
+            // so a cold start cannot use up the quick command's two seconds.
+            #[cfg(windows)]
+            call("warmup", "bash", json!({"command": "exit 0"})),
             call(
                 "quick",
                 "bash",
@@ -545,6 +548,11 @@ fn cmd_i_009_a_late_wait_and_read_preserve_the_exit_before_the_deadline() {
             answer("done"),
         ],
     );
+    #[cfg(windows)]
+    let requests = {
+        assert_eq!(command_result(&requests[1], "warmup")["exit_code"], 0);
+        &requests[1..]
+    };
 
     assert_waited(&requests[1], &requests[2], wait_ms);
     let started = command_result(&requests[1], "quick");
