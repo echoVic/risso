@@ -1189,10 +1189,10 @@ mod tests {
         assert_eq!(
             patch_prefix_digests(),
             [
-                "fac8dbcf9d0df13477d7c7c913fb44b257a555345ddeaad8e1015f023626f55f",
-                "2c78454b32b28ee40823e7307275467d9edca10f260cb50a68ca9f915d5a03bb",
+                "b9f4126ada7c9c42bf5408e3c2a270ab3dea688ea082c9e1bbcb19df25b240e9",
+                "5b1c8b753c3bc6981a871be1a221056e8aa732ab8c40d3da1eace9b0558bbdbb",
                 "0db99a672899a45a458ec8cb48f5ec2eacf9be4cbb50caabf5bc897021b54c73",
-                "c83b81736c7d4c823d33c6f4cfa4b074e37f1b0534ce68f2f7f9d62212798e16",
+                "2b44d8fe6cb102b2622bbd3f496d70f835c1734a4a49d54ea64cc90df41b4d0a",
             ]
         );
     }

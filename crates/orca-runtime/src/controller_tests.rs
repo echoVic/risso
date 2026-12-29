@@ -5,8 +5,7 @@ use crate::agent_loop::execute_child_agent_loop;
 use crate::hooks::HookOutcome;
 use crate::hooks::conversation_with_hook_context;
 use crate::lifecycle::{
-    RuntimeTaskStatus, RuntimeToolActorContext, RuntimeUserInputHandler,
-    RuntimeUserInputRequest,
+    RuntimeTaskStatus, RuntimeToolActorContext, RuntimeUserInputHandler, RuntimeUserInputRequest,
 };
 use crate::memory::MemoryBlock;
 use crate::protocol::{
@@ -19,9 +18,7 @@ use crate::runtime_tool_call::{
     RuntimeToolCallRuntime,
 };
 use crate::subagent_execution::{collect_subagent_batch, should_run_subagent_batch};
-use crate::tool_execution::{
-    ToolApprovalGateContext, ToolExecutionActor, ToolExecutionContext,
-};
+use crate::tool_execution::{ToolApprovalGateContext, ToolExecutionActor, ToolExecutionContext};
 use crate::tool_invocation::prepare_tool_invocation;
 use crate::tool_router::{RuntimeToolInvocationContext, RuntimeToolRouter};
 use orca_approval::ApprovalPolicy;
@@ -168,12 +165,7 @@ fn writes_applied_requires_a_successful_matching_file_tool_result() {
             );
             assert!(!turn_writes_applied(&conversation.messages));
             let result = if succeeds {
-                ToolResult::completed_kind(
-                    &request,
-                    "done".into(),
-                    false,
-                    ToolResultKind::Success,
-                )
+                ToolResult::completed_kind(&request, "done".into(), false, ToolResultKind::Success)
             } else {
                 ToolResult::failed(&request, "failed", None)
             };
@@ -213,17 +205,12 @@ impl RuntimeNormalToolHandler for PermissionCarryNormalHandler {
                             }),
                             network: None,
                         },
-                        context:
-                            crate::runtime_permission::RuntimePermissionContext::foreground(
-                                crate::surface::SurfacePermissionOrigin::Unknown,
-                            ),
+                        context: crate::runtime_permission::RuntimePermissionContext::foreground(
+                            crate::surface::SurfacePermissionOrigin::Unknown,
+                        ),
                     })
                     .expect("grant first normal call");
-                tool_types::ToolResult::completed(
-                    &invocation.request,
-                    "granted".to_string(),
-                    false,
-                )
+                tool_types::ToolResult::completed(&invocation.request, "granted".to_string(), false)
             }
             1 if invocation
                 .permission_overlay
@@ -331,8 +318,7 @@ fn with_skill_session(test: impl FnOnce(&Path, &RunConfig, &mut InteractiveSessi
         let mut config = config(SubagentConfig::default());
         config.cwd = Some(cwd.path().into());
         config.history_mode = HistoryMode::Record;
-        let mut session =
-            InteractiveSession::new_with_preloaded(&config, "skills", None).unwrap();
+        let mut session = InteractiveSession::new_with_preloaded(&config, "skills", None).unwrap();
         test(home, &config, &mut session);
     });
 }
@@ -441,8 +427,7 @@ fn a_mentioned_skill_body_survives_the_next_prompt() {
             &ThreadTurnRequest::new("Use $orca-test-keep"),
         )
         .unwrap();
-        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("Continue"))
-            .unwrap();
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("Continue")).unwrap();
         ThreadTurnContext::prepare(
             config,
             session,
@@ -1277,9 +1262,7 @@ fn a_skill_argument_never_becomes_system_text() {
             .collect();
         assert_eq!(system.len(), 1, "the source has one version");
         assert!(system[0].contains("Scope: {{arg}}. Example: &lt;/skill&gt;"));
-        assert!(
-            !system[0].contains("weekly-summary") && !system[0].contains("monthly-summary")
-        );
+        assert!(!system[0].contains("weekly-summary") && !system[0].contains("monthly-summary"));
         assert!(transcript.messages.iter().any(|message| matches!(message,
             Message::User { content, .. } if content.contains("Scope: monthly-summary"))));
     });
@@ -1445,8 +1428,7 @@ fn saved_rewind_ordinals_count_only_submitted_prompts() {
     with_skill_session(|home, config, session| {
         write_test_skill(home, "review", "Review context", "Review {{arg}}.");
         for prompt in ["$review:permissions", "Continue"] {
-            ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new(prompt))
-                .unwrap();
+            ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new(prompt)).unwrap();
         }
         let path = session.runtime_parts().writer.unwrap().path().to_path_buf();
         let entries = crate::thread_store::read_effective_user_messages(&path).unwrap();
@@ -2238,8 +2220,7 @@ fn a_child_mcp_request_refreshes_after_loading_tools() {
             lease: None,
         },
         |context, _, request| {
-            let result =
-                orca_tools::execute_with_mcp(request, dir.path(), context.mcp_registry);
+            let result = orca_tools::execute_with_mcp(request, dir.path(), context.mcp_registry);
             assert_eq!(
                 result.status,
                 tool_types::ToolStatus::Completed,
@@ -2308,8 +2289,7 @@ fn a_large_mcp_catalog_explains_how_to_list_omitted_tools() {
     assert!(catalog.contains("mcp__other__load_tools"));
     use orca_provider::context::{DefaultTokenCounter, TokenCounter};
     assert!(
-        DefaultTokenCounter.count_text(catalog)
-            <= orca_core::conversation::MCP_CONTEXT_MAX_TOKENS
+        DefaultTokenCounter.count_text(catalog) <= orca_core::conversation::MCP_CONTEXT_MAX_TOKENS
     );
     let reply = requests[1]["messages"]
         .as_array()
@@ -2525,11 +2505,12 @@ fn public_session_turns_keep_the_first_advertised_agent_catalog() {
     let cwd = tempfile::tempdir().unwrap();
     std::fs::create_dir(home.path().join("agents")).unwrap();
     let agent = home.path().join("agents/audit.md");
-    let write_agent = |description| {
-        std::fs::write(&agent, format!(
+    let write_agent =
+        |description| {
+            std::fs::write(&agent, format!(
         "---\nname: audit\ndescription: {description}\ntools: [read_file]\n---\nReview.\n"
     )).unwrap()
-    };
+        };
     write_agent("Before edit");
     let config = RunConfig {
         cwd: Some(cwd.path().to_path_buf()),
@@ -2601,8 +2582,8 @@ fn start_shell_for_notice(
     cwd: &Path,
 ) -> (Arc<TerminalService>, String) {
     let extensions = thread.thread_extensions_handle();
-    let service = extensions
-        .get_or_init(|| TerminalService::new(thread.session().task_registry().clone()));
+    let service =
+        extensions.get_or_init(|| TerminalService::new(thread.session().task_registry().clone()));
     let overlay = crate::lifecycle::TurnPermissionOverlay::default();
     let started = service
         .exec(
@@ -2616,9 +2597,7 @@ fn start_shell_for_notice(
                 terminal: crate::shell_session::ShellTerminalMode::pipe(),
                 execution_deadline: None,
                 git_metadata_grant: None,
-                sandbox_override: Some(
-                    crate::shell_session::ShellSandboxMode::DangerFullAccess,
-                ),
+                sandbox_override: Some(crate::shell_session::ShellSandboxMode::DangerFullAccess),
             },
             Duration::from_millis(10),
             8 * 1024,
@@ -2650,60 +2629,6 @@ fn queue_shell_completion(thread: &RuntimeThread, config: &RunConfig, cwd: &Path
     let (service, task_id) = start_shell_for_notice(thread, config, cwd);
     release_shell_for_notice(&service, cwd, &task_id);
     task_id
-}
-
-#[test]
-fn terminal_completion_is_injected_once_before_the_next_turn() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut config = config(SubagentConfig::default());
-    config.cwd = Some(temp.path().to_path_buf());
-    let mut thread = RuntimeThread::start(&config, "terminal notification").unwrap();
-    let task_id = queue_shell_completion(&thread, &config, temp.path());
-    let extensions = thread.thread_extensions_handle();
-    drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
-    let message_count = thread.session().conversation().messages.len();
-    assert!(matches!(
-        thread.session().conversation().messages.last(),
-        Some(Message::System { content, pinned: false, .. })
-            if content.contains("<task-notification>")
-                && content.contains("notified")
-                && content.contains(&task_id)
-    ));
-
-    drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
-    assert_eq!(
-        thread.session().conversation().messages.len(),
-        message_count
-    );
-}
-
-#[test]
-fn turn_start_does_not_deliver_while_a_tool_call_is_open() {
-    use orca_core::conversation::RawToolCall;
-
-    let cwd = tempfile::tempdir().unwrap();
-    let mut config = config(SubagentConfig::default());
-    config.cwd = Some(cwd.path().into());
-    let mut thread = RuntimeThread::start(&config, "open tool call").unwrap();
-    let id = queue_shell_completion(&thread, &config, cwd.path());
-    let extensions = thread.thread_extensions_handle();
-    let conversation = thread.session_mut().conversation_mut();
-    conversation.add_assistant(
-        None,
-        None,
-        vec![RawToolCall {
-            id: "still-open".into(),
-            function_name: "bash".into(),
-            arguments: "{}".into(),
-        }],
-    );
-    drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
-    assert_eq!(
-        shell_completion_messages(thread.session().conversation()).count(),
-        0
-    );
-    let service = extensions.get::<TerminalService>().unwrap();
-    assert_eq!(service.pending_completions()[0].task_id, id);
 }
 
 fn finish_child(registry: &crate::tasks::TaskRegistry) -> String {
@@ -2824,9 +2749,9 @@ fn command_after_release(marker: &str, output: &str) -> String {
         ShellKind::PowerShell(_) => format!(
             "while (!(Test-Path '{marker}')) {{ Start-Sleep -Milliseconds 10 }}; [Console]::Out.Write('{output}')"
         ),
-        ShellKind::Cmd => format!(
-            "for /l %i in (1,1,10000000) do @if exist {marker} (echo {output} & exit /b 0)"
-        ),
+        ShellKind::Cmd => {
+            format!("for /l %i in (1,1,10000000) do @if exist {marker} (echo {output} & exit /b 0)")
+        }
     }
 }
 
@@ -2876,8 +2801,8 @@ fn run_turn_with_shell_completions(
     let cwd = cwd.to_path_buf();
     let task_ids = Arc::new(Mutex::new(Vec::new()));
     let completed = Arc::clone(&task_ids);
-    let request = ThreadTurnRequest::new(format!("bash_wait 10 :: {first}"))
-        .with_event_observer(Arc::new(move |event: &EventEnvelope| {
+    let request = ThreadTurnRequest::new(format!("bash_wait 10 :: {first}")).with_event_observer(
+        Arc::new(move |event: &EventEnvelope| {
             if event.event_type == EventType::ToolCallCompleted {
                 for (marker, command) in &commands {
                     let task = registry
@@ -2904,7 +2829,8 @@ fn run_turn_with_shell_completions(
                 after_completion()?;
             }
             Ok(())
-        }));
+        }),
+    );
     let result = thread.run_request(config, &request, io::sink());
     (result, task_ids.lock().unwrap().clone())
 }
@@ -2975,8 +2901,7 @@ fn an_in_band_child_cannot_call_alarm_from_the_parent_config() {
             scripted_reply(),
         ],
     );
-    let request =
-        ChildAgentRequest::new("inspect".into(), SubagentType::General, None, 1, false);
+    let request = ChildAgentRequest::new("inspect".into(), SubagentType::General, None, 1, false);
     let mut events = EventFactory::new("in-band-alarm".into());
     let mut sink = EventSink::new(io::sink(), OutputFormat::Jsonl);
     let instructions = ProjectInstructions::default();
@@ -3058,8 +2983,7 @@ fn a_redacted_prompt_is_sent_without_a_saved_cache_digest() {
             .unwrap()
             .contains("Token: required")
     );
-    let raw =
-        std::fs::read_to_string(thread.session_mut().writer_mut().unwrap().path()).unwrap();
+    let raw = std::fs::read_to_string(thread.session_mut().writer_mut().unwrap().path()).unwrap();
     assert!(raw.contains("Token: <redacted>"));
     assert!(!raw.contains("provider.prompt_cache_checkpoint"));
 }
@@ -3633,9 +3557,9 @@ fn assert_alarm_in_parent_wait(use_task_wait: bool, expected_hold: Option<crate:
     let messages = received[1]["messages"].as_array().unwrap();
     let notice = messages.iter().position(|message| {
         message["role"] == "system"
-            && message["content"].as_str().is_some_and(|text| {
-                text.starts_with("<alarm id=\"") && text.contains("check CI")
-            })
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("<alarm id=\"") && text.contains("check CI"))
     });
     assert_eq!(
         requested_while_live,
@@ -3725,9 +3649,7 @@ fn a_steer_outside_a_wait_is_unchanged() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|message| {
-                message["role"] == "user" && message["content"] == "one more thing"
-            })
+            .any(|message| { message["role"] == "user" && message["content"] == "one more thing" })
     );
 }
 
@@ -3742,8 +3664,7 @@ fn an_ended_reply_receives_each_child_result_as_it_arrives() {
     let registry = thread.session().task_registry().clone();
     let root = registry.create_main_session("root".into());
     let [first, second] = ["first result", "second result"].map(|label| {
-        let child =
-            registry.create_subagent_with_parent(label.into(), None, Some(root.id.clone()));
+        let child = registry.create_subagent_with_parent(label.into(), None, Some(root.id.clone()));
         registry.mark_running(&child.id).unwrap();
         registry.mark_subagent_result_pending(&child.id);
         child.id
@@ -3800,44 +3721,6 @@ fn an_ended_reply_receives_each_child_result_as_it_arrives() {
     assert_eq!(notice_count(&received[1], "second child done"), 0);
     assert_eq!(notice_count(&received[2], "first child done"), 1);
     assert_eq!(notice_count(&received[2], "second child done"), 1);
-}
-
-#[test]
-fn a_completion_during_a_turn_reaches_the_next_model_request() {
-    let cwd = tempfile::tempdir().unwrap();
-    let mut config = config(SubagentConfig::default());
-    config.cwd = Some(cwd.path().into());
-    config.approval_mode = ApprovalMode::FullAuto;
-    let provider = serve_scripted_provider(
-        &mut config,
-        [
-            scripted_tool_call(
-                "bash",
-                serde_json::json!({
-                    "command": command_after_release("release-first", "first-output"),
-                    "yield_time_ms": 10
-                }),
-            ),
-            scripted_reply(),
-        ],
-    );
-    let mut thread = RuntimeThread::start(&config, "same-turn notice").unwrap();
-    let (result, tasks) =
-        run_turn_with_shell_completions(&mut thread, &config, cwd.path(), false, || Ok(()));
-    let received = provider.join().unwrap();
-    let messages = received[1]["messages"].as_array().unwrap();
-    let notices = messages
-        .iter()
-        .filter_map(|message| {
-            let text = message["content"].as_str()?;
-            (message["role"] == "system" && text.starts_with("<task-notification>"))
-                .then_some(text)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(notices.len(), 1, "{messages:?}");
-    assert!(notices[0].contains(&tasks[0]));
-    assert!(notices[0].contains("first-output"));
-    assert_eq!(result.unwrap(), RunStatus::Success);
 }
 
 #[test]
@@ -3942,8 +3825,7 @@ fn a_failed_tool_result_commit_keeps_the_notice() {
         } else {
             serde_json::json!({"task_id": &task_id, "cursor": 0})
         };
-        let provider =
-            serve_scripted_provider(&mut config, [scripted_tool_call(tool, arguments)]);
+        let provider = serve_scripted_provider(&mut config, [scripted_tool_call(tool, arguments)]);
         let path = thread
             .session_mut()
             .runtime_parts()
@@ -4048,8 +3930,8 @@ fn run_with_completion_during_final_answer(
     let observed = Arc::clone(&responses);
     let marker = cwd.path().join("release-final");
     let command = command_after_release("release-final", "final-output");
-    let request = ThreadTurnRequest::new(format!("bash_wait 10 :: {command}"))
-        .with_event_observer(Arc::new(move |event: &EventEnvelope| {
+    let request = ThreadTurnRequest::new(format!("bash_wait 10 :: {command}")).with_event_observer(
+        Arc::new(move |event: &EventEnvelope| {
             if event.event_type == EventType::AssistantMessageDelta && !marker.exists() {
                 assert_eq!(observed.load(Ordering::Relaxed), 1);
                 std::fs::write(&marker, "").unwrap();
@@ -4067,7 +3949,8 @@ fn run_with_completion_during_final_answer(
                 observed.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
-        }));
+        }),
+    );
     let result = thread.run_request(&config, &request, io::sink()).unwrap();
     assert!(
         cwd.path().join("release-final").exists(),
@@ -4084,8 +3967,7 @@ fn run_with_completion_during_final_answer(
 
 #[test]
 fn a_completion_during_the_final_answer_does_not_extend_the_turn() {
-    let (mut thread, config, _cwd, status, responses) =
-        run_with_completion_during_final_answer(2);
+    let (mut thread, config, _cwd, status, responses) = run_with_completion_during_final_answer(2);
     assert_eq!(status, RunStatus::Success);
     assert_eq!(responses, 2);
     let conversation = thread.session().conversation();
@@ -4114,8 +3996,7 @@ fn a_completion_during_the_final_answer_does_not_extend_the_turn() {
 
 #[test]
 fn a_completion_during_the_final_answer_with_budget_left_does_not_add_a_request() {
-    let (_thread, _config, _cwd, status, responses) =
-        run_with_completion_during_final_answer(4);
+    let (_thread, _config, _cwd, status, responses) = run_with_completion_during_final_answer(4);
     assert_eq!(status, RunStatus::Success);
     assert_eq!(responses, 2);
 }
@@ -4154,8 +4035,7 @@ fn a_delivered_notice_is_not_repeated_after_resume() {
 
     config.history_mode = HistoryMode::Resume(session_id);
     let mut resumed = RuntimeThread::start(&config, "resume same-turn notice").unwrap();
-    let notices =
-        shell_completion_messages(resumed.session().conversation()).collect::<Vec<_>>();
+    let notices = shell_completion_messages(resumed.session().conversation()).collect::<Vec<_>>();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains(&tasks[0]));
     assert_eq!(
@@ -4209,8 +4089,7 @@ fn shell_completions_retry_in_order_after_a_transcript_write_failure() {
     let extensions = thread.thread_extensions_handle();
     drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
     drain_turn_start_notices(thread.session_mut(), Some(extensions.as_ref())).unwrap();
-    let notices =
-        shell_completion_messages(thread.session().conversation()).collect::<Vec<_>>();
+    let notices = shell_completion_messages(thread.session().conversation()).collect::<Vec<_>>();
     assert_eq!(notices.len(), 2, "{notices:?}");
     assert!(notices[0].contains(&tasks[0]));
     assert!(notices[1].contains(&tasks[1]));
@@ -4259,8 +4138,7 @@ fn compressed_archive_resumes_through_headless_controller() {
         assert_eq!(saved.path, plain);
         assert!(!compressed.exists());
         assert!(saved.messages.iter().any(|message| {
-            matches!(message, Message::User { .. })
-                && message.content_str() == Some("mock_usage")
+            matches!(message, Message::User { .. }) && message.content_str() == Some("mock_usage")
         }));
     });
 }
@@ -4550,9 +4428,7 @@ fn a_turn_stops_once_whether_the_signal_comes_before_it_starts_or_after() {
 #[test]
 fn a_run_signalled_before_its_thread_starts_never_sends_its_prompt() {
     const PROMPT: &str = "a prompt the signal came before";
-    if !in_a_process_of_its_own(
-        "a_run_signalled_before_its_thread_starts_never_sends_its_prompt",
-    ) {
+    if !in_a_process_of_its_own("a_run_signalled_before_its_thread_starts_never_sends_its_prompt") {
         return;
     }
     let workspace = tempfile::tempdir().expect("workspace");
@@ -4688,9 +4564,8 @@ fn a_resumed_run_signalled_before_its_turn_continues_its_event_sequence() {
 #[cfg(unix)]
 #[test]
 fn a_run_signalled_before_its_turn_says_how_to_continue_its_session() {
-    if !in_a_process_of_its_own(
-        "a_run_signalled_before_its_turn_says_how_to_continue_its_session",
-    ) {
+    if !in_a_process_of_its_own("a_run_signalled_before_its_turn_says_how_to_continue_its_session")
+    {
         return;
     }
     let workspace = tempfile::tempdir().expect("workspace");
@@ -4858,8 +4733,7 @@ fn assert_controller_failure_persists_error(use_event_factory: bool) {
     assert_eq!(status, RunStatus::Failed);
     let expected_error = Some("mock provider error: api_key=<redacted>");
     assert_eq!(thread.session().completion_error(), expected_error);
-    let transcript =
-        crate::history::load_session(&thread_id).expect("failed session transcript");
+    let transcript = crate::history::load_session(&thread_id).expect("failed session transcript");
     assert_eq!(transcript.completion_error.as_deref(), expected_error);
     let persisted = std::fs::read_to_string(&transcript.path).expect("session JSONL");
     assert!(!persisted.contains("super-secret"));
@@ -4902,8 +4776,7 @@ fn hosted_turn_persists_one_user_record_for_one_admitted_prompt() {
     let user_records = projected
         .iter()
         .filter(|record| {
-            record.item["role"] == "user"
-                && record.item["content"] == "persist this prompt once"
+            record.item["role"] == "user" && record.item["content"] == "persist this prompt once"
         })
         .collect::<Vec<_>>();
 
@@ -5007,8 +4880,7 @@ fn verification_failed_turn_does_not_record_automatic_memory() {
         config.history_mode = HistoryMode::Record;
         config.auto_memory = true;
         config.verifier = Some("exit 9".to_string());
-        let mut thread =
-            RuntimeThread::start(&config, "failed automatic memory").expect("thread");
+        let mut thread = RuntimeThread::start(&config, "failed automatic memory").expect("thread");
 
         let status = thread
             .run_request(
@@ -5069,8 +4941,7 @@ fn hosted_turn_does_not_commit_user_prompt_when_history_append_fails() {
         let mut config = config(SubagentConfig::default());
         config.history_mode = HistoryMode::Record;
         config.output_format = OutputFormat::Jsonl;
-        let mut thread =
-            RuntimeThread::start(&config, "failed user admission").expect("thread");
+        let mut thread = RuntimeThread::start(&config, "failed user admission").expect("thread");
         let transcript = crate::history::load_session(thread.thread_id()).expect("transcript");
         let transcript_dir = transcript.path.parent().expect("transcript directory");
         std::fs::remove_dir_all(transcript_dir).expect("remove transcript directory");
@@ -5468,8 +5339,8 @@ fn thread_turn_request_routes_user_input_handler_through_agent_loop() {
     config.output_format = OutputFormat::Jsonl;
     config.approval_mode = ApprovalMode::FullAuto;
     let mut thread = RuntimeThread::start(&config, "user input turn").expect("thread");
-    let request = ThreadTurnRequest::new("ask Continue?")
-        .with_user_input_handler(Arc::new(AnswerHandler));
+    let request =
+        ThreadTurnRequest::new("ask Continue?").with_user_input_handler(Arc::new(AnswerHandler));
 
     let status = thread
         .run_request(&config, &request, Vec::new())
@@ -5693,8 +5564,7 @@ fn subagent_batch_stops_at_first_async_subagent() {
 #[test]
 fn task_read_output_serves_a_child_agent_result() {
     let registry = TaskRegistry::new("session-child-read".to_string());
-    let task =
-        registry.create_subagent("inspect auth".to_string(), Some("general".to_string()));
+    let task = registry.create_subagent("inspect auth".to_string(), Some("general".to_string()));
     registry
         .complete(&task.id, "finished async audit".to_string())
         .unwrap();
@@ -5938,37 +5808,6 @@ fn task_read_output_pages_a_child_result_on_character_boundaries() {
 }
 
 #[test]
-fn task_read_output_rejects_an_unknown_task() {
-    let registry = TaskRegistry::new("session-unknown-task".to_string());
-    let invocation = normal_invocation_with_registry(&registry);
-    let request = tool_types::ToolRequest {
-        id: "read-missing".to_string(),
-        name: tool_types::ToolName::TaskReadOutput,
-        action: ActionKind::Read,
-        target: None,
-        raw_arguments: Some(serde_json::json!({ "task_id": "task-missing" }).to_string()),
-    };
-
-    let result =
-        crate::runtime_normal_tool::execute_runtime_normal_tool_for_test(&invocation, &request);
-
-    assert_eq!(result.status, tool_types::ToolStatus::Failed);
-    assert_eq!(
-        result.terminal().kind,
-        tool_types::ToolResultKind::InvalidInput
-    );
-    assert!(
-        result
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("unknown task"),
-        "unexpected error: {:?}",
-        result.error
-    );
-}
-
-#[test]
 fn readonly_batch_respects_parallel_limit() {
     let mut config = config(SubagentConfig::default());
     config.tools.max_read_parallel = 2;
@@ -6131,8 +5970,7 @@ fn pre_model_hook_context_is_added_as_pinned_system_message() {
 #[test]
 fn agent_tool_policy_context_groups_child_tool_policy() {
     let allowed_tools = vec!["read".to_string(), "edit".to_string()];
-    let context =
-        AgentToolPolicyContext::new(Some(allowed_tools.as_slice()), Some("review-only"));
+    let context = AgentToolPolicyContext::new(Some(allowed_tools.as_slice()), Some("review-only"));
 
     assert_eq!(context.allowed_tools().unwrap(), allowed_tools.as_slice());
     assert_eq!(context.label(), Some("review-only"));

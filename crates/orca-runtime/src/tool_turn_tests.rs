@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use orca_core::approval_rules::PermissionRules;
 use orca_core::approval_types::{ActionKind, ApprovalMode};
 use orca_core::config::{
-    HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, RunConfig, ThemeName,
-    ToolConfig, WorkflowConfig,
+    HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, RunConfig, ThemeName, ToolConfig,
+    WorkflowConfig,
 };
 use orca_core::conversation::{Conversation, Message};
 use orca_core::event_schema::{EventFactory, RunStatus};
@@ -16,9 +16,7 @@ use orca_core::hook_types::{HookConfig, HookEvent};
 use orca_core::model::ModelSelection;
 use orca_core::provider_types::Usage;
 use orca_core::subagent_config::SubagentConfig;
-use orca_core::tool_types::{
-    ToolInvocationStarted, ToolName, ToolRequest, ToolResult, ToolStatus,
-};
+use orca_core::tool_types::{ToolInvocationStarted, ToolName, ToolRequest, ToolResult, ToolStatus};
 use serde_json::json;
 
 use super::*;
@@ -599,10 +597,7 @@ mod scheduler_network {
                     let mut stream = match listener.accept() {
                         Ok((stream, _)) => stream,
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            assert!(
-                                Instant::now() < deadline,
-                                "fetch did not reach the fixture"
-                            );
+                            assert!(Instant::now() < deadline, "fetch did not reach the fixture");
                             thread::sleep(Duration::from_millis(2));
                             continue;
                         }
@@ -739,9 +734,7 @@ mod scheduler_network {
             name: ToolName::WebFetch,
             action: ActionKind::Network,
             target: None,
-            raw_arguments: Some(
-                json!({"url": format!("https://example.com/{id}")}).to_string(),
-            ),
+            raw_arguments: Some(json!({"url": format!("https://example.com/{id}")}).to_string()),
         }
     }
 
@@ -2184,38 +2177,6 @@ fn run_script_reads_a_real_file_and_returns_only_what_the_script_computed() {
     );
 }
 
-/// A command's output is recorded while the command runs, so a surface
-/// that shows a turn from its record shows the output before the result.
-#[cfg(unix)]
-#[test]
-fn a_commands_output_is_recorded_while_it_runs() {
-    let cwd = tempfile::tempdir().expect("cwd");
-    let mut config = config_with_external(Vec::new());
-    config.approval_mode = ApprovalMode::FullAuto;
-    let command = "printf 'one\\n'; sleep 1; printf 'two\\n'";
-    let request = request(
-        ToolName::Bash,
-        ActionKind::Shell,
-        Some(command),
-        Some(json!({ "command": command }).to_string().as_str()),
-    );
-    let recorded = RecordedToolOutput::default();
-
-    let (message, events) =
-        tool_turn_recorded_by(&config, cwd.path(), &request, Some(&recorded));
-
-    assert!(
-        message.contains("one") && message.contains("two"),
-        "{message}"
-    );
-    // What was written a second apart was recorded apart, each piece
-    // before the result.
-    let while_running = recorded.while_running.lock().unwrap().clone();
-    assert!(while_running.len() >= 2, "{while_running:?}");
-    assert!(while_running[0].contains("one") && !while_running[0].contains("two"));
-    assert_eq!(while_running.concat(), output_deltas(&events));
-}
-
 #[test]
 fn run_script_records_each_batch_of_calls_as_it_ends() {
     let cwd = tempfile::tempdir().expect("cwd");
@@ -2265,9 +2226,7 @@ fn run_script_records_each_batch_of_calls_as_it_ends() {
         .strip_prefix(while_running.concat().as_str())
         .expect("what was recorded while running starts the whole");
     assert!(
-        rest.starts_with("3 tool calls · ")
-            && rest.ends_with("ms\n")
-            && rest.lines().count() == 1,
+        rest.starts_with("3 tool calls · ") && rest.ends_with("ms\n") && rest.lines().count() == 1,
         "{rest}"
     );
     // The stream a client reads carries the same text.

@@ -907,7 +907,7 @@
       "process-helper-shells",
       "crates/orca-tools/src/process.rs",
       "unix_shell_spawn",
-      10,
+      9,
       "process-ownership-plan"
     ],
     [
@@ -1004,6 +1004,20 @@
     [
       "server-test-client-tests-unix-libc",
       "tests/support/server_test_client_tests.rs",
+      "unix_libc_process",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "e2e-commands-shell-and-symlink-fixtures",
+      "tests/e2e/commands.rs",
+      "unix_std_api",
+      2,
+      "windows-test-portability"
+    ],
+    [
+      "e2e-commands-process-exit-check",
+      "tests/e2e/commands.rs",
       "unix_libc_process",
       1,
       "windows-test-portability"

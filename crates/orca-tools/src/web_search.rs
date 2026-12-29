@@ -60,7 +60,7 @@ const EXA_ENDPOINT: &str = "https://mcp.exa.ai/mcp";
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 
 /// An endpoint on this machine that answers the searches of this process as
-/// Exa does, set by a test. Without it searches go to Exa.
+/// Exa does, set by an in-process test.
 #[cfg(feature = "test-utils")]
 static TEST_SEARCH_ENDPOINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -82,8 +82,29 @@ fn exa_endpoint() -> String {
     {
         return endpoint;
     }
+    #[cfg(feature = "test-utils")]
+    if let Some(endpoint) = test_search_endpoint(crate::TEST_EXA_ORIGIN, EXA_ENDPOINT) {
+        return endpoint;
+    }
     EXA_ENDPOINT.to_string()
 }
+
+fn brave_endpoint() -> String {
+    #[cfg(feature = "test-utils")]
+    if let Some(endpoint) = test_search_endpoint(crate::TEST_BRAVE_ORIGIN, BRAVE_ENDPOINT) {
+        return endpoint;
+    }
+    BRAVE_ENDPOINT.to_string()
+}
+
+// Keep the service's real path so the fake sees the same request as production.
+#[cfg(feature = "test-utils")]
+fn test_search_endpoint(name: &str, endpoint: &str) -> Option<String> {
+    let origin = deepseek_web::test_origin(name)?;
+    let url = url::Url::parse(endpoint).expect("valid search endpoint");
+    Some(format!("{origin}{}", url.path()))
+}
+
 /// DeepSeek rejects longer queries; the limit counts the operators too.
 const DEEPSEEK_QUERY_CHARS: usize = 128;
 /// DeepSeek summaries run to several thousand characters; this keeps five
@@ -218,7 +239,7 @@ async fn search_output(
 ) -> Result<SearchOutput, SearchError> {
     match backend {
         SearchBackend::Brave(key) => {
-            search_brave_at_or_cancel(args, BRAVE_ENDPOINT, key, today, should_cancel)
+            search_brave_at_or_cancel(args, &brave_endpoint(), key, today, should_cancel)
                 .await
                 .map(|results| SearchOutput::unbilled(format_results(results)))
         }
@@ -500,37 +521,6 @@ async fn await_or_cancel<T>(
     }
 }
 
-#[cfg(test)]
-fn execute_exa_at_or_cancel(
-    request: &ToolRequest,
-    max_bytes: usize,
-    endpoint: &str,
-    should_cancel: impl Fn() -> bool,
-) -> ToolResult {
-    let args = match parse_args(request) {
-        Ok(args) => args,
-        Err(error) => return ToolResult::failed(request, error, None),
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("test search runtime");
-    match runtime.block_on(search_exa_at_or_cancel_async(
-        &args,
-        endpoint,
-        &should_cancel,
-    )) {
-        Ok(results) => {
-            let (output, truncated) = truncate_output(format_results(results), max_bytes);
-            ToolResult::completed(request, output, truncated)
-        }
-        Err(SearchError::Cancelled) => {
-            ToolResult::cancelled(request, "web search was cancelled", None)
-        }
-        Err(SearchError::Failed(error)) => ToolResult::failed(request, error, None),
-    }
-}
-
 fn parse_exa_response(text: &str) -> Result<Vec<SearchResult>, String> {
     // Response may be SSE (data: {...}) or direct JSON
     let json_str = if let Some(data_line) = text.lines().find(|l| l.starts_with("data: ")) {
@@ -764,12 +754,7 @@ fn exa_query(args: &SearchArgs) -> String {
 mod tests {
     use super::*;
     use orca_core::approval_types::ActionKind;
-    use orca_core::tool_types::{ToolName, ToolStatus};
-    use std::io::Read;
-    use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use orca_core::tool_types::ToolName;
 
     fn request(raw_arguments: Option<String>, target: Option<String>) -> ToolRequest {
         ToolRequest {
@@ -779,63 +764,6 @@ mod tests {
             target,
             raw_arguments,
         }
-    }
-
-    #[test]
-    fn web_search_cancellation_preempts_http_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind withheld-response server");
-        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(1);
-        let server = std::thread::spawn(move || {
-            let (mut connection, _) = listener.accept().expect("accept request");
-            let mut request = [0u8; 4096];
-            let _ = connection.read(&mut request);
-            accepted_tx.send(()).expect("announce accepted request");
-            std::thread::sleep(Duration::from_secs(2));
-        });
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
-        let worker = std::thread::spawn(move || {
-            execute_exa_at_or_cancel(
-                &request(Some(r#"{"query":"rust","count":3}"#.to_string()), None),
-                16_384,
-                &endpoint,
-                || worker_cancelled.load(Ordering::Acquire),
-            )
-        });
-
-        accepted_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("search request reaches withheld server");
-        let cancelled_at = Instant::now();
-        cancelled.store(true, Ordering::Release);
-        let result = worker.join().expect("search worker joins");
-
-        assert_eq!(result.status, ToolStatus::Cancelled);
-        assert!(
-            cancelled_at.elapsed() < Duration::from_millis(250),
-            "cancellation took {:?}",
-            cancelled_at.elapsed()
-        );
-        server.join().expect("withheld-response server joins");
-    }
-
-    #[test]
-    fn parses_json_args() {
-        let args = parse_args(&request(
-            Some(r#"{"query":"rust","count":3}"#.to_string()),
-            None,
-        ))
-        .unwrap();
-        assert_eq!(args.query, "rust");
-        assert_eq!(args.count, 3);
-    }
-
-    #[test]
-    fn parses_target_fallback() {
-        let args = parse_args(&request(None, Some("rust async".to_string()))).unwrap();
-        assert_eq!(args.query, "rust async");
-        assert_eq!(args.count, 5);
     }
 
     #[test]
@@ -1038,45 +966,12 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_ignores_inferred_recency() {
-        let fixture = crate::test_http::serve(vec![(200, r#"{"results":[]}"#.into())]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-        let args = parse_args(&request(
-            Some(r#"{"query":"rust std::env::current_dir","count":3}"#.to_string()),
-            None,
-        ))
-        .unwrap();
-        assert_eq!(
-            args.recency,
-            Some(Recency::LastDays(31)),
-            "Brave and Exa still get the inferred window"
-        );
-
-        search_with(SearchBackend::DeepSeek(&access), &args, UNREACHABLE_EXA)
-            .expect("search succeeds");
-
-        let requests = fixture.requests();
-        let body: Value =
-            serde_json::from_str(crate::test_http::body(&requests[0])).expect("JSON request body");
-        assert_eq!(body["query"], "rust std::env::current_dir");
-    }
-
-    #[test]
     fn ambiguous_chinese_words_do_not_imply_recency() {
         assert_eq!(infer_recency("最近邻 搜索 rust"), None);
         assert_eq!(infer_recency("最近公共祖先 算法"), None);
         assert_eq!(infer_recency("今日头条 开放平台 API"), None);
     }
 
-    fn search_with(
-        backend: SearchBackend<'_>,
-        args: &SearchArgs,
-        exa_endpoint: &str,
-    ) -> Result<String, String> {
-        search_usage_with(backend, args, exa_endpoint).map(|output| output.text)
-    }
-
-    /// [`search_with`], keeping the DeepSeek calls the search was billed for.
     fn search_usage_with(
         backend: SearchBackend<'_>,
         args: &SearchArgs,
@@ -1220,113 +1115,6 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_search_posts_query_with_recency_operator_and_bearer_key() {
-        let fixture = crate::test_http::serve(vec![(200, r#"{"results":[]}"#.into())]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-
-        search_with(
-            SearchBackend::DeepSeek(&access),
-            &search_args("rust release", 3, Some(Recency::LastDays(7))),
-            UNREACHABLE_EXA,
-        )
-        .expect("search succeeds");
-
-        let requests = fixture.requests();
-        assert_eq!(requests.len(), 1);
-        let request = &requests[0];
-        assert!(
-            request.starts_with("POST /v1/tools/search HTTP/1.1\r\n"),
-            "{request}"
-        );
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("\r\nauthorization: bearer sk-test\r\n"),
-            "{request}"
-        );
-        let body: Value =
-            serde_json::from_str(crate::test_http::body(request)).expect("JSON request body");
-        assert_eq!(
-            body,
-            serde_json::json!({"query": "rust release after:2026-11-07", "count": 3})
-        );
-    }
-
-    #[test]
-    fn deepseek_titles_are_flattened_to_one_line() {
-        let response = serde_json::json!({"results": [{
-            "title": "Line one\n\n  Line two",
-            "url": "https://example.com/a",
-            "summary": "S"
-        }]})
-        .to_string();
-        let fixture = crate::test_http::serve(vec![(200, response)]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-
-        let output = search_with(
-            SearchBackend::DeepSeek(&access),
-            &search_args("rust", 5, None),
-            UNREACHABLE_EXA,
-        )
-        .expect("search succeeds");
-        fixture.requests();
-
-        assert_eq!(output, "1. Line one Line two\nS\nhttps://example.com/a");
-    }
-
-    #[test]
-    fn deepseek_summaries_are_flattened_to_one_paragraph() {
-        let response = serde_json::json!({"results": [{
-            "title": "Title",
-            "url": "https://example.com/a",
-            "summary": "## What's new\n\n### Never type\n\nStable  now.\t"
-        }]})
-        .to_string();
-        let fixture = crate::test_http::serve(vec![(200, response)]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-
-        let output = search_with(
-            SearchBackend::DeepSeek(&access),
-            &search_args("rust", 5, None),
-            UNREACHABLE_EXA,
-        )
-        .expect("search succeeds");
-        fixture.requests();
-
-        assert_eq!(
-            output,
-            "1. Title\n## What's new ### Never type Stable now.\nhttps://example.com/a"
-        );
-    }
-
-    #[test]
-    fn deepseek_search_formats_date_and_caps_summary_at_800_chars() {
-        let response = serde_json::json!({"results": [{
-            "title": "Title",
-            "url": "https://example.com/a",
-            "summary": "长".repeat(1000),
-            "snippet": "short",
-            "date": "2026-11-12T16:00:00+00:00"
-        }]})
-        .to_string();
-        let fixture = crate::test_http::serve(vec![(200, response)]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-
-        let output = search_with(
-            SearchBackend::DeepSeek(&access),
-            &search_args("rust", 5, None),
-            UNREACHABLE_EXA,
-        )
-        .expect("search succeeds");
-        fixture.requests();
-
-        let lines: Vec<&str> = output.lines().collect();
-        assert_eq!(lines[0], "1. Title (2026-11-12)");
-        assert_eq!(lines[1], format!("{}…", "长".repeat(800)));
-        assert_eq!(lines[2], "https://example.com/a");
-    }
-
-    #[test]
     fn deepseek_query_with_operators_stays_within_128_chars() {
         let query = "查".repeat(150);
 
@@ -1338,109 +1126,6 @@ mod tests {
             built.chars().count()
         );
         assert!(built.ends_with(" after:2026-11-07"), "{built}");
-    }
-
-    #[test]
-    fn auto_backend_prefers_brave_then_deepseek_then_exa() {
-        let access = DeepSeekWebAccess::for_test("http://127.0.0.1:9", "sk-test");
-
-        assert!(matches!(
-            choose_search_backend(Some("k"), Some(&access)),
-            SearchBackend::Brave("k")
-        ));
-        assert!(matches!(
-            choose_search_backend(Some("k"), None),
-            SearchBackend::Brave("k")
-        ));
-        assert!(matches!(
-            choose_search_backend(None, Some(&access)),
-            SearchBackend::DeepSeek(_)
-        ));
-        assert!(matches!(
-            choose_search_backend(Some("  "), Some(&access)),
-            SearchBackend::DeepSeek(_)
-        ));
-        assert!(matches!(
-            choose_search_backend(None, None),
-            SearchBackend::Exa
-        ));
-        assert!(matches!(
-            choose_search_backend(Some("  "), None),
-            SearchBackend::Exa
-        ));
-    }
-
-    #[test]
-    fn deepseek_failure_falls_back_to_exa_with_note() {
-        let deepseek = crate::test_http::serve(vec![(500, DEEPSEEK_BOOM.into())]);
-        let exa = crate::test_http::serve(vec![(200, EXA_ONE_RESULT.into())]);
-        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
-
-        let output = search_with(
-            SearchBackend::DeepSeek(&access),
-            &search_args("rust", 3, None),
-            &format!("{}/mcp", exa.origin),
-        )
-        .expect("the Exa fallback succeeds");
-
-        assert!(
-            output.starts_with(
-                "[DeepSeek search failed: DeepSeek returned HTTP 500: boom. These results come from Exa.]"
-            ),
-            "{output}"
-        );
-        assert!(
-            output.contains("1. Example\nAn example site.\nhttps://example.com/"),
-            "{output}"
-        );
-        assert_eq!(deepseek.requests().len(), 1);
-        assert_eq!(exa.requests().len(), 1);
-    }
-
-    #[test]
-    fn deepseek_and_exa_failures_are_reported_together() {
-        let deepseek = crate::test_http::serve(vec![(500, DEEPSEEK_BOOM.into())]);
-        let exa = crate::test_http::serve(vec![(503, "{}".into())]);
-        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
-
-        let error = search_with(
-            SearchBackend::DeepSeek(&access),
-            &search_args("rust", 3, None),
-            &format!("{}/mcp", exa.origin),
-        )
-        .expect_err("both backends fail");
-
-        assert!(
-            error.starts_with("DeepSeek search failed: DeepSeek returned HTTP 500: boom; "),
-            "{error}"
-        );
-        assert!(error.contains("Exa search failed with 503"), "{error}");
-        deepseek.requests();
-        exa.requests();
-    }
-
-    #[test]
-    fn empty_deepseek_results_do_not_fall_back() {
-        let deepseek = crate::test_http::serve(vec![(200, r#"{"results":[]}"#.into())]);
-        let exa = TcpListener::bind("127.0.0.1:0").expect("bind Exa listener");
-        let exa_endpoint = format!("http://{}/mcp", exa.local_addr().unwrap());
-        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
-
-        let output = search_with(
-            SearchBackend::DeepSeek(&access),
-            &search_args("rust", 3, None),
-            &exa_endpoint,
-        )
-        .expect("search succeeds");
-
-        assert_eq!(output, "(no web search results)");
-        deepseek.requests();
-        exa.set_nonblocking(true)
-            .expect("non-blocking Exa listener");
-        assert!(
-            matches!(exa.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
-            "Exa must not be contacted"
-        );
     }
 
     #[test]

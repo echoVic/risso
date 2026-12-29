@@ -211,6 +211,7 @@ share operation cancellation and deadline controls.
 - `approval.requested`
 - `approval.resolved`
 - `tool.call.requested`
+- `tool.output.delta`
 - `tool.call.completed`
 - `subagent.started`
 - `subagent.completed`
@@ -510,7 +511,14 @@ Built-in tools:
 | `grep` | read | In-process byte regex search with line numbers and path-ordered pages. Returns `(no matches)` for an empty search. |
 | `git_status` | read | Runs `git status --short` in the session's sandbox |
 | `web_search` | network | Searches the web for current information |
-| `bash` | shell | Executes via `sh -c` under the active approval policy and sandbox |
+| `web_fetch` | network | Fetches a URL (`http` is upgraded to `https`) as readable text, extracting the main body of HTML pages and optionally filtering sections by `prompt` |
+| `read_document` | network | Uploads a workspace PDF, Word document, PowerPoint file or image to DeepSeek OCR (billed per page). Returns the recognized text and reuses cached results on rereads. |
+| `bash` | shell | Starts a fresh shell under the active approval policy and sandbox. Runs in the resolved host shell named in the environment: `sh` on Unix; on Windows, PowerShell 7, or `cmd.exe` without it. |
+| `task_list` | read | Lists background commands, workflows and subagents in the current session |
+| `task_read_output` | read | Reads a page of task output. An explicit cursor counts bytes for commands and characters for other tasks and leaves the read position unchanged. Without a cursor, commands resume at their own position and advance it. Other tasks start at 0. |
+| `task_send_input` | write | Sends `chars` to a command started by `bash` with `terminal: "pty"`. Set `eof: true` to close input, with or without a final write. |
+| `task_wait` | read | Waits for one or more tasks to finish or change state. A timeout returns their current state and leaves them running. |
+| `task_stop` | write | Requests that a running background task stop. Accepts `task_id` or the deprecated alias `shell_id`. |
 | `edit` | write | Exact text replacement under the active approval policy and sandbox |
 | `write_file` | write | Creates or overwrites a file under the active approval policy and sandbox |
 | `subagent` | agent | Runs a synchronous child agent with `description` and `prompt`, returning the child summary |
@@ -544,7 +552,7 @@ To decide whether an outside Git directory belongs to the workspace, Risso reads
 
 The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.risso/workflows` or legacy `.orca/workflows`, or your user workflows directory. Saved-name lookup checks `.risso/workflows` before `.orca/workflows` in each project directory it checks. You can still pass a path directly to `risso workflow run`. Draft IDs must be a single component. Risso reads drafts and resume artifacts from the verified session directory. The host receives the prepared script bytes directly.
 
-Tools are registered through a canonical registry. Each tool spec declares its capability set, renderer hint, exposure, aliases, and concurrent-safety flag. Runtime approval derives from the resolved tool spec instead of a separate hard-coded name list. Tool arguments are validated before execution with common JSON Schema object keywords, enums, arrays, and `oneOf` / `anyOf` composition.
+Tools are registered through a canonical registry. Each tool spec declares its capability set, renderer hint, exposure, aliases, and concurrent-safety flag. Runtime approval derives from the resolved tool spec instead of a separate hard-coded name list. Tool arguments are validated before execution with common JSON Schema object keywords, enums, arrays, and `oneOf` / `anyOf` composition. The schema validator does not check numeric `minimum` and `maximum` bounds. `bash` and `task_send_input` cap `yield_time_ms` at 30000. `task_wait` caps `wait_ms` at 60000. `bash`, `task_read_output`, `task_send_input`, and `task_wait` clamp `max_output_tokens` to 1 through 20000. `web_search` clamps `count` to 1 through 10. It caps positive `fresh_days` at 365 and ignores zero and negative values. `read_file` and `read_document` treat `offset: 0` as 1 and leave `limit: 0` at zero, which returns no lines or bytes. `glob` and `grep` offsets are zero-based. `bash` refuses `timeout_ms: 0`.
 
 `ask_user_question` accepts `questions` with 1-4 entries. Each entry requires a
 `header` of at most 12 characters, a non-empty `question`, and 2-4 distinct
@@ -588,6 +596,7 @@ chooses to leave unanswered are omitted from the array.
 
 Tool events:
 - `tool.call.requested` — emitted before execution, contains `name`, `action`, `target`
+- `tool.output.delta` — emitted while a tool produces output, such as a running `bash` command. It contains `id` (the call's id) and `chunk` (the next piece of output). A call's chunks, in order, are the display output it streamed while it ran, and they all come before its `tool.call.completed`. Not every tool streams; a call's result is in the `output` field of its `tool.call.completed` (a preview). Text output prints each chunk as it arrives.
 - `tool.call.completed` — emitted after execution, contains `name`, `status` (completed/failed/denied), `output`, `truncated`
 
 Requested-tool metadata uses the executing session or turn's tool definitions,

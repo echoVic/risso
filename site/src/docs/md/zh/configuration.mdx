@@ -258,6 +258,8 @@ export RISSO_API_KEY="sk-..."
 - 页面返回 404 或 410；
 - 地址是私有的：局域网、本机回环、链路本地或其他保留用途的 IP 地址，或以 `.local`、`.localhost`、`.localdomain`、`.internal`、`.intranet`、`.private`、`.corp`、`.home`、`.lan`、`.home.arpa` 结尾的主机名。
 
+`web_fetch` 最多返回 100,000 字节的网页文本，同时受工具输出上限（`[tools] output_truncation`，默认 8 KiB）限制，超出时保留开头和结尾。记录历史的运行中，超过 12,500 个 token 的结果会改为完整保存，详见[上下文与压缩](#context-window)。
+
 只有同时满足这几个条件，Risso 才会调用 DeepSeek 的联网接口和 OCR 接口：提供方是 DeepSeek，设置了 API key，并且 `base_url` 没有设置，或者指向默认端口上的 `https://api.deepseek.com`（路径不限）。key 只会发往这个地址。`base_url` 是其他地址时（比如第三方网关），`web_search` 和 `web_fetch` 的行为就和没有 DeepSeek 接口时一样，`read_document` 会说明它需要什么。
 
 DeepSeek 对这些调用单独计费，不算在 token 费用里：每 1000 次成功的搜索 0.75 美元，每 1000 次成功的抓取也是 0.75 美元（2026 年 11 月的价格）。Risso 会把这部分计入成本估算和 `--max-cost-usd` 预算：搜索在 DeepSeek 返回结果时计一次，抓取在返回页面内容时计一次，失败的调用不计。不想用的话，在用户配置里关掉；项目的 `.risso/config.toml` 改不了这一项：

@@ -2,9 +2,9 @@
 //! `TcpStream`, so these tests see the bytes on the wire, not the product.
 //! An isolated run is checked through the `Command` it builds, before
 //! anything starts, and the exec runner's failure paths through runs made by
-//! hand.
+//! hand. The web fakes are checked through `risso exec` so the tests cover
+//! the features compiled into the binary.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
@@ -13,12 +13,15 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use orca_tools::{TEST_BRAVE_ORIGIN, TEST_DEEPSEEK_WEB_ORIGIN, TEST_EXA_ORIGIN};
 use serde_json::{Value, json};
 
 use crate::risso::{ExecRun, TEST_KEY, TestEnv, is_scrubbed, parse_events};
-use crate::scripted_model::{Reply, ScriptedModel, Stream, answer};
+use crate::scripted_model::{
+    Reply, Request, ScriptedModel, Stream, answer, calls, panic_message, saved_result_tokens,
+};
 
 /// How long one exchange, or `finish()`, may take before the test fails
 /// instead of hanging.
@@ -94,6 +97,108 @@ fn harness_scripted_model_plays_replies_in_order_and_records_requests() {
     assert!(requests[0].received <= requests[1].received);
     assert!(requests[0].received_unix_ms >= before_ms);
     assert!(requests[1].received_unix_ms >= requests[0].received_unix_ms);
+}
+
+#[test]
+fn harness_scripted_model_computes_the_reply_from_the_current_request() {
+    let model = ScriptedModel::start([
+        answer("ready"),
+        Reply::from_request(|request| {
+            let prompt = request.json()["messages"][0]["content"].as_str().unwrap();
+            let result = request.last_tool_content().unwrap();
+            answer(&format!("{prompt}: {result}"))
+        }),
+    ]);
+    let first = json!({"messages": [{"role": "user", "content": "list files"}]});
+    let response = Response::parse(&post(&model, &first));
+    assert_eq!(streamed_text(&response.body), "ready");
+
+    // Carry the recorded prompt forward, just as a client sends the history
+    // back with a tool result that only the second request contains.
+    let mut follow_up = model.requests()[0].json().clone();
+    follow_up["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "tool", "content": "notes.txt"}));
+    let response = Response::parse(&post(&model, &follow_up));
+    assert_eq!(streamed_text(&response.body), "list files: notes.txt");
+    assert_eq!(model.finish()[1].json(), &follow_up);
+}
+
+#[test]
+fn harness_scripted_model_reports_a_panicking_reply() {
+    let model = ScriptedModel::start([
+        answer("ready"),
+        Reply::from_request(|_| panic!("script failed")),
+        answer("next"),
+    ]);
+    let body = json!({"messages": []});
+    let first = Response::parse(&post(&model, &body));
+    assert_eq!(streamed_text(&first.body), "ready");
+
+    let problem = "the reply computed for request #2 panicked: script failed";
+    let failed = Response::parse(&post(&model, &body));
+    assert_eq!(failed.status, 400, "{}", failed.body);
+    assert_eq!(failed.body, format!("scripted model: {problem}"));
+    let next = Response::parse(&post(&model, &body));
+    assert_eq!(streamed_text(&next.body), "next");
+
+    let outcome = panic::catch_unwind(AssertUnwindSafe(move || model.finish()));
+    let message = panic_message(outcome.expect_err("finish() must report the panic"));
+    assert_eq!(message.matches(problem).count(), 1, "{message}");
+    assert!(!message.contains("was never played"), "{message}");
+    assert!(!message.contains("no reply for"), "{message}");
+    assert!(!message.contains("thread(s) panicked"), "{message}");
+}
+
+#[test]
+fn harness_request_reads_the_latest_tool_result_and_saved_path() {
+    let request = |messages: Value| Request {
+        method: "POST".into(),
+        path: "/chat/completions".into(),
+        headers: Vec::new(),
+        body: Some(json!({"messages": messages})),
+        multipart: None,
+        received: Instant::now(),
+        received_unix_ms: 0,
+    };
+    let notice = "preview\n\n[42 bytes omitted. The full result is saved at /a folder/one;two.txt; \
+                  read it with read_file using unit=bytes, offset and limit, or search it with grep.]";
+    let envelope = json!({"task_id": "task-2", "next_cursor": 8000});
+    let bash = request(json!([
+        {"role": "tool", "content": r#"{"task_id":"task-1"}"#},
+        {"role": "tool", "content": envelope.to_string()},
+        {"role": "user", "content": notice}
+    ]));
+    assert_eq!(bash.last_tool_json(), Some(envelope));
+    assert_eq!(bash.saved_result_path(), None);
+
+    let saved = request(json!([
+        {"role": "tool", "content": r#"{"task_id":"task-1"}"#},
+        {"role": "tool", "content": notice},
+        {"role": "tool", "content": "page one"},
+        {"role": "assistant", "content": "The full result is saved at /wrong;"}
+    ]));
+    assert_eq!(saved.last_tool_content(), Some("page one"));
+    assert_eq!(saved.last_tool_json(), None);
+    assert_eq!(saved.saved_result_path(), Some("/a folder/one;two.txt"));
+
+    for malformed in [
+        "[12 bytes omitted. The full result is saved at /broken; read it with read_file.]",
+        "[12 bytes omitted. The full result is saved at /cut-off",
+    ] {
+        let newer = request(json!([
+            {"role": "tool", "content": notice},
+            {"role": "tool", "content": malformed}
+        ]));
+        assert_eq!(newer.saved_result_path(), None, "{malformed}");
+    }
+}
+
+#[test]
+fn harness_saved_results_count_ordinary_cl100k_tokens() {
+    assert_eq!(saved_result_tokens("お誕生日おめでとう"), 9);
+    assert_eq!(saved_result_tokens("<|endoftext|>"), 7);
 }
 
 #[test]
@@ -187,6 +292,36 @@ fn harness_scripted_model_cuts_and_drops_as_scripted() {
 }
 
 #[test]
+fn harness_scripted_model_holds_without_headers_until_drop() {
+    let (recorded, received) = mpsc::channel();
+    let model = ScriptedModel::start([Reply::from_request(move |_| {
+        recorded.send(()).unwrap();
+        Reply::Hold
+    })]);
+    let mut client = connect(&model);
+    let request = request_text(&model, &json!({"messages": []}));
+    client.write_all(request.as_bytes()).unwrap();
+    received
+        .recv_timeout(EXCHANGE_LIMIT)
+        .expect("request recorded");
+
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let error = client
+        .read(&mut [0; 1])
+        .expect_err("a held request must neither answer nor close");
+    assert!(
+        matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        "{error}"
+    );
+
+    client.set_read_timeout(Some(EXCHANGE_LIMIT)).unwrap();
+    drop(model);
+    assert_eq!(read_rest(&mut client), "");
+}
+
+#[test]
 fn harness_scripted_model_finish_releases_a_stalled_reply_and_a_paused_stream() {
     let model = ScriptedModel::start([
         Reply::status(503)
@@ -241,6 +376,156 @@ fn harness_scripted_model_finish_releases_a_stalled_reply_and_a_paused_stream() 
 }
 
 #[test]
+fn harness_web_fetch_returns_a_local_http_page_to_the_model() {
+    let env = TestEnv::new();
+    let page = ScriptedModel::start([Reply::status(200)
+        .header("Content-Type", "text/plain")
+        .body("Text from the local page")
+        .into()]);
+    let args = json!({"url": format!("{}/page", page.url())});
+    let model = ScriptedModel::start([
+        calls(&[("c1", "web_fetch", &args.to_string())]),
+        answer("read"),
+    ]);
+
+    env.exec(&model)
+        .prompt("Read the page.")
+        .run()
+        .expect(0, "success");
+
+    let requests = model.finish();
+    let result = requests[1].last_tool_content().expect("web_fetch result");
+    assert!(result.contains("Text from the local page"), "{result}");
+    let fetched = page.finish();
+    assert_eq!(fetched[0].method, "GET");
+    assert_eq!(fetched[0].path, "/page");
+}
+
+#[test]
+fn harness_web_search_defaults_to_the_local_exa_refuser() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "web_search", r#"{"query":"local search"}"#)]),
+        answer("done"),
+    ]);
+
+    env.exec(&model)
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+
+    let searches = env.search_refuser.finish();
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].method, "POST");
+    assert_eq!(searches[0].path, "/mcp");
+    assert_eq!(
+        searches[0].json()["params"]["arguments"]["query"],
+        "local search"
+    );
+    let requests = model.finish();
+    let result = requests[1].last_tool_content().expect("web_search result");
+    assert!(result.contains("Exa search failed with 503"), "{result}");
+}
+
+#[test]
+fn harness_web_search_uses_the_scripted_deepseek_origin() {
+    let env = TestEnv::new();
+    let deepseek = ScriptedModel::start([Reply::status(200)
+        .body(
+            json!({"results": [{"title": "Local hit", "url": "http://127.0.0.1/result"}]})
+                .to_string(),
+        )
+        .into()]);
+    let model = ScriptedModel::start([
+        calls(&[("c1", "web_search", r#"{"query":"local search"}"#)]),
+        answer("done"),
+    ]);
+
+    env.exec(&model)
+        .env(TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url())
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+
+    let searches = deepseek.finish();
+    assert_eq!(searches[0].method, "POST");
+    assert_eq!(searches[0].path, "/v1/tools/search");
+    assert_eq!(searches[0].json()["query"], "local search");
+    assert!(env.search_refuser.finish().is_empty());
+    let requests = model.finish();
+    let result = requests[1].last_tool_content().expect("web_search result");
+    assert!(result.contains("Local hit"), "{result}");
+}
+
+#[test]
+fn harness_web_search_rejects_malformed_exa_origins() {
+    for host in ["localhost", "127.0.0.1"] {
+        let env = TestEnv::new();
+        let malformed = if host == "localhost" {
+            let refuser_url = env.search_refuser.url();
+            let port = refuser_url.rsplit(':').next().expect("search refuser port");
+            format!("http://{host}:{port}")
+        } else {
+            "http://127.0.0.1:0".to_owned()
+        };
+        let model = ScriptedModel::start([calls(&[(
+            "c1",
+            "web_search",
+            r#"{"query":"local search"}"#,
+        )])]);
+
+        let run = env
+            .exec(&model)
+            .env(TEST_EXA_ORIGIN, &malformed)
+            .prompt("Search.")
+            .run();
+        run.expect(1, "failed");
+        let tool_error = run
+            .events_of("tool.call.completed")
+            .last()
+            .and_then(|event| event["payload"]["error"].as_str())
+            .expect("failed web_search tool result");
+        assert!(tool_error.contains(TEST_EXA_ORIGIN), "{tool_error}");
+        let failure = run.completed()["terminal"]["failed"]["message"]
+            .as_str()
+            .expect("failed completion message");
+        assert!(failure.contains(TEST_EXA_ORIGIN), "{failure}");
+
+        assert_eq!(model.finish().len(), 1);
+        assert!(env.search_refuser.finish().is_empty());
+    }
+}
+
+#[test]
+fn harness_web_search_uses_the_brave_origin_override() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "web_search", r#"{"query":"local search"}"#)]),
+        answer("done"),
+    ]);
+
+    env.exec(&model)
+        .env("BRAVE_SEARCH_API_KEY", "test-brave-key")
+        .prompt("Search.")
+        .run()
+        .expect(0, "success");
+
+    let searches = env.search_refuser.finish();
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].method, "GET");
+    assert_eq!(
+        searches[0].path.split('?').next(),
+        Some("/res/v1/web/search")
+    );
+    let requests = model.finish();
+    let result = requests[1].last_tool_content().expect("web_search result");
+    assert!(
+        result.contains("web search request failed with 503"),
+        "{result}"
+    );
+}
+
+#[test]
 fn harness_runs_ignore_the_callers_risso_environment() {
     let env = TestEnv::new();
     let command = env.command();
@@ -256,6 +541,8 @@ fn harness_runs_ignore_the_callers_risso_environment() {
         ("NO_PROXY", "127.0.0.1,localhost".into()),
         ("RISSO_API_KEY", TEST_KEY.into()),
         ("RISSO_PRICING_URL", "off".into()),
+        (TEST_BRAVE_ORIGIN, env.search_refuser.url().into()),
+        (TEST_EXA_ORIGIN, env.search_refuser.url().into()),
     ];
     if cfg!(windows) {
         harness_values.push(("USERPROFILE", env.account().into()));
@@ -785,13 +1072,4 @@ fn streamed_text(body: &str) -> String {
                 .map(str::to_owned)
         })
         .collect()
-}
-
-fn panic_message(payload: Box<dyn Any + Send>) -> String {
-    match payload.downcast::<String>() {
-        Ok(message) => *message,
-        Err(payload) => payload
-            .downcast_ref::<&str>()
-            .map_or_else(String::new, |message| (*message).to_owned()),
-    }
 }

@@ -55,7 +55,6 @@ pub(crate) fn source_of(
 mod tests {
     use super::*;
     use orca_core::approval_types::ActionKind;
-    use std::path::Path;
 
     fn request(name: ToolName, arguments: &str) -> ToolRequest {
         ToolRequest {
@@ -84,22 +83,6 @@ mod tests {
 
     fn cancelled(request: &ToolRequest) -> ToolResult {
         ToolResult::cancelled(request, "cancelled", None)
-    }
-
-    #[test]
-    fn a_page_or_search_that_came_back_names_its_tool_and_url() {
-        let page = r#"{"url":"https://example.com/a?b=1"}"#;
-        assert_eq!(
-            label(ToolName::WebFetch, page, completed),
-            "web_fetch https://example.com/a?b=1"
-        );
-        assert_eq!(
-            label(ToolName::WebSearch, r#"{"query":"rust"}"#, completed),
-            "web_search"
-        );
-        // A fetch or search that failed read nothing.
-        assert_eq!(label(ToolName::WebFetch, page, failed), "");
-        assert_eq!(label(ToolName::WebSearch, "{}", cancelled), "");
     }
 
     #[test]
@@ -140,41 +123,5 @@ mod tests {
         let expected = "mcp__catalog__load_tools from MCP server catalog";
         assert_eq!(label(tool.clone(), "{}", completed), expected);
         assert_eq!(label(tool, "{}", failed), expected);
-    }
-
-    #[test]
-    fn workspace_and_shell_results_are_not_external() {
-        for name in [
-            ToolName::ReadFile,
-            ToolName::Bash,
-            ToolName::ReadDocument,
-            ToolName::Grep,
-        ] {
-            assert_eq!(label(name, r#"{"path":"a.md"}"#, completed), "");
-        }
-    }
-
-    #[test]
-    fn a_page_fetched_through_the_registry_is_external() {
-        let page = crate::test_http::serve(vec![(200, "Canary text".to_string())]);
-        let url = format!("{}/page", page.origin);
-        let arguments = serde_json::json!({ "url": url }).to_string();
-        let result = crate::registry::default_tool_registry().execute(
-            &request(ToolName::WebFetch, &arguments),
-            &crate::registry::ToolContext::new(Path::new(".")),
-        );
-        assert!(
-            result
-                .output
-                .as_deref()
-                .unwrap_or("")
-                .contains("Canary text"),
-            "{result:?}"
-        );
-        assert_eq!(
-            result.external.map(|source| source.label().to_string()),
-            Some(format!("web_fetch {url}"))
-        );
-        page.requests();
     }
 }

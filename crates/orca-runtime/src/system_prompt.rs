@@ -426,27 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn prompt_names_bash_as_the_single_command_entry_point() {
-        let prompt = build_system_prompt(std::path::Path::new("/repo"));
-
-        assert!(!prompt.contains("### bash"));
-        assert!(prompt.contains("Every shell command goes through `bash`"));
-        assert!(prompt.contains("`task_wait`"));
-        assert!(prompt.contains("never start it a second time"));
-    }
-
-    #[test]
-    fn prompt_explains_when_a_background_command_is_reported() {
-        let prompt = build_system_prompt(std::path::Path::new("/repo"));
-
-        assert!(prompt.contains("at your next step"));
-        assert!(prompt.contains("when the next turn starts"));
-        assert!(prompt.contains("`task_wait`"));
-        assert!(prompt.contains("If you have independent work, keep doing it."));
-        assert!(!prompt.contains("Long-running commands notify you when they finish"));
-    }
-
-    #[test]
     fn restricted_prompt_preserves_no_shell_guidance_without_tool_listing() {
         let allowed = vec![
             "read_file".to_string(),
@@ -519,15 +498,6 @@ mod tests {
 
         assert!(!prompt.contains("Today's date"), "{prompt}");
         assert!(!prompt.contains(&chrono::Local::now().format("%Y-%m-%d").to_string()));
-    }
-
-    #[test]
-    fn prompt_requires_fresh_days_for_recent_web_searches() {
-        let prompt = build_system_prompt(std::path::Path::new("/repo"));
-
-        assert!(prompt.contains("include a `fresh_days` value"));
-        assert!(prompt.contains("fresh_days: 30"));
-        assert!(prompt.contains("最新/最近/今天"));
     }
 
     const DELETE_RULE: &str = "5. Deleting or overwriting a file cannot be undone unless version control or a build can bring it back. `/rewind` does not restore files changed through the shell. A cleanup may remove build output, caches and installed dependencies. Do not delete or overwrite anything else the person did not name, such as notes, data, documents or configuration outside version control. Ask first with `ask_user_question` if you have it. Otherwise leave it in place and list it in your reply as not deleted, for the person to decide. If you deleted something that cannot be restored, say so in your reply.\n";

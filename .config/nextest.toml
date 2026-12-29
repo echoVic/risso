@@ -41,7 +41,7 @@ filter = "package(=orca-runtime) & test(/^((hooks::tests::hook_timeout_kills_des
 threads-required = 2
 
 [[profile.ci.overrides]]
-filter = "package(=orca-tools) & test(/^bash::tests::(streaming_reports_output_chunks_and_final_result|streaming_large_unterminated_output_is_bounded_before_result_truncation|bash_commands_receive_eof_on_stdin_instead_of_inheriting_terminal|streaming_respects_shell_timeout_and_returns_partial_output|noisy_streaming_timeout_does_not_deadlock_reader_shutdown|bash_wait_observes_cancel_callback|bash_wait_preserves_one_shot_cancel_observation|streaming_bash_wait_observes_cancel_callback|noisy_streaming_cancel_does_not_deadlock_reader_shutdown)$/)"
+filter = "package(=orca-tools) & test(/^bash::tests::(streaming_large_unterminated_output_is_bounded_before_result_truncation|bash_wait_observes_cancel_callback|bash_wait_preserves_one_shot_cancel_observation|streaming_bash_wait_observes_cancel_callback|noisy_streaming_cancel_does_not_deadlock_reader_shutdown)$/)"
 threads-required = 2
 
 # Cold Windows runners need exclusive I/O and process capacity for these
@@ -134,9 +134,9 @@ threads-required = 2
 filter = "package(=orca-runtime) & binary(=runtime_contracts) & test(/^subagent_observability_contract::/)"
 threads-required = 2
 
-# Both contracts include cold process startup and durable child receipt I/O.
+# Cold process startup and durable child receipt I/O.
 [[profile.ci.overrides]]
-filter = "package(=orca-runtime) & (test(=terminal_service::tests::execution_deadline_terminates_the_process_tree_and_reports_timed_out) | (binary(=runtime_host) & test(=untracked_hosted_turn_does_not_recount_an_earlier_child_write)))"
+filter = "package(=orca-runtime) & binary(=runtime_host) & test(=untracked_hosted_turn_does_not_recount_an_earlier_child_write)"
 threads-required = 2
 
 [[profile.ci.overrides]]

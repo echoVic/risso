@@ -281,7 +281,10 @@ enum ShellInput {
     #[cfg(windows)]
     WindowsSandboxPty(SandboxedPtyInput),
     #[cfg(unix)]
-    UnixPty(File),
+    UnixPty {
+        master: File,
+        closed: bool,
+    },
     #[cfg(windows)]
     WindowsPty(WindowsPtyInput),
 }
@@ -713,6 +716,16 @@ impl RuntimeShellSessionManager {
 
     pub fn close_stdin(&mut self, id: &str) -> io::Result<()> {
         let session = self.session_mut(id)?;
+        // Only an explicit end of input should send keystrokes. Cleanup also
+        // closes the handle, including when a workspace command stays alive.
+        #[cfg(unix)]
+        if let ShellInput::UnixPty {
+            master,
+            closed: false,
+        } = &mut session.stdin
+        {
+            send_pty_eof(master)?;
+        }
         session.stdin.close();
         Ok(())
     }
@@ -1746,7 +1759,15 @@ impl ShellInput {
             #[cfg(windows)]
             Self::WindowsSandboxPty(pty) => pty.write_all(input),
             #[cfg(unix)]
-            Self::UnixPty(master) => master.write_all(input),
+            Self::UnixPty {
+                master,
+                closed: false,
+            } => master.write_all(input),
+            #[cfg(unix)]
+            Self::UnixPty { closed: true, .. } => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("shell session '{id}' stdin is closed"),
+            )),
             #[cfg(windows)]
             Self::WindowsPty(pty) => pty.write_all(input),
         }
@@ -1764,7 +1785,7 @@ impl ShellInput {
             #[cfg(windows)]
             Self::WindowsSandboxPty(pty) => pty.close(),
             #[cfg(unix)]
-            Self::UnixPty(_) => {}
+            Self::UnixPty { closed, .. } => *closed = true,
             #[cfg(windows)]
             Self::WindowsPty(pty) => pty.close(),
         }
@@ -1794,7 +1815,7 @@ impl ShellInput {
             #[cfg(windows)]
             Self::WindowsSandboxPty(pty) => pty.resize(cols, rows),
             #[cfg(unix)]
-            Self::UnixPty(master) => resize_pty(master, cols, rows),
+            Self::UnixPty { master, .. } => resize_pty(master, cols, rows),
             #[cfg(windows)]
             Self::WindowsPty(pty) => pty.resize(cols, rows),
         }
@@ -2142,6 +2163,33 @@ fn configure_pty_stdio(
 }
 
 #[cfg(unix)]
+fn send_pty_eof(master: &mut File) -> io::Result<()> {
+    // The reader holds another copy of the master. Keep it open for output
+    // and use the terminal's EOF character, which the program can change.
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: the master is open and tcgetattr fills the termios on success.
+    if unsafe { libc::tcgetattr(master.as_raw_fd(), settings.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: tcgetattr succeeded above.
+    let settings = unsafe { settings.assume_init() };
+    if settings.c_lflag & libc::ICANON == 0 {
+        // In raw mode the application interprets Ctrl+D itself.
+        return master.write_all(b"\x04");
+    }
+    let eof = settings.c_cc[libc::VEOF];
+    if eof == libc::_POSIX_VDISABLE {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY EOF character is disabled",
+        ));
+    }
+    // With a partial line the first EOF delivers the buffered bytes. The
+    // next read must still return zero for a reader such as cat to finish.
+    master.write_all(&[eof, eof])
+}
+
+#[cfg(unix)]
 fn resize_pty(master: &File, cols: u16, rows: u16) -> io::Result<()> {
     #[repr(C)]
     struct Winsize {
@@ -2207,7 +2255,14 @@ impl ShellStdio {
                 let _ = child.process_mut();
                 set_nonblocking(&master)?;
                 let reader = master.try_clone()?;
-                Ok((ShellInput::UnixPty(master), Box::new(reader), None))
+                Ok((
+                    ShellInput::UnixPty {
+                        master,
+                        closed: false,
+                    },
+                    Box::new(reader),
+                    None,
+                ))
             }
             #[cfg(windows)]
             Self::WindowsPty { .. } => unreachable!("ConPTY is finalized during spawn"),
@@ -2455,11 +2510,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_spawn_surface_requires_execution_broker() {
-        let _ = spawn_configured_shell_with_broker;
-    }
-
-    #[test]
     fn unavailable_shell_launch_error_keeps_probe_evidence() {
         let error = shell_launch_error(LaunchError::EnforcementUnavailable {
             backend: "seatbelt".to_string(),
@@ -2526,11 +2576,57 @@ mod tests {
     #[cfg(windows)]
     use orca_platform::shell::{PowerShellEdition, ShellKind};
 
+    #[cfg(unix)]
     #[test]
-    fn native_pty_capabilities_match_supported_hosts() {
-        let capabilities = shell_runtime_capabilities();
-        assert_eq!(capabilities.supports_pty, native_pty_supported());
-        assert_eq!(capabilities.supports_pty_resize, native_pty_supported());
+    fn pty_eof_flushes_a_partial_line_and_respects_terminal_settings() {
+        fn read(slave: &mut File) -> Vec<u8> {
+            let mut poll = libc::pollfd {
+                fd: slave.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll refers to one live descriptor.
+            let ready = unsafe { libc::poll(&mut poll, 1, 5000) };
+            assert_eq!(ready, 1, "PTY read stalled");
+            let mut bytes = [0; 16];
+            let count = slave.read(&mut bytes).unwrap();
+            bytes[..count].to_vec()
+        }
+
+        let (master, slave) = open_pty(None, None).unwrap();
+        // SAFETY: open_pty transfers ownership of both fresh descriptors.
+        let (mut master, mut slave) =
+            unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let fd = slave.as_raw_fd();
+        let configure = |settings: &libc::termios| {
+            // SAFETY: fd is open and settings came from this terminal.
+            assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, settings) }, 0);
+        };
+        // SAFETY: termios consists of integer fields. tcgetattr initializes
+        // the settings before use, and the slave is open throughout the test.
+        let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+        assert_eq!(unsafe { libc::tcgetattr(fd, &mut settings) }, 0);
+
+        // Read like cat, first with the default EOF and then with stty eof ^E.
+        for eof in [settings.c_cc[libc::VEOF], 0x05] {
+            settings.c_cc[libc::VEOF] = eof;
+            configure(&settings);
+            master.write_all(b"abc").unwrap();
+            send_pty_eof(&mut master).unwrap();
+            assert_eq!(read(&mut slave), b"abc");
+            assert!(read(&mut slave).is_empty());
+        }
+
+        settings.c_cc[libc::VEOF] = libc::_POSIX_VDISABLE;
+        configure(&settings);
+        let error = send_pty_eof(&mut master).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+
+        // SAFETY: settings is a valid termios from this slave.
+        unsafe { libc::cfmakeraw(&mut settings) };
+        configure(&settings);
+        send_pty_eof(&mut master).unwrap();
+        assert_eq!(read(&mut slave), b"\x04");
     }
 
     #[cfg(windows)]

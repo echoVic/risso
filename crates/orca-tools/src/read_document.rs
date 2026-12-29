@@ -545,38 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn read_document_says_when_pages_are_missing() {
-        let cwd = workspace_with("report.pdf", b"%PDF-1.4 gaps");
-        let fixture = crate::test_http::serve(vec![(
-            200,
-            json!({"object": "ocr.result", "page_count": 3, "pages": [
-                {"index": 0, "text": "A", "finish_reason": "stop"},
-                {"index": 2, "text": "C", "finish_reason": "stop"},
-            ]})
-            .to_string(),
-        )]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-
-        let result = execute_or_cancel(
-            &read_request("gaps", r#"{"path":"report.pdf"}"#),
-            cwd.path(),
-            64 * 1024,
-            Some(&access),
-            || false,
-        );
-
-        assert_eq!(
-            result.output.as_deref(),
-            Some(
-                "[Text recognized by DeepSeek OCR from report.pdf: 2 of 3 page(s); DeepSeek returned no text for the rest]\n\n--- Page 1 ---\nA\n\n--- Page 3 ---\nC\n"
-            ),
-            "{:?}",
-            result.error
-        );
-        fixture.requests();
-    }
-
-    #[test]
     fn read_document_reports_the_pages_deepseek_bills() {
         let cwd = crate::workspace_tempdir().expect("temp workspace");
         fs::write(cwd.path().join("counted.pdf"), b"%PDF counted").expect("a document");
@@ -775,39 +743,6 @@ mod tests {
         fixture.requests();
     }
 
-    #[test]
-    fn a_failed_recognition_lets_the_next_read_try_again() {
-        let cwd = workspace_with("retry.pdf", b"%PDF retry");
-        let failing =
-            crate::test_http::serve(vec![(500, r#"{"error":{"message":"busy"}}"#.into())]);
-        let first = execute_or_cancel(
-            &read_request("first", r#"{"path":"retry.pdf"}"#),
-            cwd.path(),
-            64 * 1024,
-            Some(&DeepSeekWebAccess::for_test(&failing.origin, "sk-test")),
-            || false,
-        );
-        assert_eq!(first.status, ToolStatus::Failed, "{:?}", first.output);
-        failing.requests();
-        let working = crate::test_http::serve(vec![ocr_reply(json!([
-            {"index": 0, "text": "second try", "finish_reason": "stop"},
-        ]))]);
-        let started = Instant::now();
-
-        // A deadline, so that a file left pending fails the test instead of
-        // leaving the read waiting for good.
-        let second = execute_or_cancel(
-            &read_request("second", r#"{"path":"retry.pdf"}"#),
-            cwd.path(),
-            64 * 1024,
-            Some(&DeepSeekWebAccess::for_test(&working.origin, "sk-test")),
-            || started.elapsed() > Duration::from_secs(5),
-        );
-
-        assert_eq!(second.status, ToolStatus::Completed, "{:?}", second.error);
-        assert_eq!(working.requests().len(), 1);
-    }
-
     /// A `should_cancel` for the read that recognizes `key`. It lets the claim
     /// through, then, once the file is loaded and before anything is sent,
     /// holds until another read waits for the recognition, so the two reads
@@ -989,43 +924,6 @@ mod tests {
     }
 
     #[test]
-    fn a_recognition_on_disk_serves_a_copy_of_the_file() {
-        let cwd = workspace_with("a.pdf", b"%PDF copied");
-        let fixture = crate::test_http::serve(vec![ocr_reply(json!([
-            {"index": 0, "text": "once", "finish_reason": "stop"},
-        ]))]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-        let read = |path: &str| {
-            execute_or_cancel(
-                &read_request(path, &json!({ "path": path }).to_string()),
-                cwd.path(),
-                64 * 1024,
-                Some(&access),
-                || false,
-            )
-        };
-        let first = read("a.pdf");
-        assert_eq!(first.status, ToolStatus::Completed, "{:?}", first.error);
-        fs::copy(cwd.path().join("a.pdf"), cwd.path().join("b.pdf")).expect("copy the file");
-
-        let copy = read("b.pdf");
-
-        assert_eq!(
-            copy.output.as_deref(),
-            Some(
-                "[Text recognized by DeepSeek OCR from b.pdf: 1 page(s)]\n\n--- Page 1 ---\nonce\n"
-            ),
-            "{:?}",
-            copy.error
-        );
-        assert_eq!(
-            copy.service_usage.deepseek_ocr_pages, 0,
-            "a read served from disk costs nothing"
-        );
-        assert_eq!(fixture.requests().len(), 1, "the copy came from disk");
-    }
-
-    #[test]
     fn a_partial_or_empty_recognition_stays_off_disk() {
         // Kept on disk, a recognition that came back short would stick
         // across sessions; in memory it lasts until the process ends. (The
@@ -1130,44 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn read_document_is_cached() {
-        let cwd = workspace_with("deck.pptx", b"PK fixture");
-        let fixture = crate::test_http::serve(vec![ocr_reply(json!([
-            {"index": 0, "text": "one\ntwo", "finish_reason": "stop"},
-            {"index": 1, "text": "three", "finish_reason": "stop"},
-        ]))]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-        let read = |id: &str, raw_arguments: &str| {
-            execute_or_cancel(
-                &read_request(id, raw_arguments),
-                cwd.path(),
-                64 * 1024,
-                Some(&access),
-                || false,
-            )
-        };
-
-        let first = read("first", r#"{"path":"deck.pptx","offset":1,"limit":3}"#);
-        let second = read("second", r#"{"path":"deck.pptx","offset":4,"limit":3}"#);
-
-        assert_eq!(
-            first.output.as_deref(),
-            Some(
-                "1: [Text recognized by DeepSeek OCR from deck.pptx: 2 page(s)]\n2: \n3: --- Page 1 ---"
-            ),
-            "{:?}",
-            first.error
-        );
-        assert_eq!(
-            second.output.as_deref(),
-            Some("4: one\n5: two\n6: "),
-            "the second read must come from the cache: {:?}",
-            second.error
-        );
-        assert_eq!(fixture.requests().len(), 1);
-    }
-
-    #[test]
     fn ocr_cache_keeps_the_most_recent_documents() {
         let key = |name: &str| OcrKey {
             path: PathBuf::from(name),
@@ -1209,101 +1069,6 @@ mod tests {
     }
 
     #[test]
-    fn read_document_without_access_explains_what_it_needs() {
-        let cwd = workspace_with("scan.png", b"\x89PNG fixture");
-
-        let result = execute_or_cancel(
-            &read_request("png", r#"{"path":"scan.png"}"#),
-            cwd.path(),
-            1024,
-            None,
-            || false,
-        );
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(
-            error.ends_with(
-                "scan.png is an image file; Risso reads these through DeepSeek's OCR API, which needs the official DeepSeek endpoint (https://api.deepseek.com) with an API key and [tools] deepseek_web on."
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn read_document_reports_a_missing_file_as_missing() {
-        let cwd = crate::workspace_tempdir().expect("temp workspace");
-
-        let result = execute_or_cancel(
-            &read_request("missing", r#"{"path":"missing.pdf"}"#),
-            cwd.path(),
-            1024,
-            None,
-            || false,
-        );
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(error.starts_with("failed to read "), "{error}");
-        assert!(!error.contains("DeepSeek"), "{error}");
-    }
-
-    #[test]
-    fn read_document_sends_text_files_to_read_file() {
-        let cwd = workspace_with("notes.txt", b"plain text");
-        let deepseek = crate::test_http::untouched();
-        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
-
-        let result = execute_or_cancel(
-            &read_request("text", r#"{"path":"notes.txt"}"#),
-            cwd.path(),
-            1024,
-            Some(&access),
-            || false,
-        );
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result.error.as_deref().is_some_and(|error| error.ends_with(
-                "notes.txt is not a PDF, Word, PowerPoint or image file; read it with read_file"
-            )),
-            "{:?}",
-            result.error
-        );
-        deepseek.assert_untouched("DeepSeek");
-    }
-
-    #[test]
-    fn read_document_refuses_files_over_100_mib() {
-        let cwd = crate::workspace_tempdir().expect("temp workspace");
-        // Sparse: only the length is set, so nothing is written.
-        fs::File::create(cwd.path().join("big.pdf"))
-            .and_then(|file| file.set_len(100 * 1024 * 1024 + 1))
-            .expect("size the document fixture");
-        let deepseek = crate::test_http::untouched();
-        let access = DeepSeekWebAccess::for_test(&deepseek.origin, "sk-test");
-
-        let result = execute_or_cancel(
-            &read_request("big", r#"{"path":"big.pdf"}"#),
-            cwd.path(),
-            1024,
-            Some(&access),
-            || false,
-        );
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("DeepSeek OCR reads files up to 100 MiB")),
-            "{:?}",
-            result.error
-        );
-        deepseek.assert_untouched("DeepSeek");
-    }
-
-    #[test]
     fn read_document_can_be_cancelled_before_the_upload() {
         let cwd = workspace_with("a.pdf", b"%PDF");
         let deepseek = crate::test_http::untouched();
@@ -1319,47 +1084,5 @@ mod tests {
 
         assert_eq!(result.status, ToolStatus::Cancelled, "{:?}", result.error);
         deepseek.assert_untouched("DeepSeek");
-    }
-
-    #[test]
-    fn read_document_runs_inside_a_blocking_task() {
-        // A tool that a runtime calls from `spawn_blocking` starts its own
-        // runtime for the request.
-        let cwd = workspace_with("a.jpg", b"\xff\xd8 fixture");
-        let fixture = crate::test_http::serve(vec![ocr_reply(json!([
-            {"index": 0, "text": "caption", "finish_reason": "stop"},
-        ]))]);
-        let access = DeepSeekWebAccess::for_test(&fixture.origin, "sk-test");
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("test runtime");
-        let workspace = cwd.path().to_path_buf();
-
-        let result = runtime.block_on(async move {
-            tokio::task::spawn_blocking(move || {
-                execute_or_cancel(
-                    &read_request("blocking", r#"{"path":"a.jpg"}"#),
-                    &workspace,
-                    1024,
-                    Some(&access),
-                    || false,
-                )
-            })
-            .await
-            .expect("blocking read")
-        });
-
-        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
-        assert!(
-            result
-                .output
-                .as_deref()
-                .is_some_and(|output| output.ends_with("--- Page 1 ---\ncaption\n")),
-            "{:?}",
-            result.output
-        );
-        fixture.requests();
     }
 }

@@ -103,69 +103,12 @@ fn a_storage_failure_keeps_the_original_result() {
     assert!(stored.truncated);
 }
 
+#[cfg(unix)]
 fn spill_read(name: ToolName, args: Value, cwd: &Path, spill: &Path) -> ToolResult {
     default_tool_registry().execute(
         &spill_request("read", name, args),
         &spill_session_context(cwd, spill),
     )
-}
-
-#[test]
-fn read_file_reads_a_spill_file_with_offset_and_limit() {
-    let cwd = crate::workspace_tempdir().unwrap();
-    let spill = crate::workspace_tempdir().unwrap();
-    let file = spill.path().join("call.txt");
-    std::fs::write(&file, "first\nsecond\nthird\n").unwrap();
-    let result = spill_read(
-        ToolName::ReadFile,
-        json!({"path": file, "offset": 2, "limit": 1}),
-        cwd.path(),
-        spill.path(),
-    );
-    assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
-    let output = result.output.unwrap();
-    assert!(
-        output.contains("2: second") && !output.contains("first") && !output.contains("third")
-    );
-}
-
-#[test]
-fn grep_searches_a_spill_file() {
-    let cwd = crate::workspace_tempdir().unwrap();
-    let spill = crate::workspace_tempdir().unwrap();
-    let file = spill.path().join("call.txt");
-    std::fs::write(&file, "alpha\nneedle\nomega\n").unwrap();
-    let result = spill_read(
-        ToolName::Grep,
-        json!({"path": file, "pattern": "needle"}),
-        cwd.path(),
-        spill.path(),
-    );
-    assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
-    assert!(result.output.unwrap().contains("2:needle"));
-}
-
-#[test]
-fn grep_matches_beyond_the_start_of_a_long_spill_line() {
-    let cwd = crate::workspace_tempdir().unwrap();
-    let spill = crate::workspace_tempdir().unwrap();
-    let file = spill.path().join("call.txt");
-    std::fs::write(
-        &file,
-        format!("{}needle{}", "x".repeat(100_000), "y".repeat(100_000)),
-    )
-    .unwrap();
-    let result = spill_read(
-        ToolName::Grep,
-        json!({"path": file, "pattern": "needle"}),
-        cwd.path(),
-        spill.path(),
-    );
-    assert_ne!(
-        result.kind,
-        orca_core::tool_types::ToolResultKind::NoMatches
-    );
-    assert_eq!(result.status, ToolStatus::Completed);
 }
 
 #[cfg(unix)]
@@ -229,68 +172,6 @@ fn spill_reads_and_writes_refuse_a_linked_ancestor() {
         &" hello".repeat(34_000),
     );
     assert!(!outside_spill.join("mcp-result.txt").exists());
-}
-
-#[test]
-fn spill_saves_the_history_redacted_result() {
-    let cwd = crate::workspace_tempdir().unwrap();
-    let root = crate::workspace_tempdir().unwrap();
-    let spill = root.path().join("spill");
-    let words = " hello".repeat(10_000);
-    let value = "fixture-value";
-    let text = format!("{words}\napi_key={value}\n{words}");
-    mcp_spill_result(spill_session_context(cwd.path(), &spill), &text);
-    let saved = std::fs::read_to_string(spill.join("mcp-result.txt")).unwrap();
-    let resource: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    assert!(
-        resource["contents"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("\napi_key=<redacted>\n")
-    );
-    assert!(!saved.contains(value));
-}
-
-#[test]
-fn read_file_pages_a_single_long_spill_line_by_byte() {
-    let cwd = crate::workspace_tempdir().unwrap();
-    let spill = crate::workspace_tempdir().unwrap();
-    let file = spill.path().join("call.txt");
-    std::fs::write(
-        &file,
-        format!("{}needle{}", "x".repeat(100_000), "y".repeat(100_000)),
-    )
-    .unwrap();
-    let schema = default_tool_registry()
-        .get("read_file")
-        .unwrap()
-        .spec()
-        .input_schema
-        .clone();
-    let result = spill_read(
-        ToolName::ReadFile,
-        json!({"path": file, "offset": 100001, "limit": 6, "unit": "bytes"}),
-        cwd.path(),
-        spill.path(),
-    );
-    assert_eq!(result.output.as_deref(), Some("needle"));
-    assert_eq!(schema["properties"]["unit"]["enum"], json!(["bytes"]));
-    assert_eq!(schema["required"], json!(["path"]));
-}
-
-#[test]
-fn the_threshold_is_exclusive() {
-    let session = crate::workspace_tempdir().unwrap();
-    let spill = session.path().join("spill");
-    let request = spill_request("threshold", ToolName::WebFetch, json!({}));
-    let completed = |words| {
-        let text = " hello".repeat(words);
-        crate::spill::completed_text(&request, text, Some(&spill), |text| (text, false))
-    };
-    assert!(!completed(12_500).truncated);
-    assert!(!spill.exists());
-    assert!(completed(12_501).truncated);
-    assert!(spill.join("threshold.txt").is_file());
 }
 
 #[test]
@@ -471,11 +352,8 @@ use orca_mcp::transport::McpTransport;
 fn mcp_cancellation_mapping_requires_exact_error_and_observation() {
     let request = request(ToolName::Mcp("mcp__docs__search".to_string()), "{}");
 
-    let cancelled = mcp_call_result_to_tool_result(
-        &request,
-        Err(MCP_TOOL_CALL_CANCELLED.to_string()),
-        true,
-    );
+    let cancelled =
+        mcp_call_result_to_tool_result(&request, Err(MCP_TOOL_CALL_CANCELLED.to_string()), true);
     assert_eq!(
         cancelled.status,
         orca_core::tool_types::ToolStatus::Cancelled
@@ -490,11 +368,8 @@ fn mcp_cancellation_mapping_requires_exact_error_and_observation() {
         ("remote error: MCP tool call cancelled", true),
         ("MCP tool call cancelled after response", true),
     ] {
-        let result = mcp_call_result_to_tool_result(
-            &request,
-            Err(error.to_string()),
-            cancellation_observed,
-        );
+        let result =
+            mcp_call_result_to_tool_result(&request, Err(error.to_string()), cancellation_observed);
         assert_eq!(
             result.status,
             orca_core::tool_types::ToolStatus::Failed,
@@ -506,7 +381,8 @@ fn mcp_cancellation_mapping_requires_exact_error_and_observation() {
 /// A tiny, valid 1x1 PNG (base64-encoded). Per `orca_core::tool_images`'s
 /// own note, each module that needs a sample image defines its own
 /// constant rather than reuse one across crates.
-const BASE64_1X1_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const BASE64_1X1_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 #[test]
 fn an_mcp_result_with_images_completes_with_them() {
@@ -563,43 +439,6 @@ fn a_read_only_mcp_tool_is_a_read_action() {
 }
 
 #[test]
-fn registry_hands_deepseek_access_to_web_search() {
-    // A Brave key wins the backend choice; this test covers the DeepSeek
-    // route, so it has nothing to check when one is set.
-    if std::env::var("BRAVE_SEARCH_API_KEY").is_ok_and(|key| !key.trim().is_empty()) {
-        eprintln!("skipped: BRAVE_SEARCH_API_KEY is set, so web_search would use Brave");
-        return;
-    }
-    let fixture = crate::test_http::serve(vec![(
-        200,
-        r#"{"results":[{"title":"T","url":"https://example.com/","summary":"S"}]}"#.into(),
-    )]);
-    let ctx = ToolContext::new(Path::new(".")).with_deepseek_web(Some(
-        DeepSeekWebAccess::for_test(&fixture.origin, "sk-test"),
-    ));
-    let request = ToolRequest {
-        id: "search-1".to_string(),
-        name: ToolName::WebSearch,
-        action: ActionKind::Read,
-        target: None,
-        raw_arguments: Some(r#"{"query":"rust"}"#.to_string()),
-    };
-
-    let result = default_tool_registry().execute(&request, &ctx);
-
-    assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
-    assert_eq!(
-        result.output.as_deref(),
-        Some("1. T\nS\nhttps://example.com/")
-    );
-    assert_eq!(
-        result.service_usage.deepseek_searches, 1,
-        "the result says DeepSeek billed one search"
-    );
-    assert_eq!(fixture.requests().len(), 1);
-}
-
-#[test]
 fn billed_tools_stay_outside_the_read_batch() {
     for (name, arguments) in [
         (ToolName::WebSearch, r#"{"query":"rust"}"#),
@@ -620,37 +459,6 @@ fn billed_tools_stay_outside_the_read_batch() {
             name.as_str()
         );
     }
-}
-
-#[test]
-fn registry_hands_deepseek_access_to_read_document() {
-    let cwd = crate::workspace_tempdir().expect("workspace");
-    std::fs::write(cwd.path().join("scan.png"), b"\x89PNG fixture").expect("image fixture");
-    let fixture = crate::test_http::serve(vec![(
-        200,
-        r#"{"pages":[{"index":0,"text":"invoice 42","finish_reason":"stop"}]}"#.into(),
-    )]);
-    let ctx = ToolContext::new(cwd.path()).with_deepseek_web(Some(
-        DeepSeekWebAccess::for_test(&fixture.origin, "sk-test"),
-    ));
-    let request = ToolRequest {
-        id: "read-1".to_string(),
-        name: ToolName::ReadDocument,
-        action: ActionKind::Read,
-        target: None,
-        raw_arguments: Some(r#"{"path":"scan.png"}"#.to_string()),
-    };
-
-    let result = default_tool_registry().execute(&request, &ctx);
-
-    assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
-    assert_eq!(
-        result.output.as_deref(),
-        Some(
-            "[Text recognized by DeepSeek OCR from scan.png: 1 page(s)]\n\n--- Page 1 ---\ninvoice 42\n"
-        )
-    );
-    assert_eq!(fixture.requests().len(), 1);
 }
 
 #[test]
@@ -790,9 +598,11 @@ fn registry_control_semantics_are_conservative_by_resolved_identity() {
         ReplaySemantics::IndeterminateAfterStart
     );
 
-    assert!(registry.iter().all(|tool| {
-        tool.spec().interrupt_semantics != InterruptSemantics::DetachAndObserve
-    }));
+    assert!(
+        registry.iter().all(|tool| {
+            tool.spec().interrupt_semantics != InterruptSemantics::DetachAndObserve
+        })
+    );
     assert!(registry.iter().all(|tool| {
         tool.spec().replay_semantics != ReplaySemantics::SafeToRetry
             || tool.spec().capabilities.is_read_only()
@@ -908,8 +718,7 @@ fn update_goal_schema_accepts_structured_evidence_and_blocker() {
 #[test]
 fn registry_rejects_glob_arguments_that_match_no_any_of_branch() {
     let registry = default_tool_registry();
-    let result =
-        validate_tool_request(registry, &request(ToolName::Glob, r#"{"mode":"fuzzy"}"#));
+    let result = validate_tool_request(registry, &request(ToolName::Glob, r#"{"mode":"fuzzy"}"#));
 
     assert!(
         result
@@ -1028,8 +837,7 @@ fn validator_rejects_arguments_that_match_no_any_of_branch() {
         "additionalProperties": false
     });
 
-    let result =
-        validate_arguments(&request(ToolName::plain("custom_anyof"), r#"{}"#), &schema);
+    let result = validate_arguments(&request(ToolName::plain("custom_anyof"), r#"{}"#), &schema);
 
     assert!(
         result
@@ -1161,9 +969,7 @@ fn package3_task_tools_are_model_visible_with_safe_action_kinds() {
     let task_stop = registry.get("task_stop").expect("task_stop tool");
     assert_eq!(task_stop.action_kind(), ActionKind::Write);
     assert!(task_stop.spec().exposure.is_model_visible());
-    assert!(
-        !task_stop.is_concurrent_safe(&request(ToolName::TaskStop, r#"{"task_id":"task-1"}"#))
-    );
+    assert!(!task_stop.is_concurrent_safe(&request(ToolName::TaskStop, r#"{"task_id":"task-1"}"#)));
     assert!(
         task_stop
             .spec()
@@ -1383,9 +1189,7 @@ fn mcp_resource_tools_are_model_visible_readonly_tools() {
         .expect("list_mcp_resources tool");
     assert_eq!(list.action_kind(), ActionKind::Read);
     assert!(list.spec().exposure.is_model_visible());
-    assert!(
-        list.is_concurrent_safe(&request(ToolName::ListMcpResources, r#"{"server":"docs"}"#))
-    );
+    assert!(list.is_concurrent_safe(&request(ToolName::ListMcpResources, r#"{"server":"docs"}"#)));
     assert!(
         list.spec()
             .input_schema
@@ -1515,13 +1319,10 @@ fn list_tool_result(mcp: &McpRegistry, name: ToolName, arguments: &str) -> ToolR
 fn mcp_resource_tools_use_risso_in_login_errors_on_an_orca_launch() {
     use orca_mcp::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
 
-    const HINT: &str =
-        "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";
+    const HINT: &str = "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";
     let fixture = tempfile::tempdir().unwrap();
-    let (_server, mcp) = OAuthTestServer::registry_with_revoked_login(
-        "orca",
-        &fixture.path().join("creds.json"),
-    );
+    let (_server, mcp) =
+        OAuthTestServer::registry_with_revoked_login("orca", &fixture.path().join("creds.json"));
     let read = list_tool_result(
         &mcp,
         ToolName::ReadMcpResource,

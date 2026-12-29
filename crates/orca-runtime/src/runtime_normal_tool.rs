@@ -1614,9 +1614,7 @@ mod protected_metadata_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{BashArgs, TaskWaitArgs, resolve_workdir, terminal_output_result};
     use crate::runtime_tool_call::RuntimeNormalToolInvocation;
-    use crate::terminal_service::TerminalServiceOutput;
     use orca_core::tool_types::ToolStatus;
 
     fn invocation() -> RuntimeNormalToolInvocation {
@@ -1624,33 +1622,6 @@ mod tests {
             "bash-result",
             orca_core::tool_types::InterruptSemantics::WaitForTerminal,
         )
-    }
-
-    fn output(
-        status: &'static str,
-        termination: &'static str,
-        exit_code: Option<i32>,
-    ) -> TerminalServiceOutput {
-        TerminalServiceOutput {
-            session_id: "shell-1".to_string(),
-            task_id: "cmd_1".to_string(),
-            status,
-            termination,
-            output: "hi".to_string(),
-            exit_code,
-            truncated: false,
-            omitted_prefix_bytes: 0,
-            output_offset: 0,
-            next_output_offset: 2,
-            output_bytes_total: 2,
-            eof: status != "running",
-            requested_terminal: "pipe",
-            effective_terminal: "pipe",
-            deadline_reached: false,
-            deadline_source: None,
-            effective_deadline_ms: None,
-            network_block: None,
-        }
     }
 
     fn payload(result: &orca_core::tool_types::ToolResult) -> serde_json::Value {
@@ -1662,115 +1633,6 @@ mod tests {
                 .expect("terminal payload"),
         )
         .expect("json payload")
-    }
-
-    #[test]
-    fn a_running_command_is_never_reported_as_completed_or_successful() {
-        let invocation = invocation();
-        let result =
-            terminal_output_result(&invocation, Ok(Some(output("running", "running", None))));
-
-        assert_eq!(
-            result.status,
-            ToolStatus::Running,
-            "a running command must not be reported as completed"
-        );
-        assert_eq!(
-            result.exit_code, None,
-            "a running process has no exit code to report"
-        );
-        let payload = payload(&result);
-        assert_eq!(payload["state"], "running");
-        assert_eq!(payload["return_reason"], "yield_elapsed");
-        assert!(
-            payload["termination_reason"].is_null(),
-            "a running command has no termination reason"
-        );
-        assert_eq!(payload["task_id"], "cmd_1");
-    }
-
-    #[test]
-    fn a_finished_command_reports_its_exit_code_and_termination() {
-        let invocation = invocation();
-        let result = terminal_output_result(
-            &invocation,
-            Ok(Some(output("completed", "exited", Some(0)))),
-        );
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(result.exit_code, Some(0));
-        let payload = payload(&result);
-        assert_eq!(payload["return_reason"], "terminal_observed");
-        assert_eq!(payload["termination_reason"], "exited");
-    }
-
-    #[test]
-    fn a_deadline_stop_is_distinguishable_from_a_normal_exit() {
-        let invocation = invocation();
-        let mut timed_out = output("failed", "timed_out", Some(143));
-        timed_out.deadline_reached = true;
-        timed_out.deadline_source = Some("caller timeout_ms");
-        timed_out.effective_deadline_ms = Some(1_500);
-        let result = terminal_output_result(&invocation, Ok(Some(timed_out)));
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        let payload = payload(&result);
-        assert_eq!(payload["return_reason"], "deadline_exceeded");
-        assert_eq!(payload["termination_reason"], "timed_out");
-        assert_eq!(payload["deadline_source"], "caller timeout_ms");
-        assert_eq!(payload["effective_deadline_ms"], 1_500);
-        assert_ne!(payload["exit_code"], 0);
-    }
-
-    #[test]
-    fn a_cancelled_command_is_not_reported_as_completed() {
-        let invocation = invocation();
-        let result = terminal_output_result(
-            &invocation,
-            Ok(Some(output("stopped", "cancelled", Some(137)))),
-        );
-
-        assert_eq!(result.status, ToolStatus::Cancelled);
-        assert_eq!(result.exit_code, Some(137));
-    }
-
-    #[test]
-    fn a_failed_command_is_not_reported_as_completed() {
-        let invocation = invocation();
-        let result =
-            terminal_output_result(&invocation, Ok(Some(output("failed", "exited", Some(2)))));
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert_eq!(result.exit_code, Some(2));
-    }
-
-    #[test]
-    fn an_unknown_task_is_an_explicit_error_not_empty_output() {
-        let invocation = invocation();
-        let result = terminal_output_result(&invocation, Ok(None));
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("unknown task")),
-            "unexpected error: {:?}",
-            result.error
-        );
-    }
-
-    #[test]
-    fn rejects_absolute_workdir_outside_base_workspace() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let base = temp.path().join("workspace");
-        let outside = temp.path().join("outside");
-        std::fs::create_dir_all(&base).expect("base");
-        std::fs::create_dir_all(&outside).expect("outside");
-
-        let result = resolve_workdir(&base, None, Some(&outside));
-
-        assert!(result.is_err(), "outside workdir must be rejected");
     }
 
     #[test]
@@ -1796,62 +1658,6 @@ mod tests {
         assert!(
             super::check_workspace_lifetime(TaskLifetime::Task, &granted).is_ok(),
             "the same grant is fine for a command that ends with the task"
-        );
-    }
-
-    #[test]
-    fn bash_defaults_leave_the_process_without_an_extra_deadline() {
-        let args: BashArgs = serde_json::from_str(r#"{"command":"cargo test"}"#).unwrap();
-
-        assert_eq!(args.command, "cargo test");
-        assert_eq!(args.yield_time_ms, None, "yield falls back to the default");
-        assert_eq!(
-            args.timeout_ms, None,
-            "no caller deadline means the command has no extra time limit"
-        );
-        assert_eq!(args.terminal, None, "pipe is the default terminal");
-        assert_eq!(args.lifetime, None, "task is the default lifetime");
-    }
-
-    #[test]
-    fn bash_accepts_the_documented_arguments() {
-        let args: BashArgs = serde_json::from_str(
-            r#"{"command":"gh run watch 1","workdir":"sub","terminal":"pty",
-                "yield_time_ms":1000,"timeout_ms":600000,"lifetime":"workspace",
-                "max_output_tokens":2000}"#,
-        )
-        .unwrap();
-
-        assert_eq!(args.workdir.as_deref(), Some(std::path::Path::new("sub")));
-        assert_eq!(args.terminal.as_deref(), Some("pty"));
-        assert_eq!(args.yield_time_ms, Some(1_000));
-        assert_eq!(args.timeout_ms, Some(600_000));
-        assert_eq!(args.lifetime.as_deref(), Some("workspace"));
-        assert_eq!(args.max_output_tokens, Some(2_000));
-    }
-
-    #[test]
-    fn bash_rejects_a_zero_deadline_as_ambiguous() {
-        // 0 cannot mean both "expire now" and "no limit", so the schema floor
-        // is 1 and a zero reaches the handler as an explicit error.
-        assert!(serde_json::from_str::<BashArgs>(r#"{"command":"x","timeout_ms":0}"#).is_ok());
-        let args: BashArgs = serde_json::from_str(r#"{"command":"x","timeout_ms":0}"#).unwrap();
-        assert_eq!(
-            args.timeout_ms,
-            Some(0),
-            "the handler must reject this value"
-        );
-    }
-
-    #[test]
-    fn task_wait_parses_multiple_targets_and_rejects_negative_wait() {
-        let args: TaskWaitArgs =
-            serde_json::from_str(r#"{"task_ids":["cmd_1","cmd_2"],"until":"terminal"}"#).unwrap();
-        assert_eq!(args.task_ids.len(), 2);
-        assert_eq!(args.until.as_deref(), Some("terminal"));
-
-        assert!(
-            serde_json::from_str::<TaskWaitArgs>(r#"{"task_ids":["a"],"wait_ms":-1}"#).is_err()
         );
     }
 
@@ -1905,26 +1711,6 @@ mod tests {
         assert_eq!(reason, "target_reached_terminal");
         assert!(result[0].terminal);
         assert_eq!(result[0].output["result"], "found it");
-    }
-
-    #[test]
-    fn task_wait_reports_missing_ids_and_actual_timeout() {
-        let mut invocation = invocation();
-        let registry = crate::tasks::TaskRegistry::new("wait-errors".into());
-        let task = registry.create_subagent("pending".into(), None);
-        invocation.task_registry = Some(registry);
-        assert!(super::observe_once(&invocation, &["missing".into()], 2048).is_err());
-        let (_, reason) = super::observe_until(
-            &invocation,
-            &[task.id],
-            std::time::Duration::ZERO,
-            false,
-            false,
-            2048,
-            || None,
-        )
-        .unwrap();
-        assert_eq!(reason, "wait_elapsed");
     }
 }
 
@@ -2014,23 +1800,5 @@ mod git_metadata_approval_tests {
             git_metadata_approval(&invocation, &context),
             GitMetadataApproval::NotApplicable
         ));
-    }
-}
-
-#[cfg(test)]
-mod deepseek_web_access_tests {
-    use orca_core::config::{ProviderKind, RunConfig};
-
-    #[test]
-    fn deepseek_web_access_follows_provider_and_switch() {
-        let mut config = RunConfig {
-            provider: ProviderKind::DeepSeek,
-            api_key: Some("sk-test".to_string()),
-            ..RunConfig::default()
-        };
-        assert!(super::deepseek_web_access(&config).is_some());
-
-        config.tools.deepseek_web = false;
-        assert!(super::deepseek_web_access(&config).is_none());
     }
 }

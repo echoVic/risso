@@ -231,7 +231,6 @@ jobs:
             'sandbox',
             'shell_session::tests::native_windows_shells_accept_capability_sandbox_modes',
             'shell_session::tests::restricted_windows_pty_session_keeps_terminal_and_resizes',
-            'shell_session::tests::native_pty_capabilities_match_supported_hosts',
             'server_mode_reports_shell_capabilities',
             'system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect',
             'composer_input_actions::windows_input_tests::altgr_char_is_normalized_to_text_input_on_windows_only',
@@ -248,7 +247,7 @@ jobs:
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0
       - name: Build
         run: cargo build --release --target ${{ matrix.target }} --locked
-      - name: Check release binary omits the migration test hook
+      - name: Check release binary omits test-only hooks
         run: node scripts/release/check-migration-hook-absent.mjs "target/${{ matrix.target }}/release/${{ matrix.binary }}"
       - name: Smoke the native Windows release binary
         if: runner.os == 'Windows'

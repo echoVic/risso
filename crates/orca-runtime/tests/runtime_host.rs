@@ -2990,7 +2990,10 @@ mod alarm_firing {
                 .as_str()
                 .is_some_and(|s| s.contains("survey the crate: done"))
         }));
-        assert_eq!(wake.alarm_notices().len(), TEST_UNATTENDED_WAKE_LIMIT as usize);
+        assert_eq!(
+            wake.alarm_notices().len(),
+            TEST_UNATTENDED_WAKE_LIMIT as usize
+        );
         wake.call("held-in-turn", "alarm", json!({"action": "list"}));
         let boundary = provider.next();
         assert_eq!(
@@ -3608,9 +3611,9 @@ mod scheduled_runs {
             .unwrap()
             .kind()
         {
-            ShellKind::Posix | ShellKind::GitBash => "read -r release",
-            ShellKind::PowerShell(_) => "$null = [Console]::ReadLine()",
-            ShellKind::Cmd => "set /p release=",
+            ShellKind::Posix | ShellKind::GitBash => "sleep 300",
+            ShellKind::PowerShell(_) => "Start-Sleep -Seconds 300",
+            ShellKind::Cmd => "ping -n 301 127.0.0.1 >nul",
         }
     }
 
@@ -8914,67 +8917,6 @@ fn canonical_hosted_turn_emits_context_budget_before_turn_start() {
             .unwrap()
             > 0
     );
-
-    host.shutdown().expect("shutdown runtime host");
-}
-
-#[test]
-fn canonical_hosted_bash_streams_output_before_tool_terminal() {
-    let cwd = tempfile::tempdir().unwrap();
-    let mut config = test_config(cwd.path().to_path_buf());
-    config.approval_mode = ApprovalMode::FullAuto;
-    let host = RuntimeHost::start().expect("start runtime host");
-    let thread = host
-        .start_thread(config, "canonical shell output")
-        .expect("start runtime thread");
-    let output = SharedWriter::default();
-
-    let operation = thread
-        .start_turn(
-            HostedTurnRequest::new("bash printf before; sleep 0.1; printf after"),
-            output.clone(),
-        )
-        .expect("start canonical shell turn");
-    assert_eq!(
-        operation
-            .wait_timeout(BACKGROUND_WORK_TIMEOUT)
-            .expect("canonical shell terminal")
-            .outcome(),
-        &OperationOutcome::Completed(RunStatus::Success)
-    );
-
-    let events = output.json_events();
-    let turn_indices = events
-        .iter()
-        .enumerate()
-        .filter_map(|(index, event)| (event["type"] == "turn.started").then_some(index))
-        .collect::<Vec<_>>();
-    assert!(
-        turn_indices.len() >= 2,
-        "tool execution must require a follow-up provider turn"
-    );
-    assert!(turn_indices.iter().all(|index| {
-        index
-            .checked_sub(1)
-            .is_some_and(|previous| events[previous]["type"] == "context.updated")
-    }));
-    let deltas = events
-        .iter()
-        .enumerate()
-        .filter(|(_, event)| event["type"] == "tool.output.delta")
-        .collect::<Vec<_>>();
-    assert!(!deltas.is_empty(), "canonical bash must stream output");
-    let streamed = deltas
-        .iter()
-        .filter_map(|(_, event)| event["payload"]["chunk"].as_str())
-        .collect::<String>();
-    assert!(streamed.contains("before"));
-    assert!(streamed.contains("after"));
-    let terminal_index = events
-        .iter()
-        .position(|event| event["type"] == "tool.call.completed")
-        .expect("tool terminal");
-    assert!(deltas.iter().all(|(index, _)| *index < terminal_index));
 
     host.shutdown().expect("shutdown runtime host");
 }

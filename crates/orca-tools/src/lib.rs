@@ -7,6 +7,15 @@ use orca_core::external_config::ExternalToolConfig;
 use orca_core::tool_types::{ToolName, ToolOutputTruncation, ToolRequest, ToolResult};
 use orca_mcp::{McpElicitationHandler, McpRegistry};
 
+// These names are present only in test-utils builds so the harness can point
+// every web service at a local fake without adding test hooks to releases.
+#[cfg(feature = "test-utils")]
+pub const TEST_DEEPSEEK_WEB_ORIGIN: &str = "RISSO_TEST_DEEPSEEK_WEB_ORIGIN";
+#[cfg(feature = "test-utils")]
+pub const TEST_BRAVE_ORIGIN: &str = "RISSO_TEST_BRAVE_ORIGIN";
+#[cfg(feature = "test-utils")]
+pub const TEST_EXA_ORIGIN: &str = "RISSO_TEST_EXA_ORIGIN";
+
 pub mod apply_patch;
 pub mod bash;
 pub mod deepseek_web;

@@ -331,8 +331,8 @@ after the new tests exist and before any old test is deleted.
    breakages themselves are not committed.
 7. What the pilot learned about running the check (2026-12-27). It applied
    the breakages with a shell runner and sorted the results with a Python
-   classifier, both kept outside the repository; block 2 decides whether
-   they move under `scripts/`. One breakage took about two minutes of
+   classifier. Both now live in `scripts/break-it/` (2026-12-28).
+   During the pilot one breakage took about two minutes of
    machine time (a build and four suites). The runner patched the shared
    worktree instead of a scratch one; no commit was contaminated, but
    later blocks keep to step 2. A breakage the agent cannot write is
@@ -508,30 +508,34 @@ request and follows the recipe above.
 |---|---|---|
 | 0 | A task runs to the end (pilot, `TURN`) | the turn loop, malformed model output, budgets, the blocked status, exit codes, the verification command, the JSONL contract |
 | 1 | Talking to the model service (pilot, `MODEL`) | the stream, retries, provider errors, the request sent to DeepSeek, the responses it sends back |
-| 2 | Tools | read, search, edit, write, `apply_patch`, `bash` and the `task_*` tools, web tools, spilled results |
-| 3 | Permissions and safety | the four modes, approvals, the sandbox on each platform, folder trust, secrets, workspace boundaries |
-| 4 | Stopping | Esc, Ctrl+C, signals, timeouts, stopping a tree of work |
-| 5 | Conversations on disk | save, resume, fork, search, rename, archive, compaction, rewind, files from older versions |
-| 6 | The TUI | composer, transcript, panels, console, review, work location, terminal drawer |
-| 7 | Subagents | sync and async, nesting, steering, stopping, recovery, capacity |
-| 8 | Workflows, Goal, alarms and recurring tasks | |
-| 9 | Extensions | MCP, plugins, skills, hooks, custom tools, project instructions |
-| 10 | Protocols | app-server JSON-RPC, ACP, the JSONL schema in detail |
-| 11 | Memory | |
-| 12 | Computer use | |
-| 13 | Install, update, migrate, packaging | |
-| 14 | Usage and cost | token usage, prices, peak hours and holidays, price refresh, custom prices, per-use fees of DeepSeek's web tools and OCR |
-| 15 | Final sweep | unclaimed tests, validators, CI by layer, overrides, in-product fake providers, product code only tests reach |
+| 2 | Files (`FILE`) | reading, `glob`, `grep`, `git_status`, `edit`, `write_file`, `apply_patch`, the tool output limit, the tool definitions sent to the model |
+| 3 | Commands and web tools (`CMD`) | `bash` and the `task_*` tools, `web_fetch`, `web_search`, `read_document`, saved (spilled) results |
+| 4 | Scripts that call tools (code mode) | `run_script`: its own list `04-code-mode.md`, written and flipped in a round of its own after blocks 2 and 3; mostly unit subjects for the script engine, which the list explains |
+| 5 | Permissions and safety | the four modes, approvals, the sandbox on each platform, folder trust, secrets, workspace boundaries, the rules of the external-content markers (ids, source encoding, forged markers, parallel fetches) |
+| 6 | Stopping | Esc, Ctrl+C, signals, timeouts, stopping a tree of work |
+| 7 | Conversations on disk | save, resume, fork, search, rename, archive, compaction, rewind, files from older versions |
+| 8 | The TUI | composer, transcript, panels, console, review, work location, terminal drawer, the plan panel (`update_plan`) |
+| 9 | Subagents | sync and async, nesting, steering, stopping, recovery, capacity |
+| 10 | Workflows, Goal, alarms and recurring tasks | |
+| 11 | Extensions | MCP, plugins, skills, hooks, custom tools, project instructions |
+| 12 | Protocols | app-server JSON-RPC, ACP, the JSONL schema in detail, `ask_user_question` answers |
+| 13 | Memory | |
+| 14 | Computer use | |
+| 15 | Install, update, migrate, packaging | |
+| 16 | Usage and cost | token usage, prices, peak hours and holidays, price refresh, custom prices, per-use fees of DeepSeek's web tools and OCR |
+| 17 | Final sweep | unclaimed tests, validators, CI by layer, overrides, in-product fake providers, product code only tests reach |
 
 Blocks 0 and 1 were one block until its case list was written: it came to
 more than 60 cases, so it was split by the rule above. The pilot does both.
-Block 14 was added when the pilot's case lists were reviewed: no block owned
+Block 16 was added when the pilot's case lists were reviewed: no block owned
 the cost estimate, and its tests (`tests/cli_contracts/pricing_contract.rs`)
-sit in the pilot's files. They stay until block 14.
+sit in the pilot's files. They stay until block 16.
 
 A block larger than about 60 rows is split when its list is written; an
 area as large as the pilot's comes to about 100 rows, two lists
-(2026-12-27). The TUI is the next likely one.
+(2026-12-27). The TUI is the next likely one. Block 2 (tools) came to
+about 100 rows and was split the same way into blocks 2 and 3 (2026-12-27);
+`run_script` became block 4.
 
 ## The pilot: "a task runs to the end" and "talking to the model service"
 
@@ -559,7 +563,7 @@ needs a decision. In the pilot this means:
   cases each, to prove those runners.
 
 What each tool does, permissions, stopping and what is saved on disk belong
-to blocks 2 to 5, not the pilot.
+to blocks 2 to 7, not the pilot.
 
 **Fixed durations in the pilot's code.** None of these can be set by a
 config key or a flag today:
@@ -597,7 +601,7 @@ behaviour of blocks 0 and 1: 60 stay as the unit subjects the case lists
 name and 157 are deleted. The other 150 sit in the same files but belong to
 later blocks and stay where they are. The plan carries the row-by-row
 inventory and the fate of each test. `crates/orca-provider/src/context.rs` and `context_tests.rs`
-(142 more tests) are about context management and belong to block 5. Two
+(142 more tests) are about context management and belong to block 7. Two
 tests main added for #230 during the pilot
 (`tests/cli_contracts/exec_text_tool_call_contract.rs`) joined the delete
 list on 2026-12-21, making 159 rows. The deletion removed 158 tests, 2 files
@@ -636,7 +640,8 @@ way to the jitter tests MODEL-U-002 keeps (2026-12-27).
 **After the pilot** the owner reads the report. Its numbers replace the
 guesses in this design (run time per case, cases per block, how many old
 tests a block removes), and this document is amended before block 2 starts
-(2026-12-27: the block numbers moved down by one when the pilot was split).
+(2026-12-27: the block numbers moved down by one when the pilot was split
+and by two more when block 2 was split and `run_script` got a block of its own).
 
 **Measured by the pilot** (2026-12-27; details in
 `docs/testing/pilot-report.md`):
@@ -660,6 +665,41 @@ tests a block removes), and this document is amended before block 2 starts
   by cases (by unit subjects alone: 1 of 23 and 3 of 24); the blocks' old
   tests caught 27 of the 47. The check found 4 missing cases, all in
   block 0.
+
+**Measured in block 2 of the plan, list B** (2026-12-28, now block 3 in
+the table above). See [the report](../../testing/block-2-report.md).
+
+- **Cases**. The 51 rows comprise 25 E2E cases, 17 interface cases, 8 unit
+  subjects and 1 live check. Seven E2E cases run only on Unix and one
+  interface case runs only on Windows. List A follows in a separate PR.
+- **Run time**. The table sums individual nextest durations in seconds for
+  each binary, including earlier cases and harness tests, as in the pilot.
+  The last column sums only list B's cases across the two binaries.
+
+  | CI runner | Commit | Tests | `e2e` | `interface` | Both | List B |
+  |---|---|---:|---:|---:|---:|---:|
+  | Linux | `f80707fe1` | 166 | 117.594 | 64.733 | 182.327 | 65.735 |
+  | Windows x64 | `f80707fe1` | 155 | 143.784 | 97.912 | 241.696 | 93.252 |
+  | Windows arm64 | `f80707fe1` | 155 | 123.953 | 97.406 | 221.359 | 86.661 |
+  | macOS | `e6249677a` | 164 | 139.752 | 59.297 | 199.049 | 84.562 |
+
+  The Linux sum exceeded three minutes. The tests ran in parallel over
+  about 91.4 seconds by the job timestamps. The macOS job took 61.223
+  seconds of wall time for all 166 tests at `d4b9fe03a`. On a
+  developer's Mac all 166 tests at the final test code (`69eda6997`)
+  passed 20 times in a row with zero retries, averaging 21.087 seconds per
+  run (19.504 to 21.924); eight runs reported a total of ten leaky passes.
+  (An earlier series at `f80707fe1`, before the last test changes,
+  averaged 21.095 seconds.)
+- **Old tests** (updated 2026-12-29). Of 1,523 tests reviewed, 1,192 belong
+  to other blocks, 177 stay under list B's unit subjects (including ten new
+  regression tests) and 154 were deleted. The deletion and restorations
+  removed 5,082 lines and added 150 in 33 files, a net reduction of 4,932 lines.
+- **Break-it** (updated 2026-12-29). With `--save-history`, CMD-E-015 caught
+  the lost workspace lifetime on reload and replaced the disk refresh unit
+  test. E2E cases caught 22 of 26 breakages and interface cases caught the
+  other four. No tests were added outside the lists for blocks 0 and 1
+  since the pilot merged at `3ab8ddd65`.
 
 ## Facts the plan must confirm first
 

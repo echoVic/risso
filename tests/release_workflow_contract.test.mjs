@@ -25,16 +25,36 @@ test("release artifact hook check rejects and accepts binary fixtures", (t) => {
   assert.ifError(rejected.error);
   assert.equal(rejected.status, 1, "a binary containing the hook suffix must fail verification");
   assert.match(rejected.stderr, /release binary contains the migration test hook string/);
+  for (const name of [
+    "RISSO_TEST_DEEPSEEK_WEB_ORIGIN",
+    "RISSO_TEST_BRAVE_ORIGIN",
+    "RISSO_TEST_EXA_ORIGIN",
+  ]) {
+    const originContaminated = path.join(directory, name);
+    writeFileSync(originContaminated, Buffer.from(name));
+    const originRejected = check(originContaminated);
+    assert.ifError(originRejected.error);
+    assert.equal(originRejected.status, 1, `${name} must fail release verification`);
+    assert.match(originRejected.stderr, new RegExp(`release binary contains .*${name}`));
+  }
   const accepted = check(clean);
   assert.ifError(accepted.error);
   assert.equal(accepted.status, 0, accepted.stderr);
 });
 
-test("release workflows check each built release binary for the migration fixture hook", () => {
-  assert.match(workflow, /cargo build --release --target \$\{\{ matrix\.target \}\} --locked\s+- name: Check release binary omits the migration test hook\s+run: node scripts\/release\/check-migration-hook-absent\.mjs "target\/\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}"/,
+test("release workflows check each built release binary for test-only hooks", () => {
+  assert.match(workflow, /cargo build --release --target \$\{\{ matrix\.target \}\} --locked\s+- name: Check release binary omits test-only hooks\s+run: node scripts\/release\/check-migration-hook-absent\.mjs "target\/\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}"/,
     "every release matrix member must check its binary before packaging");
   assert.match(windowsWorkflow, /cargo build --release --locked\s+node scripts\/release\/check-migration-hook-absent\.mjs "target\/release\/risso\.exe"\s+& "\.\/target\/release\/risso\.exe" --version/,
     "the native Windows release build must check its binary before the smoke test");
+  const checkerSource = readFileSync(path.join(root, "scripts/release/check-migration-hook-absent.mjs"), "utf8");
+  for (const name of [
+    "RISSO_TEST_DEEPSEEK_WEB_ORIGIN",
+    "RISSO_TEST_BRAVE_ORIGIN",
+    "RISSO_TEST_EXA_ORIGIN",
+  ]) {
+    assert.match(checkerSource, new RegExp(name), `${name} must be checked in release binaries`);
+  }
   const directory = path.join(root, ".github", "workflows");
   for (const file of readdirSync(directory).filter((name) => /\.ya?ml$/.test(name))) {
     const errors = scanReleaseBuilds(readFileSync(path.join(directory, file), "utf8"), file);

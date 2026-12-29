@@ -1,5 +1,7 @@
 #[path = "../support/case_lists.rs"]
 mod case_lists;
+#[path = "../support/command_tools.rs"]
+mod command_tools;
 #[path = "../support/inspect.rs"]
 mod inspect;
 #[cfg(unix)]
@@ -13,6 +15,7 @@ mod scripted_model;
 #[allow(dead_code)]
 mod server_test_client;
 
+mod commands;
 mod files;
 mod model;
 mod turn;
