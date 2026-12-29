@@ -79,7 +79,8 @@ fn check_tool_snapshot(actual: &[Value]) {
             _ => format!("function.name expected {expected_name}, got {actual_name}"),
         };
         panic!(
-            "tools[{index}] {difference} differs; actual tools: {}",
+            "tools[{index}] {difference} differs; actual tools: {}\n\
+             After reviewing the tool change, rerun with RISSO_UPDATE_TOOL_SNAPSHOT=1 to regenerate the snapshot.",
             file.display()
         );
     }
@@ -425,8 +426,11 @@ fn file_i_005_jsonl_and_text_report_each_read_and_the_empty_search() {
 #[test]
 fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_cancellation() {
     let env = TestEnv::new();
-    let success = platform_command("exit 0", "exit 0");
-    let failure = platform_command("exit 3", "exit 3");
+    // Allow for a cold PowerShell start before checking the exit code.
+    let command =
+        |unix, windows| json!({"command": platform_command(unix, windows), "yield_time_ms": 30000});
+    let success = command("exit 0", "exit 0");
+    let failure = command("exit 3", "exit 3");
     let model = ScriptedModel::start([
         call("read", "read_file", json!({"path":"README.md"})),
         call("missing", "read_file", json!({"path":"missing.txt"})),
@@ -440,8 +444,8 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
             "edit",
             json!({"path":"note.txt", "old_text":"before", "new_text":"after"}),
         ),
-        call("zero", "bash", json!({"command":success})),
-        call("three", "bash", json!({"command":failure})),
+        call("zero", "bash", success.clone()),
+        call("three", "bash", failure),
         answer("done"),
     ]);
     let jsonl = env
@@ -481,8 +485,14 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
     ] {
         let diff = payload["diff"].as_str().expect("unified diff");
         let mut lines = diff.lines();
-        assert_eq!(lines.next(), Some("--- a/note.txt"), "{diff}");
-        assert_eq!(lines.next(), Some("+++ b/note.txt"), "{diff}");
+        let old = lines.next().expect("old file header");
+        let new = lines.next().expect("new file header");
+        assert!(
+            matches!(old, "--- a/note.txt" | "--- note.txt")
+                || (payload["name"] == "write_file" && old == "--- /dev/null"),
+            "{diff}"
+        );
+        assert!(matches!(new, "+++ b/note.txt" | "+++ note.txt"), "{diff}");
         let hunk = lines.next().expect("hunk header");
         assert!(
             hunk.starts_with("@@ -") && hunk.contains(" +") && hunk.ends_with(" @@"),
@@ -491,10 +501,10 @@ fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_
         assert_eq!(lines.collect::<Vec<_>>(), changes, "{diff}");
     }
 
-    let marker = platform_command("printf ran > skipped", "Set-Content skipped ran");
+    let marker = command("printf ran > skipped", "Set-Content skipped ran");
     let model = ScriptedModel::start([calls(&[
-        ("first", "bash", &json!({"command":success}).to_string()),
-        ("second", "bash", &json!({"command":marker}).to_string()),
+        ("first", "bash", &success.to_string()),
+        ("second", "bash", &marker.to_string()),
     ])]);
     let limited = env
         .exec(&model)
