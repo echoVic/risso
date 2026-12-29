@@ -1,12 +1,281 @@
 //! Block 2, file tools: `docs/testing/cases/02-files.md`.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::command_tools::{call, error, run};
-use crate::risso::TestEnv;
-use crate::scripted_model::{ScriptedModel, answer};
+use crate::inspect::messages;
+use crate::risso::{ExecRun, TestEnv, platform_command};
+use crate::scripted_model::{Request, ScriptedModel, answer, calls};
+
+fn tools(request: &Request) -> &[Value] {
+    request.json()["tools"]
+        .as_array()
+        .expect("tool definitions")
+}
+
+fn tool_name(tool: &Value) -> &str {
+    tool["function"]["name"].as_str().unwrap_or("<missing>")
+}
+
+// Descend only into the first unequal field, including nested schemas and enums.
+fn changed_field(expected: &Value, actual: &Value) -> String {
+    match (expected, actual) {
+        (Value::Object(left), Value::Object(right)) => {
+            for key in left.keys().chain(right.keys()) {
+                match (left.get(key), right.get(key)) {
+                    (Some(a), Some(b)) if a == b => continue,
+                    (Some(a), Some(b)) => return format!(".{key}{}", changed_field(a, b)),
+                    _ => return format!(".{key}"),
+                }
+            }
+            unreachable!("objects differ")
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            for (index, (a, b)) in left.iter().zip(right).enumerate() {
+                if a != b {
+                    return format!("[{index}]{}", changed_field(a, b));
+                }
+            }
+            ".length".to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+fn check_tool_snapshot(actual: &[Value]) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/interface/snapshots/default-exec-tools.json");
+    let pretty = || format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
+    if std::env::var_os("RISSO_UPDATE_TOOL_SNAPSHOT").as_deref() == Some("1".as_ref()) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, pretty()).unwrap();
+        panic!("{} was rewritten and must be reviewed", path.display());
+    }
+    let expected: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    if actual != expected {
+        // TestEnv removes its workspace on panic. Keep only this diagnostic.
+        let file = tempfile::tempdir()
+            .unwrap()
+            .keep()
+            .join("actual-tools.json");
+        fs::write(&file, pretty()).unwrap();
+        let index = actual
+            .iter()
+            .zip(&expected)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let before = expected.get(index);
+        let after = actual.get(index);
+        let expected_name = before.map(tool_name).unwrap_or("<missing>");
+        let actual_name = after.map(tool_name).unwrap_or("<missing>");
+        let difference = match (before, after) {
+            (Some(a), Some(b)) if expected_name == actual_name => {
+                format!("{expected_name}{}", changed_field(a, b))
+            }
+            _ => format!("function.name expected {expected_name}, got {actual_name}"),
+        };
+        panic!(
+            "tools[{index}] {difference} differs; actual tools: {}",
+            file.display()
+        );
+    }
+}
+
+fn workspace_contents(folder: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut contents = BTreeMap::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            contents.extend(workspace_contents(&path));
+            contents.insert(path, None);
+        } else {
+            contents.insert(path.clone(), Some(fs::read(path).unwrap()));
+        }
+    }
+    contents
+}
+
+// RISSO_UPDATE_TOOL_SNAPSHOT=1 rewrites the snapshot and then fails the test.
+// The rewritten file must be reviewed, so a green run always compared it.
+#[test]
+fn file_i_001_default_exec_tools_match_the_snapshot_and_apply_patch_is_opt_in() {
+    let env = TestEnv::new();
+    env.git_repo(None, None);
+    // The harness's full-auto mode keeps bash available even on hosts without
+    // sandbox support. The empty account supplies no custom agent definitions.
+    let before = workspace_contents(&env.workspace());
+    let patch = "*** Begin Patch\n*** Update File: README.md\n@@\n-# Test workspace\n+changed\n*** Add File: new.txt\n+new\n*** End Patch";
+    let requests = run(
+        &env,
+        [
+            call("patch", "apply_patch", json!({"input": patch})),
+            answer("done"),
+        ],
+    );
+    let default = tools(&requests[0]);
+    check_tool_snapshot(default);
+    assert!(default.iter().any(|tool| tool_name(tool) == "git_status"));
+    for hidden in ["list_files", "apply_patch", "run_script"] {
+        assert!(
+            !default.iter().any(|tool| tool_name(tool) == hidden),
+            "advertised {hidden}"
+        );
+    }
+    let failure = error(&requests[1]);
+    assert!(failure.contains("unknown tool: apply_patch"), "{failure}");
+    assert_eq!(workspace_contents(&env.workspace()), before);
+
+    env.write_user_config("[tools]\napply_patch = true\n");
+    let enabled = run(&env, [answer("done")]);
+    let mut definitions = tools(&enabled[0]).to_vec();
+    assert_eq!(definitions.len(), default.len() + 1);
+    let patch_index = definitions
+        .iter()
+        .position(|tool| tool_name(tool) == "apply_patch")
+        .expect("apply_patch enabled");
+    definitions.remove(patch_index);
+    for (original, enabled) in default.iter().zip(&definitions) {
+        assert_eq!(
+            original.to_string(),
+            enabled.to_string(),
+            "{} changed",
+            tool_name(original)
+        );
+    }
+}
+
+#[test]
+fn file_i_002_git_status_and_the_system_prompt_follow_the_workspace() {
+    let env = TestEnv::new();
+    for in_repo in [false, true] {
+        if in_repo {
+            env.git_repo(None, None);
+        }
+        let requests = run(&env, [answer("done")]);
+        let first = &requests[0];
+        assert_eq!(
+            tools(first)
+                .iter()
+                .any(|tool| tool_name(tool) == "git_status"),
+            in_repo
+        );
+        let prompt: Vec<_> = messages(first)
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| message["content"].as_str().expect("system prompt"))
+            .collect();
+        assert!(!prompt.is_empty());
+        let says_no = prompt
+            .iter()
+            .flat_map(|text| text.lines())
+            .any(|line| line == "- Git repository: no");
+        assert_eq!(says_no, !in_repo, "Git repository: no, in_repo={in_repo}");
+    }
+}
+
+#[test]
+fn file_i_003_arguments_are_validated_before_execution_and_the_model_can_correct_them() {
+    let env = TestEnv::new();
+    env.write("note.txt", "first\nsecond\n");
+    let model = ScriptedModel::start([
+        call(
+            "missing",
+            "edit",
+            json!({"path":"note.txt", "new_text":"changed"}),
+        ),
+        call(
+            "string",
+            "read_file",
+            json!({"path":"note.txt", "offset":"1"}),
+        ),
+        call(
+            "unit",
+            "read_file",
+            json!({"path":"note.txt", "unit":"lines"}),
+        ),
+        call(
+            "extra",
+            "grep",
+            json!({"pattern":"second", "unknown_flag":true}),
+        ),
+        call("empty", "glob", json!({})),
+        call("pattern", "glob", json!({"pattern":"["})),
+        call(
+            "glob-options",
+            "glob",
+            json!({"pattern":"*.txt", "query":null, "path":null, "head_limit":null, "offset":null}),
+        ),
+        call("glob-mode", "glob", json!({"pattern":"*.txt", "mode":null})),
+        call("plain-glob", "glob", json!({"pattern":"*.txt"})),
+        call(
+            "read-offset",
+            "read_file",
+            json!({"path":"note.txt", "offset":null}),
+        ),
+        call(
+            "read-limit",
+            "read_file",
+            json!({"path":"note.txt", "limit":null}),
+        ),
+        call(
+            "read-unit",
+            "read_file",
+            json!({"path":"note.txt", "unit":null}),
+        ),
+        call("plain-read", "read_file", json!({"path":"note.txt"})),
+        call("search", "grep", json!({"pattern":"second"})),
+        call(
+            "corrected",
+            "edit",
+            json!({"path":"note.txt", "old_text":"first", "new_text":"changed"}),
+        ),
+        answer("done"),
+    ]);
+    let result = env.exec(&model).prompt("Find and edit the note.").run();
+    let requests = model.finish();
+    result.expect(0, "success");
+    let completions = result.events_of("tool.call.completed");
+    for (index, parameter) in ["old_text", "offset", "unit", "unknown_flag", "pattern"]
+        .iter()
+        .enumerate()
+    {
+        let payload = &completions[index]["payload"];
+        assert_eq!(payload["status"], "failed", "{payload}");
+        assert_eq!(payload.get("output"), Some(&Value::Null), "{payload}");
+        let failure = payload["error"].as_str().expect("schema error");
+        assert!(
+            failure.starts_with("tool arguments failed schema validation:")
+                && failure.contains(parameter),
+            "{parameter}: {failure}"
+        );
+        assert_eq!(error(&requests[index + 1]).trim_start(), failure);
+    }
+    let bad_pattern = error(&requests[6]);
+    assert!(
+        bad_pattern.contains("invalid glob pattern"),
+        "{bad_pattern}"
+    );
+
+    // Exercise each nullable read parameter separately so the first invalid
+    // field cannot hide the outcome of another. Include the omitted controls.
+    let outputs: Vec<_> = requests[7..=13]
+        .iter()
+        .map(|r| r.last_tool_content().expect("tool output"))
+        .collect();
+    let note = "first\nsecond\n";
+    assert_eq!(
+        outputs,
+        ["note.txt", "note.txt", "note.txt", note, note, note, note],
+        "glob options, mode, omitted; read_file offset, limit, unit, omitted"
+    );
+    assert_eq!(requests[14].last_tool_content(), Some("note.txt:2:second"));
+    assert_eq!(env.read("note.txt"), "changed\nsecond\n");
+}
 
 #[test]
 fn file_i_004_malformed_patches_identify_the_bad_delimiters_or_operation_and_line() {
@@ -60,6 +329,289 @@ fn file_i_004_malformed_patches_identify_the_bad_delimiters_or_operation_and_lin
             "{input:?}"
         );
         assert_eq!(env.read("README.md"), original, "{input:?}");
+    }
+}
+
+// These runs issue one call at a time, including the budget-limited pair
+// of commands. Check that each request has exactly one matching completion.
+fn paired_completions<'a>(run: &'a ExecRun, expected: &[(&str, &str, &str)]) -> Vec<&'a Value> {
+    let events: Vec<_> = run
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("tool.call.requested" | "tool.call.completed")
+            )
+        })
+        .collect();
+    assert_eq!(events.len(), 2 * expected.len(), "{events:#?}");
+    let mut completions = Vec::new();
+    for (pair, &(id, name, status)) in events.chunks_exact(2).zip(expected) {
+        assert_eq!(pair[0]["type"], "tool.call.requested", "{id}");
+        assert_eq!(pair[1]["type"], "tool.call.completed", "{id}");
+        let requested = &pair[0]["payload"];
+        let completed = &pair[1]["payload"];
+        assert_eq!(requested["id"], id);
+        assert_eq!(completed["id"], requested["id"], "{id}");
+        assert_eq!(requested["name"], name, "{id}");
+        assert_eq!(completed["name"], name, "{id}");
+        assert_eq!(completed["status"], status, "{id}: {completed}");
+        completions.push(completed);
+    }
+    completions
+}
+
+#[test]
+fn file_i_005_jsonl_and_text_report_each_read_and_the_empty_search() {
+    let env = TestEnv::new();
+    let script = || {
+        ScriptedModel::start([
+            call("read", "read_file", json!({"path":"README.md"})),
+            call("missing", "read_file", json!({"path":"missing.txt"})),
+            call("search", "grep", json!({"pattern":"absent"})),
+            answer("done"),
+        ])
+    };
+    let model = script();
+    let jsonl = env.exec(&model).prompt("Read and search.").run();
+    model.finish();
+    jsonl.expect(0, "success");
+    let completed = paired_completions(
+        &jsonl,
+        &[
+            ("read", "read_file", "completed"),
+            ("missing", "read_file", "failed"),
+            ("search", "grep", "completed"),
+        ],
+    );
+    for (payload, output) in completed.iter().zip([
+        json!("# Test workspace\n"),
+        Value::Null,
+        json!("(no matches)"),
+    ]) {
+        assert_eq!(payload.get("output"), Some(&output), "{payload}");
+        assert_eq!(payload["truncated"], false, "{payload}");
+    }
+
+    let model = script();
+    let text = env
+        .exec(&model)
+        .text_output()
+        .prompt("Read and search.")
+        .run();
+    model.finish();
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    let lines: Vec<_> = text
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("tool requested:") || line.starts_with("tool completed:"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "tool requested: read_file",
+            "tool completed: read_file (completed)",
+            "tool requested: read_file",
+            "tool completed: read_file (failed)",
+            "tool requested: grep",
+            "tool completed: grep (completed)",
+        ],
+        "{}",
+        text.stdout
+    );
+}
+
+#[test]
+fn file_i_006_completions_match_call_ids_and_report_errors_exit_codes_diffs_and_cancellation() {
+    let env = TestEnv::new();
+    let success = platform_command("exit 0", "exit 0");
+    let failure = platform_command("exit 3", "exit 3");
+    let model = ScriptedModel::start([
+        call("read", "read_file", json!({"path":"README.md"})),
+        call("missing", "read_file", json!({"path":"missing.txt"})),
+        call(
+            "new",
+            "write_file",
+            json!({"path":"note.txt", "content":"before\n"}),
+        ),
+        call(
+            "change",
+            "edit",
+            json!({"path":"note.txt", "old_text":"before", "new_text":"after"}),
+        ),
+        call("zero", "bash", json!({"command":success})),
+        call("three", "bash", json!({"command":failure})),
+        answer("done"),
+    ]);
+    let jsonl = env
+        .exec(&model)
+        .prompt("Read, write, edit and run commands.")
+        .run();
+    model.finish();
+    jsonl.expect(0, "success");
+    let completed = paired_completions(
+        &jsonl,
+        &[
+            ("read", "read_file", "completed"),
+            ("missing", "read_file", "failed"),
+            ("new", "write_file", "completed"),
+            ("change", "edit", "completed"),
+            ("zero", "bash", "completed"),
+            ("three", "bash", "failed"),
+        ],
+    );
+    for payload in &completed {
+        if payload["status"] == "completed" {
+            assert_eq!(payload.get("error"), Some(&Value::Null), "{payload}");
+        } else {
+            assert!(
+                payload["error"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "{payload}"
+            );
+        }
+    }
+    assert_eq!(completed[4]["exit_code"], 0);
+    assert_eq!(completed[5]["exit_code"], 3);
+    for (payload, changes) in [
+        (completed[2], &["+before"][..]),
+        (completed[3], &["-before", "+after"][..]),
+    ] {
+        let diff = payload["diff"].as_str().expect("unified diff");
+        let mut lines = diff.lines();
+        assert_eq!(lines.next(), Some("--- a/note.txt"), "{diff}");
+        assert_eq!(lines.next(), Some("+++ b/note.txt"), "{diff}");
+        let hunk = lines.next().expect("hunk header");
+        assert!(
+            hunk.starts_with("@@ -") && hunk.contains(" +") && hunk.ends_with(" @@"),
+            "{diff}"
+        );
+        assert_eq!(lines.collect::<Vec<_>>(), changes, "{diff}");
+    }
+
+    let marker = platform_command("printf ran > skipped", "Set-Content skipped ran");
+    let model = ScriptedModel::start([calls(&[
+        ("first", "bash", &json!({"command":success}).to_string()),
+        ("second", "bash", &json!({"command":marker}).to_string()),
+    ])]);
+    let limited = env
+        .exec(&model)
+        .args(["--max-tool-calls", "1"])
+        .prompt("Run both commands.")
+        .run();
+    model.finish();
+    limited.expect(4, "budget_exhausted");
+    let pair = paired_completions(
+        &limited,
+        &[
+            ("first", "bash", "completed"),
+            ("second", "bash", "cancelled"),
+        ],
+    );
+    assert_eq!(pair[0].get("error"), Some(&Value::Null));
+    let reason = pair[1]["error"].as_str().expect("cancellation reason");
+    assert!(reason.contains("was not started"), "{reason}");
+    assert!(!env.exists("skipped"));
+}
+
+#[test]
+fn file_i_007_a_batch_returns_all_five_results_in_call_order() {
+    let env = TestEnv::new();
+    env.write("a.txt", "alpha");
+    env.write("b.txt", "bravo");
+    env.write("c.txt", "charlie");
+    let requests = run(
+        &env,
+        [
+            calls(&[
+                ("third", "read_file", r#"{"path":"c.txt"}"#),
+                ("first", "read_file", r#"{"path":"a.txt"}"#),
+                ("second", "read_file", r#"{"path":"b.txt"}"#),
+                ("paths", "glob", r#"{"pattern":"*.txt"}"#),
+                ("search", "grep", r#"{"pattern":"bravo"}"#),
+            ]),
+            answer("done"),
+        ],
+    );
+    let results: Vec<_> = messages(&requests[1])
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            (
+                message["tool_call_id"].as_str().unwrap(),
+                message["content"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [
+            ("third", "charlie"),
+            ("first", "alpha"),
+            ("second", "bravo"),
+            ("paths", "a.txt\nb.txt\nc.txt"),
+            ("search", "b.txt:1:bravo"),
+        ]
+    );
+}
+
+// Only the reminder following this call is new. Earlier reminders may still
+// appear in the conversation sent to the model.
+fn latest_reminders<'a>(request: &'a Request, id: &str) -> Vec<&'a str> {
+    let history = messages(request);
+    let last = history
+        .iter()
+        .rposition(|message| message["role"] == "tool")
+        .expect("tool result");
+    assert_eq!(history[last]["tool_call_id"], id);
+    history[last + 1..]
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .filter(|text| text.starts_with("You have called "))
+        .collect()
+}
+
+#[test]
+fn file_i_008_repeat_reminders_follow_identical_reads_reset_on_change_and_exempt_task_list() {
+    let env = TestEnv::new();
+    env.write("other.txt", "another file");
+    let reads = (1..=11).map(|n| {
+        let path = if n <= 8 { "README.md" } else { "other.txt" };
+        call(&format!("read-{n}"), "read_file", json!({"path":path}))
+    });
+    let requests = run(&env, reads.chain([answer("done")]));
+    for (n, request) in requests.iter().enumerate().skip(1) {
+        let (count, content) = if n <= 8 {
+            (n, "# Test workspace\n")
+        } else {
+            (n - 8, "another file")
+        };
+        let reminders = latest_reminders(request, &format!("read-{n}"));
+        assert_eq!(request.last_tool_content(), Some(content), "read {n}");
+        let expected = match count {
+            3 | 5 | 8 => {
+                let mut message = format!(
+                    "You have called read_file with the same arguments {count} times in a row. The result will not change; use what you already have, change the arguments, or try a different approach."
+                );
+                if count > 3 {
+                    message.push_str(r#" Arguments: {"path":"README.md"}"#);
+                }
+                vec![message]
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(reminders, expected, "read {n}");
+    }
+
+    let polls = (1..=8).map(|n| call(&format!("poll-{n}"), "task_list", json!({})));
+    let requests = run(&env, polls.chain([answer("done")]));
+    for (n, request) in requests.iter().enumerate().skip(1) {
+        let reminders = latest_reminders(request, &format!("poll-{n}"));
+        assert!(request.last_tool_json().expect("task_list result")["tasks"].is_array());
+        assert!(reminders.is_empty(), "task_list {n}: {reminders:?}");
     }
 }
 

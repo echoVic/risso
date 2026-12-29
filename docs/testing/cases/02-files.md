@@ -88,7 +88,14 @@
 
 | ID | 场景 | 期望 | 入口 | 来源 | 状态 |
 |---|---|---|---|---|---|
+| FILE-I-001 | 默认的 exec 运行发给模型的工具列表 | 每个内置工具的名字、说明和参数（类型、必填、默认值、范围、枚举）与仓库里审阅过的快照一致；list_files、apply_patch 和 run_script 不在里面；开了 `[tools] apply_patch = true` 只多出 apply_patch 一个定义，其余逐字节不变；没开时模型硬调 apply_patch，按不认识的工具失败，工作区不变 | exec | 约定、README、v0.5.26 | |
+| FILE-I-002 | 在不是 Git 仓库的文件夹里运行一次，在 Git 仓库里再运行一次 | 不是仓库时，发给模型的工具里没有 git_status，系统提示写着 `Git repository: no`；是仓库时有 git_status，系统提示里也没有这一句 | exec | #138 | |
+| FILE-I-003 | 模型给的参数不合工具的定义：edit 缺 old_text、read_file 的 offset 写成字符串、unit 写成 `"lines"`、grep 多了一个不认识的参数、glob 既没有 pattern 也没有 fuzzy 的 query；glob 的模式本身写错（`[`）；glob 和 read_file 的可选参数写成 null | 前五个都没有执行，错误以 `tool arguments failed schema validation:` 开头并指出是哪个参数；模式写错的说明模式无效；可选参数为 null 时当作没写，照常执行；模型改正后任务照常完成 | exec | 约定、v0.2.2 | |
 | FILE-I-004 | 开着 apply_patch，补丁的格式不对：没有 `*** Begin Patch` 和 `*** End Patch`、空补丁、不认识的标题行、一个 hunk 里只有上下文没有增删、Update 后面既没有 hunk 也没有 Move to | 都失败并说明原因；问题出在某个操作里时，说明是第几个操作，并引出这个操作的标题行；工作区不变 | exec | 工具说明 | |
+| FILE-I-005 | 读文件成功、读文件失败、搜索没有匹配，分别用 JSONL 和默认的文本输出 | JSONL 里每个调用一对 `tool.call.requested` 和 `tool.call.completed`，完成事件带 name、status（completed 或 failed）、output 和 truncated；文本输出逐个打印 `tool requested: <名字>` 和 `tool completed: <名字> (<状态>)` | exec | 约定 | |
+| FILE-I-006 | 用 JSONL 运行：模型读一个文件、读一个不存在的文件、用 write_file 新建一个文件、再用 edit 改它、跑两个命令（退出码 0 和 3）；另一次用 `--max-tool-calls 1` 运行，模型在一次回复里要跑两个命令 | 每个 `tool.call.completed` 的 id 和它的 `tool.call.requested` 相同；失败的调用带 error（不为空），成功的调用 error 为空；命令的完成事件带它的退出码（0 和 3）；write_file 和 edit 的完成事件带 diff，是统一 diff 的格式，写着改的是哪个文件，删掉的行以 `-` 开头、加上的行以 `+` 开头；预算拦下、没有执行的那个命令，完成事件的 status 是 cancelled，error 说明它没有执行；约定没写的字段（kind、terminal_source、file_effects、命令任务的快照）和其他状态值不在这一条里 | exec | 约定、站点 jsonl-output | |
+| FILE-I-007 | 模型在一次回复里同时读三个文件、glob 一次、grep 一次 | 五个调用都执行，结果按调用的先后交回模型 | exec | v0.5.26 | |
+| FILE-I-008 | 模型用完全相同的参数连续调 read_file 8 次，再换一个参数调；另一次连续调 task_list 8 次 | 每次都照常执行；第 3、5、8 次之后各多一条提醒，说已经用相同参数连续调了几次、结果不会变，第 5 和第 8 次的提醒附上参数；第 2、4 次之后没有；换了参数就重新计数；task_list 不提醒 | exec | v0.5.26 | |
 
 ### 找文件、搜索和路径的细节
 
