@@ -2,31 +2,33 @@
 
 At `240ffa1fc` on 2026-12-30 the scan counted Rust test functions before platform filtering. The 687 provisional rows cover 46 files. Decision 14 adds `update_plan.rs`. The full-file count includes every test in these 47 files, including tests that list B retained. It excludes tests already deleted in list B. The release supplement counts only tests added in other Rust files from `3ab8ddd65` through `8eb119123`, outside the new case binaries.
 
-Each row gives the primary replacement from [the file cases](../../../testing/cases/02-files.md) or [the turn cases](../../../testing/cases/00-turn.md), a unit subject from [the approved list](02-files.md), or the owning block. `X` covers implementation details and the glob prompt wording check in decision 13. The five boundary checks in decision 10 go to FILE-E-002. The 93 `run_script` tests stay with code mode. The 15 plan tests and two question tests from decision 14 stay with the TUI and protocols respectively.
+Each row gives the primary replacement from [the file cases](../../../testing/cases/02-files.md) or [the turn cases](../../../testing/cases/00-turn.md), a unit subject from [the approved list](02-files.md), or the owning block. `X` covers implementation details and the glob prompt wording check in decision 13. The five boundary checks in decision 10 go to FILE-E-002, including `an_outward_link_in_a_parent_is_refused`, which list B had left with permissions and safety. The 93 `run_script` tests stay with code mode. The 15 plan tests and two question tests from decision 14 stay with the TUI and protocols respectively.
 
 ## Totals
 
 | Scope | Delete | Keep | Other | Total |
 |---|---:|---:|---:|---:|
-| Provisional rows after review | 146 | 124 | 417 | 687 |
+| Provisional rows after review | 143 | 126 | 418 | 687 |
 | Remaining tests in the same scan | 1 | 7 | 607 | 615 |
 | Release supplement | 0 | 0 | 84 | 84 |
-| All rows | 147 | 131 | 1108 | 1386 |
+| All rows | 144 | 133 | 1109 | 1386 |
 
-119 deletions have a case ID and 28 have `X`. The 15 candidates for FILE-I-006 split into seven checks of the promised completion fields, two FILE-U-006 checks of the exact diff limits and six internal checks. The latter pin terminal metadata serialization, task snapshots or an extra truncation event. The event bug in history E2 concerned the action on the request and the resulting turn failure, covered by TURN-I-003, TURN-E-003 and TURN-E-029.
+117 deletions have a case ID and 27 have `X`. The 15 candidates for FILE-I-006 split into seven checks of the promised completion fields, two FILE-U-006 checks of the exact diff limits and six internal checks. The latter pin terminal metadata serialization, task snapshots or an extra truncation event. Risso once recorded DeepSeek edits and writes as reads. When a successful call returned a diff, the reducer rejected it with `IllegalTransition` and failed the turn after the file had changed. TURN-I-003 checks the requested write action. TURN-E-003 and TURN-E-029 check how the turn ends. [v0.5.3](../../../releases/v0.5.3.md) · [#139](https://github.com/echoVic/risso/issues/139)
 
 ## Changes to provisional deletions
 
 - **FILE-U-005** keeps `a_partial_move_reports_its_written_destination` and `patch_reports_a_directory_created_before_a_failed_file`. FILE-E-009 checks failure between complete additions. These two failures leave part of a single operation on disk. One checks the destination and its diff when removing the source fails. The other checks that the error reports a directory already created.
 - **FILE-U-007** keeps `readonly_batch_executes_results_in_request_order` and `run_readonly_tool_turn_executes_and_records_batch_results`. Both caught file-24. Conversation normalization restores order before FILE-I-007 sees the model request. The seven original unit catchers also stay. [Break-it results](../../../testing/cases/02-files.break-it.md)
-- **Commands and web tools** keeps the inward-link OCR assertion in `in_workspace_links_still_read`.
+- **FILE-U-004** keeps `git_work_tree_decision_is_memoized_by_canonical_cwd`. A process continues to use its first repository decision for a folder even after the Git marker appears or disappears. FILE-I-002 uses separate processes.
+- **FILE-U-006** keeps `validation_errors_teach_allowed_and_required_properties`. It checks both property lists in schema errors. FILE-I-003 checks the error prefix and the offending parameter.
+- **Permissions and safety** owns the approval and concurrency checks for `task_stop` and `task_list`, and the workspace boundary check for OCR through an inward link. The tool snapshot covers 12 of the 13 provisional FILE-I-001 replacements.
 
 ## Additional coverage retained after review
 
-- The branch added 20 regression tests. The 16 in the provisional rows cover absolute grep paths (FILE-U-001), missing-file errors (FILE-U-002), cancellation at worker exit (FILE-U-003), three glob ignore cases (FILE-U-004), four Git output boundaries and six argument checks (FILE-U-006). The scan adds the Windows hidden attribute under FILE-U-004 and three unknown or empty type-list checks under FILE-U-006. All three file-21 catchers stay under FILE-U-006.
+- At the time of the scan the branch had added 20 regression tests. The 16 in the provisional rows cover absolute grep paths (FILE-U-001), missing-file errors (FILE-U-002), cancellation at worker exit (FILE-U-003), three glob ignore cases (FILE-U-004), four Git output boundaries and six argument checks (FILE-U-006). The scan adds the Windows hidden attribute under FILE-U-004 and three unknown or empty type-list checks under FILE-U-006. All three file-21 catchers stay under FILE-U-006.
 - Of the 15 Windows-only tests in the full files, three exercise workspace path spelling and one exercises hidden files. The other eleven belong to permissions and safety. That block owns all 128 security additions from v0.6.8 and v0.6.9, 44 in full files and 84 in the supplement. It keeps `writes_refuse_a_workspace_replaced_by_a_link` (file-06). Stopping keeps `a_walk_told_to_stop_is_cancelled` (file-12).
 - The scan found three more reminder tests in `session.rs`. FILE-I-008 checks the count restarting after the path changes. The turn block owns the reset at a user message. The final sweep retains the nested JSON key-order check because the approved cases use one argument key and the validator subjects cover schemas.
-- TURN-I-003 checks the requested action, target and raw arguments. FILE-I-007 checks the batch result order. FILE-E-025 checks the shared head, tail and omitted byte count. The old bash fixture also measured its internal live callback budget.
+- TURN-I-003 checks the requested action, target and raw arguments for write_file and bash. The protocols block owns those JSONL fields for reads. FILE-I-007 checks the batch result order. FILE-E-025 checks the shared head, tail and omitted byte count. The old bash fixture also measured its internal live callback budget.
 
 ## Per-file totals
 
@@ -52,7 +54,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `crates/orca-runtime/src/tool_execution.rs` | 0 | 1 | 56 | 57 |
 | `crates/orca-runtime/src/tool_invocation.rs` | 3 | 0 | 39 | 42 |
 | `crates/orca-runtime/src/tool_turn_tests.rs` | 5 | 12 | 35 | 52 |
-| `crates/orca-runtime/src/workspace_git.rs` | 1 | 11 | 0 | 12 |
+| `crates/orca-runtime/src/workspace_git.rs` | 0 | 12 | 0 | 12 |
 | `crates/orca-runtime/tests/runtime_host.rs` | 1 | 0 | 168 | 169 |
 | `crates/orca-tools/src/apply_patch.rs` | 6 | 19 | 10 | 35 |
 | `crates/orca-tools/src/bash.rs` | 1 | 0 | 12 | 13 |
@@ -67,7 +69,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `crates/orca-tools/src/read_document.rs` | 0 | 0 | 15 | 15 |
 | `crates/orca-tools/src/read_file.rs` | 7 | 2 | 1 | 10 |
 | `crates/orca-tools/src/registry.rs` | 5 | 0 | 1 | 6 |
-| `crates/orca-tools/src/registry_tests.rs` | 6 | 13 | 35 | 54 |
+| `crates/orca-tools/src/registry_tests.rs` | 4 | 14 | 36 | 54 |
 | `crates/orca-tools/src/schema.rs` | 0 | 0 | 7 | 7 |
 | `crates/orca-tools/src/update_plan.rs` | 0 | 0 | 13 | 13 |
 | `crates/orca-tools/src/workspace_read.rs` | 0 | 1 | 0 | 1 |
@@ -79,7 +81,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `tests/runtime_contracts/runtime_lifecycle_contract.rs` | 2 | 0 | 40 | 42 |
 | `tests/runtime_contracts/tool_contract.rs` | 4 | 0 | 10 | 14 |
 | `tests/workflow_contracts/script_engine_contract.rs` | 0 | 0 | 52 | 52 |
-| **Full files** | 147 | 131 | 1024 | 1302 |
+| **Full files** | 144 | 133 | 1025 | 1302 |
 | `crates/orca-mcp/src/http.rs` | 0 | 0 | 1 | 1 |
 | `crates/orca-mcp/src/oauth.rs` | 0 | 0 | 1 | 1 |
 | `crates/orca-runtime/src/child_agent_tests.rs` | 0 | 0 | 1 | 1 |
@@ -99,7 +101,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `crates/orca-tools/src/web_search.rs` | 0 | 0 | 1 | 1 |
 | `crates/orca-tui/src/git_command.rs` | 0 | 0 | 3 | 3 |
 | **Release supplement** | 0 | 0 | 84 | 84 |
-| **All rows** | 147 | 131 | 1108 | 1386 |
+| **All rows** | 144 | 133 | 1109 | 1386 |
 
 ## Full files
 
@@ -477,7 +479,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 
 | Test | Disposition |
 |---|---|
-| `readonly_batch_requested_events_derive_provider_targets` | delete: TURN-I-003 |
+| `readonly_batch_requested_events_derive_provider_targets` | delete: TURN-I-003 (requested fields for write_file and bash. The read target belongs to protocols.) |
 | `readonly_execution_commits_all_results_in_one_semantic_batch` | other: conversations on disk |
 | `git_status_stays_out_of_read_batches` | other: permissions and safety |
 | `readonly_batch_cancels_an_in_flight_mcp_resource_call` | other: stopping |
@@ -735,7 +737,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `agent_memory_tools_follow_the_conversation_scope_and_setting` | other: memory |
 | `alarm_and_schedule_are_offered_only_to_the_tui_main_conversation` | other: workflows, Goal and schedules |
 | `a_disabled_schedule_builtin_leaves_other_tools_resolvable` | other: workflows, Goal and schedules |
-| `provider_git_status_exposure_matches_prompt_and_stays_fixed_for_cwd` | delete: FILE-I-002 |
+| `provider_git_status_exposure_matches_prompt_and_stays_fixed_for_cwd` | delete: FILE-I-002 (prompt and tool visibility in separate folders. FILE-U-004 checks that the decision stays fixed for the same folder.) |
 | `apply_patch_flag_off_preserves_the_serialized_provider_prefix` | delete: FILE-I-001 |
 | `apply_patch_flag_off_dispatches_the_external_tool` | other: extensions |
 | `alarm_flag_off_dispatches_the_external_tool` | other: workflows, Goal and schedules |
@@ -844,7 +846,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `detects_git_file_with_relative_gitdir` | keep: FILE-U-004 (Git detection and ignore rules) |
 | `rejects_invalid_git_markers` | keep: FILE-U-004 (Git detection and ignore rules) |
 | `ignores_invalid_markers_and_keeps_walking` | keep: FILE-U-004 (Git detection and ignore rules) |
-| `git_work_tree_decision_is_memoized_by_canonical_cwd` | delete: X |
+| `git_work_tree_decision_is_memoized_by_canonical_cwd` | keep: FILE-U-004 (Git detection and ignore rules, including the per-folder repository decision) |
 
 ### `crates/orca-runtime/tests/runtime_host.rs`
 
@@ -1029,7 +1031,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `eof_deletion_preserves_the_last_retained_line_ending` | keep: FILE-U-005 (line endings, patch matching and commit failures) |
 | `dense_source_lines_are_checked_against_the_working_memory_budget` | keep: FILE-U-005 (line endings, patch matching and commit failures) |
 | `apply_patch_applies_a_multi_file_patch` | delete: FILE-E-007 |
-| `a_commit_failure_reports_written_failed_and_not_attempted` | delete: FILE-E-009 |
+| `a_commit_failure_reports_written_failed_and_not_attempted` | delete: FILE-E-009 (Unix only. On Windows, `patch_refuses_replaced_or_edited_targets` checks failed commits and `patch_reports_cancellation_before_an_operation_as_not_attempted` checks the unattempted operation.) |
 | `parses_add_delete_update_and_move` | keep: FILE-U-005 (line endings, patch matching and commit failures) |
 | `preflight_retains_the_source_and_destination_of_a_move` | delete: X |
 | `deleting_or_moving_a_link_leaves_its_target_intact` | other: permissions and safety |
@@ -1169,7 +1171,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `grep_uses_byte_regex_with_unicode_defaults` | delete: FILE-I-012 |
 | `grep_refuses_explicit_line_breaks_in_patterns` | delete: FILE-I-012 |
 | `grep_admits_whitelisted_hidden_files_and_always_skips_dot_git` | delete: FILE-E-024 |
-| `grep_reports_explicit_binary_matches` | delete: FILE-I-013 |
+| `grep_reports_explicit_binary_matches` | delete: FILE-I-013 (Unix only. The explicit binary match report has no Windows check.) |
 | `grep_reports_an_unreadable_explicit_file_and_skips_it_recursively` | delete: FILE-I-013 |
 | `grep_preserves_literal_backslashes_in_unix_paths` | delete: FILE-I-013 |
 | `grep_resolves_a_relative_global_excludes_file_from_the_workspace` | keep: FILE-U-004 (Git detection and ignore rules) |
@@ -1188,7 +1190,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `option_shaped_patterns_are_searched_literally` | delete: FILE-E-021 |
 | `a_pattern_with_an_equals_sign_is_searched_literally` | delete: FILE-E-021 |
 | `an_empty_pattern_still_matches_every_line` | delete: FILE-I-012 |
-| `a_path_outside_the_workspace_is_refused` | delete: FILE-E-002 |
+| `a_path_outside_the_workspace_is_refused` | delete: FILE-E-002 (Unix only. On Windows, CMD-E-024 checks the shared path resolver through read_file and `windows_resolver_accepts_relative_targets_from_a_verbatim_workspace` checks rejection of `..`.) |
 | `a_symlink_leading_out_of_the_workspace_is_refused` | delete: FILE-E-002 |
 | `a_path_naming_the_workspace_itself_searches_everything` | delete: FILE-E-020 |
 | `an_absolute_path_inside_the_workspace_is_searched` | delete: FILE-E-020 |
@@ -1293,7 +1295,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 
 | Test | Disposition |
 |---|---|
-| `in_workspace_links_still_read` | other: commands and web tools (read_document returns OCR text through an inward link. FILE-E-002 checks that the file opens.) |
+| `in_workspace_links_still_read` | other: 权限与安全 (workspace boundaries. read_document returns OCR text through an inward link. FILE-E-002 checks that the file opens.) |
 | `read_document_reads_a_pdf_through_ocr` | other: commands and web tools |
 | `read_document_reports_the_pages_deepseek_bills` | other: usage and cost |
 | `a_cached_read_is_not_billed` | other: usage and cost |
@@ -1362,7 +1364,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `list_files_accepts_a_path_without_a_pattern_in_validation_and_execution` | keep: FILE-U-006 (output limits, arguments and tool configuration) |
 | `registry_rejects_glob_arguments_that_match_no_any_of_branch` | keep: FILE-U-006 (output limits, arguments and tool configuration) |
 | `update_plan_accepts_null_explanation` | other: TUI |
-| `validation_errors_teach_allowed_and_required_properties` | delete: FILE-I-003 |
+| `validation_errors_teach_allowed_and_required_properties` | keep: FILE-U-006 (output limits, arguments and tool configuration, including allowed and required property lists) |
 | `optional_nulls_are_omitted_only_for_builtin_arguments_that_reject_null` | keep: FILE-U-006 (output limits, arguments and tool configuration) |
 | `registry_omits_null_read_options_even_for_direct_calls` | keep: FILE-U-006 (output limits, arguments and tool configuration) |
 | `glob_accepts_null_mode_with_a_pattern_including_all_strict_fields` | keep: FILE-U-006 (output limits, arguments and tool configuration) |
@@ -1378,7 +1380,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `run_script_outside_the_runtime_says_so` | other: run_script |
 | `workflow_mailbox_tools_have_autoedit_safe_action_kinds` | other: workflows, Goal and schedules |
 | `workflow_task_list_tools_have_autoedit_safe_action_kinds` | other: workflows, Goal and schedules |
-| `package3_task_tools_are_model_visible_with_safe_action_kinds` | delete: FILE-I-001 |
+| `package3_task_tools_are_model_visible_with_safe_action_kinds` | other: 权限与安全 (the snapshot omits approval classes and concurrency. task_stop is Write and runs alone. task_list is Read and concurrent-safe.) |
 | `bash_is_the_only_model_visible_command_entry_point` | delete: FILE-I-001 |
 | `bash_schema_separates_waiting_from_the_execution_deadline` | delete: FILE-I-001 |
 | `workflow_and_subagent_schemas_document_runtime_contracts` | other: subagents |
@@ -1568,9 +1570,9 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 
 | Test | Disposition |
 |---|---|
-| `read_file_emits_tool_request_and_completed_events` | delete: FILE-E-013 |
-| `git_status_emits_completed_tool_event` | delete: FILE-E-025 |
-| `grep_emits_completed_tool_event_with_matches` | delete: FILE-E-020 |
+| `read_file_emits_tool_request_and_completed_events` | delete: FILE-E-013 (read result and truncation. Protocols owns the requested read action and target.) |
+| `git_status_emits_completed_tool_event` | delete: FILE-E-025 (full-auto on all platforms. FILE-E-026 exercises sandboxed cancellation in the TUI on Unix only. On Windows, `git_status_on_windows_runs_only_for_an_accepted_repository` checks the sandbox at the runtime layer.) |
+| `grep_emits_completed_tool_event_with_matches` | delete: FILE-E-020 (search results. Protocols owns the requested read action and target.) |
 | `suggest_bash_is_denied_or_fails_closed_without_a_sandbox` | other: permissions and safety |
 | `full_auto_bash_tool_events_include_shell_task_lifecycle` | delete: X |
 | `pre_tool_hook_cannot_modify_approval_relevant_target_after_authority` | other: extensions |

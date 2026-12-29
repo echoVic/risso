@@ -745,6 +745,34 @@ fn update_plan_accepts_null_explanation() {
 }
 
 #[test]
+fn validation_errors_teach_allowed_and_required_properties() {
+    let registry = default_tool_registry();
+
+    let unexpected = validate_tool_request(
+        registry,
+        &request(
+            ToolName::UpdatePlan,
+            r#"{"plan":[{"status":"completed","step":"a","extra":true}]}"#,
+        ),
+    )
+    .expect_err("unexpected property must be rejected");
+    assert!(
+        unexpected.contains(r#"unexpected property "extra" (allowed: "status", "step")"#),
+        "error should list allowed properties: {unexpected}"
+    );
+
+    let missing = validate_tool_request(
+        registry,
+        &request(ToolName::UpdatePlan, r#"{"plan":[{"step":"a"}]}"#),
+    )
+    .expect_err("missing status must be rejected");
+    assert!(
+        missing.contains(r#"missing required property "status" (required: "status", "step")"#),
+        "error should list required properties: {missing}"
+    );
+}
+
+#[test]
 fn optional_nulls_are_omitted_only_for_builtin_arguments_that_reject_null() {
     let mut registry = tool_registry_for_session(
         None,
@@ -1139,6 +1167,31 @@ fn workflow_task_list_tools_have_autoedit_safe_action_kinds() {
             .expect("workflow_list_tasks tool")
             .action_kind(),
         ActionKind::Read
+    );
+}
+
+#[test]
+fn package3_task_tools_are_model_visible_with_safe_action_kinds() {
+    let registry = default_tool_registry();
+
+    let task_list = registry.get("task_list").expect("task_list tool");
+    assert_eq!(task_list.action_kind(), ActionKind::Read);
+    assert!(task_list.spec().exposure.is_model_visible());
+    assert!(task_list.is_concurrent_safe(&request(ToolName::TaskList, "{}")));
+
+    let task_stop = registry.get("task_stop").expect("task_stop tool");
+    assert_eq!(task_stop.action_kind(), ActionKind::Write);
+    assert!(task_stop.spec().exposure.is_model_visible());
+    assert!(!task_stop.is_concurrent_safe(&request(ToolName::TaskStop, r#"{"task_id":"task-1"}"#)));
+    assert!(
+        task_stop
+            .spec()
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties")
+            .contains_key("shell_id"),
+        "task_stop should accept package 3's deprecated shell_id alias"
     );
 }
 

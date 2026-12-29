@@ -206,4 +206,27 @@ mod tests {
         std::fs::write(cwd.join(".git"), "gitdir: nowhere\n").unwrap();
         assert!(detect_git_work_tree(&cwd, None, Some(root.path())));
     }
+
+    #[test]
+    fn git_work_tree_decision_is_memoized_by_canonical_cwd() {
+        let non_repo = tempfile::tempdir().unwrap();
+        assert!(
+            non_repo
+                .path()
+                .ancestors()
+                .all(|dir| !dir.join(".git").exists())
+        );
+        assert!(!is_git_work_tree(non_repo.path()));
+        std::fs::create_dir(non_repo.path().join(".git")).unwrap();
+        std::fs::write(non_repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!is_git_work_tree(&non_repo.path().join(".")));
+
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(is_git_work_tree(repo.path()));
+        std::fs::remove_file(repo.path().join(".git/HEAD")).unwrap();
+        std::fs::remove_dir(repo.path().join(".git")).unwrap();
+        assert!(is_git_work_tree(&repo.path().join(".")));
+    }
 }
