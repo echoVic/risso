@@ -306,13 +306,14 @@ fn walk_listing(
         rules.truncate(depth);
         rules.push(ignores.directory(&directory, &handle, &reads));
         reads.check()?;
-        let Ok(names) = handle.read_names() else {
+        let Ok(entries) = handle.read_entries() else {
             continue;
         };
-        for name in names {
+        for entry in entries {
             if should_cancel() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
+            let name = entry.name;
             if is_git_directory(&name) {
                 continue;
             }
@@ -321,8 +322,7 @@ fn walk_listing(
             let Some(is_directory) = listing_entry(&resolved.root, &path) else {
                 continue;
             };
-            let hidden = name.as_encoded_bytes().starts_with(b".")
-                && !named_hidden.iter().any(|part| part.is_match(&name));
+            let hidden = entry.hidden && !named_hidden.iter().any(|part| part.is_match(&name));
             if ignores.entry_ignored(&directory.join(name), is_directory, hidden, &rules) {
                 continue;
             }
@@ -431,6 +431,37 @@ mod tests {
                 listing(root, &serde_json::json!({"pattern": pattern})),
                 expected,
                 "{pattern}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn glob_filters_the_windows_hidden_attribute_unless_reincluded() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        let workspace = tempdir().unwrap();
+        let root = workspace.path();
+        for name in ["sample-hidden.txt", "sample-keep.txt"] {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .attributes(FILE_ATTRIBUTE_HIDDEN)
+                .open(root.join(name))
+                .unwrap();
+        }
+        fs::write(root.join("sample-show.txt"), "").unwrap();
+        fs::write(root.join(".ignore"), "!sample-keep.txt\n").unwrap();
+
+        for args in [
+            serde_json::json!({"pattern": "*.txt"}),
+            serde_json::json!({"mode": "fuzzy", "query": "sample"}),
+        ] {
+            assert_eq!(
+                listing(root, &args),
+                "sample-keep.txt\nsample-show.txt",
+                "{args}"
             );
         }
     }
