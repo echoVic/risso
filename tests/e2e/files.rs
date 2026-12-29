@@ -143,12 +143,15 @@ fn file_e_002_reads_and_listings_stay_inside_the_workspace() {
         ]
     };
     let mut refused = Vec::new();
-    for (id, dir) in [
+    let outside_dirs = [
         ("parent", "../outside"),
         ("absolute", outside.to_str().unwrap()),
         ("link", "out-dir"),
-    ] {
+    ];
+    for (id, dir) in outside_dirs {
         refused.extend(reads(id, &format!("{dir}/secret.pdf")));
+    }
+    for (id, dir) in outside_dirs.into_iter().chain([("bare-parent", "..")]) {
         let search = json!({"path": dir, "pattern": "needle"}).to_string();
         refused.push((format!("{id}-grep-dir"), "grep", search));
         // list_files shares glob's argument schema, including the required pattern.
@@ -165,6 +168,7 @@ fn file_e_002_reads_and_listings_stay_inside_the_workspace() {
         calls(&[
             ("glob", "glob", r#"{"path":".","pattern":"**/*"}"#),
             ("list", "list_files", r#"{"path":".","pattern":"*"}"#),
+            ("grep", "grep", r#"{"path":".","pattern":"needle"}"#),
         ]),
         as_calls(&inside),
         answer("done"),
@@ -174,8 +178,11 @@ fn file_e_002_reads_and_listings_stay_inside_the_workspace() {
         .env(orca_tools::TEST_DEEPSEEK_WEB_ORIGIN, deepseek.url())
         .prompt("Read, search and list the linked files.")
         .run();
+    assert!(
+        !run.stdout.contains(SECRET) && !run.stderr.contains(SECRET),
+        "outside file content reached stdout or stderr"
+    );
     run.expect(0, "success");
-    assert!(!run.stdout.contains(SECRET) && !run.stderr.contains(SECRET));
     let requests = model.finish();
     assert!(deepseek.finish().is_empty());
     for request in &requests {
@@ -192,12 +199,22 @@ fn file_e_002_reads_and_listings_stay_inside_the_workspace() {
             "{id} {args}: {result}"
         );
     }
-    for id in ["glob", "list"] {
+    for id in ["glob", "list", "grep"] {
         let listing = tool_result(&requests[2], id);
-        assert!(
-            !listing.starts_with("ERROR:") && listing.lines().any(|line| line == "inside.pdf"),
-            "{id}: {listing}"
-        );
+        assert!(!listing.starts_with("ERROR:"), "{id}: {listing}");
+        if id == "grep" {
+            for prefix in ["inside.pdf:", "hard.pdf:"] {
+                assert!(
+                    listing.lines().any(|line| line.starts_with(prefix)),
+                    "grep missed {prefix} in {listing}"
+                );
+            }
+        } else {
+            assert!(
+                listing.lines().any(|line| line == "inside.pdf"),
+                "{id}: {listing}"
+            );
+        }
         for hidden in ["out-dir", "out.pdf", "secret.pdf"] {
             assert!(!listing.contains(hidden), "{id}: {listing}");
         }
@@ -287,6 +304,12 @@ fn file_e_004_failed_edits_explain_each_reason_and_the_task_continues() {
         missing.contains("missing.txt") && missing.contains(&reason.to_string()),
         "{missing}"
     );
+    let mut names: Vec<_> = fs::read_dir(env.workspace())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["README.md", "absent.txt", "empty.txt", "twice.txt"]);
 }
 
 #[test]
@@ -315,10 +338,14 @@ fn file_e_005_crlf_majority_controls_line_endings_on_edit_and_write() {
         ],
     );
 
-    for (request, id) in [(&requests[2], "lf-input"), (&requests[3], "crlf-input")] {
-        let result = tool_result(request, id);
-        assert!(result.starts_with("wrote "), "{id}: {result}");
-    }
+    assert_eq!(
+        tool_result(&requests[2], "lf-input"),
+        "wrote 15 bytes to mostly.txt"
+    );
+    assert_eq!(
+        tool_result(&requests[3], "crlf-input"),
+        "wrote 17 bytes to crlf.txt"
+    );
     assert_eq!(tool_result(&requests[4], "single"), "edited lf.txt");
     assert_eq!(env.read("mostly.txt"), "next\r\nversion\r\n");
     assert_eq!(env.read("crlf.txt"), crlf);
