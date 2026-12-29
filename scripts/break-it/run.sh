@@ -83,6 +83,14 @@ if $restore_only; then
     exit 0
 fi
 
+wait_for_group() {
+    local pid=$1 deadline=$((SECONDS + $2))
+    while kill -0 -- "-$pid" 2>/dev/null; do
+        (( SECONDS < deadline )) || return 1
+        sleep 0.05
+    done
+}
+
 suite_pid=
 terminate() {
     trap '' INT TERM HUP
@@ -92,17 +100,17 @@ terminate() {
         pid=$(jobs -p)
     fi
     if [[ -n $pid ]]; then
-        # Signal the suite's whole process group. The leader can exit before
-        # its children, so give the group time to finish before restoring.
+        # Nextest stops tests in their own process groups. Give it longer
+        # than its default 10-second grace period to finish that work.
         kill -s "$signal" -- "-$pid" 2>/dev/null || true
-        local deadline=$((SECONDS + 5))
-        while kill -0 -- "-$pid" 2>/dev/null; do
-            if (( SECONDS >= deadline )); then
-                kill -KILL -- "-$pid" 2>/dev/null || true
-                break
+        if ! wait_for_group "$pid" 15; then
+            kill -KILL -- "-$pid" 2>/dev/null || true
+            if ! wait_for_group "$pid" 2; then
+                trap - EXIT
+                echo "break-it: suite group $pid still active after SIGKILL, keeping lock for --restore" >&2
+                exit "$status"
             fi
-            sleep 0.05
-        done
+        fi
         wait "$pid" 2>/dev/null || true
     fi
     exit "$status"
