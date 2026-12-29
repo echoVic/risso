@@ -61,7 +61,7 @@ pub fn open_workspace_file(root: &Path, path: &Path) -> io::Result<File> {
         .ok_or_else(not_regular)?;
     let changed = |error: io::Error| changed_path(path, error);
     let directory = open_below(open_root(root)?, root, parent).map_err(changed)?;
-    let file_type = path.symlink_metadata().map_err(changed)?.file_type();
+    let file_type = path.symlink_metadata()?.file_type();
     if file_type.is_symlink() {
         return Err(changed(io::ErrorKind::PermissionDenied.into()));
     }
@@ -171,6 +171,27 @@ pub(crate) fn listing_entry(root: &Path, path: &Path) -> Option<bool> {
         parent.entry_is_directory(canonical.file_name()?).ok()?
     };
     (canonical_read_path(root, path).ok()? == canonical).then_some(is_directory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_workspace_file;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn missing_workspace_file_reports_not_found() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let path = root.join("missing.txt");
+
+        let error = open_workspace_file(&root, &path).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+        assert!(
+            !error.to_string().contains("path changed while it was opened"),
+            "missing file was reported as a race: {error}"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

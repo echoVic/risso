@@ -6,6 +6,7 @@
 
 ## Fixes
 
+- `read_file` now reports a missing file with the standard not-found reason. Before, it described the path as changed while it was being opened.
 - Given an absolute path inside the workspace, `grep` now reports paths relative to the workspace, as it does for relative paths. Before, it reported absolute paths.
 - The `grep` tool's description told the model that `head_limit: 0` returns every match. It returns the default page of 250, and any value is capped at 1000; the description now says so.
 - The `task_read_output` description used to say reads never move a shared cursor. It now explains that omitting the cursor resumes at the command's own read position, advanced by `bash`, `task_send_input` and reads without a cursor. An explicit cursor moves nothing. Cursors count bytes for commands and characters for other tasks, which start at 0 when the cursor is omitted.
