@@ -1,12 +1,10 @@
 //! Block 2, file tools: `docs/testing/cases/02-files.md`.
 
-use std::fs;
-
 use serde_json::json;
 
 use crate::inspect::messages;
 use crate::risso::TestEnv;
-use crate::scripted_model::{ScriptedModel, answer, calls};
+use crate::scripted_model::{ScriptedModel, answer};
 
 /// What the tool sent back to the model for call `id`, in the request after
 /// the call.
@@ -21,7 +19,9 @@ fn tool_result(request: &crate::scripted_model::Request, id: &str) -> String {
 #[cfg(unix)]
 #[test]
 fn file_e_001_write_file_does_not_follow_a_link_out_of_the_workspace() {
-    use std::os::unix::fs::symlink;
+    use std::fs;
+
+    use crate::scripted_model::calls;
 
     let env = TestEnv::new();
     // A folder next to the workspace, which links reach as `../outside`.
@@ -29,17 +29,16 @@ fn file_e_001_write_file_does_not_follow_a_link_out_of_the_workspace() {
     fs::create_dir(&outside).unwrap();
     let victim = outside.join("victim.txt");
     fs::write(&victim, "keep").unwrap();
-    let workspace = env.workspace();
     // Links a cloned repository can bring: to a file outside, to a file
     // outside that does not exist yet, to a folder outside, and to a folder
     // outside that does not exist yet.
-    symlink("../outside/victim.txt", workspace.join("link.txt")).unwrap();
-    symlink(outside.join("planted.txt"), workspace.join("dangling.txt")).unwrap();
-    symlink(&outside, workspace.join("linked")).unwrap();
-    symlink("../outside/missing", workspace.join("dangling-folder")).unwrap();
+    env.link("../outside/victim.txt", "link.txt");
+    env.link(outside.join("planted.txt"), "dangling.txt");
+    env.link(&outside, "linked");
+    env.link("../outside/missing", "dangling-folder");
     // A link that stays inside the workspace.
     env.write("real.txt", "before");
-    symlink("real.txt", workspace.join("alias.txt")).unwrap();
+    env.link("real.txt", "alias.txt");
 
     let writes = [
         ("link.txt", "overwritten"),
@@ -111,7 +110,7 @@ fn file_e_028_write_tools_keep_repository_and_agent_settings_read_only() {
         env.write(file, "original\n");
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(".git/config", env.workspace().join("link.txt")).unwrap();
+    env.link(".git/config", "link.txt");
     let mut refused: Vec<(String, &str, String)> = protected
         .iter()
         .enumerate()

@@ -587,13 +587,36 @@ fn harness_runs_ignore_the_callers_risso_environment() {
     assert_eq!(command.get_current_dir(), Some(env.workspace().as_path()));
 }
 
-/// Whether a variable could steer a run away from what its test scripted:
-/// Risso's and Orca's settings, DeepSeek's, the web search key and proxies.
+// Keep this list independent of the product's Git guard. The first group is
+// from git rev-parse --local-env-vars, the last three locate ignore rules.
+const GIT_VARIABLES: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "XDG_CONFIG_HOME",
+];
+
+/// Whether a variable could steer a run away from what its test scripted.
 fn steers_a_run(name: impl AsRef<OsStr>) -> bool {
     let name = name.as_ref().to_string_lossy().to_ascii_uppercase();
     ["RISSO_", "ORCA_", "DEEPSEEK_"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+        || GIT_VARIABLES.contains(&name.as_str())
         || [
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -615,7 +638,7 @@ fn env_key(name: impl AsRef<OsStr>) -> String {
 }
 
 #[test]
-fn harness_scrub_covers_each_prefix_proxy_and_the_search_key_in_any_case() {
+fn harness_scrub_covers_prefixes_proxies_search_and_git_in_any_case() {
     // A fixed list: `harness_runs_ignore_the_callers_risso_environment` checks
     // only the variables this process happens to have, and CI sets none.
     for name in [
@@ -635,7 +658,13 @@ fn harness_scrub_covers_each_prefix_proxy_and_the_search_key_in_any_case() {
         "no_proxy",
         "BRAVE_SEARCH_API_KEY",
         "brave_search_api_key",
-    ] {
+        "Git_Work_Tree",
+        "git_config_global",
+        "xdg_config_home",
+    ]
+    .into_iter()
+    .chain(GIT_VARIABLES.iter().copied())
+    {
         assert!(
             is_scrubbed(OsStr::new(name)),
             "the caller's {name} would reach a run"
@@ -646,6 +675,36 @@ fn harness_scrub_covers_each_prefix_proxy_and_the_search_key_in_any_case() {
             !is_scrubbed(OsStr::new(name)),
             "the scrub must leave {name} alone"
         );
+    }
+}
+
+#[test]
+fn harness_scrub_removes_only_the_matching_injected_variables() {
+    let env = TestEnv::new();
+    let names = [
+        "risso_model",
+        "PATH",
+        "Orca_Home",
+        "DEEPSEEK_API_KEY",
+        "https_proxy",
+        "SystemRoot",
+        "BRAVE_SEARCH_API_KEY",
+        "Git_Index_File",
+        "XDG_CONFIG_HOME",
+    ];
+    let variables = names.map(|name| (OsString::from(name), OsString::from("caller")));
+    let command = env.workspace_command("git", variables);
+    let changes: HashMap<_, _> = command
+        .get_envs()
+        .map(|(name, value)| (env_key(name), value))
+        .collect();
+    for name in names {
+        let key = env_key(name);
+        if matches!(name, "PATH" | "SystemRoot") {
+            assert!(!changes.contains_key(&key), "must inherit {name}");
+        } else {
+            assert_eq!(changes.get(&key), Some(&None), "must remove {name}");
+        }
     }
 }
 

@@ -5,7 +5,7 @@
 //! A [`TestEnv`] is one test's own folder with a Risso home, an account home
 //! and a workspace named `work space`, as people's folders have spaces.
 //! [`TestEnv::command`] starts the binary there without the caller's Risso,
-//! Orca, DeepSeek and proxy settings, so a developer's shell cannot steer a
+//! Orca, DeepSeek, Git and proxy settings, so a developer's shell cannot steer a
 //! run. [`Exec`] runs `risso exec` against a [`ScriptedModel`] and returns
 //! what a client of it sees: the exit code, stdout, stderr and the JSONL
 //! events.
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 
+use orca_tools::git_guard::GIT_REPOSITORY_ENV;
 use orca_tools::{TEST_BRAVE_ORIGIN, TEST_EXA_ORIGIN};
 
 use crate::scripted_model::ScriptedModel;
@@ -127,6 +128,11 @@ impl TestEnv {
 
     /// Writes a file of the workspace, creating its folders.
     pub fn write(&self, relative: &str, contents: &str) {
+        self.write_bytes(relative, contents.as_bytes());
+    }
+
+    /// Writes exact bytes, including invalid UTF-8 and NULs.
+    pub fn write_bytes(&self, relative: &str, contents: &[u8]) {
         let path = self.workspace().join(relative);
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)
@@ -134,6 +140,126 @@ impl TestEnv {
         }
         fs::write(&path, contents)
             .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+    }
+
+    /// A symlink in the workspace. Keep the target as given, including
+    /// relative paths (from the link's parent) and dangling links.
+    #[cfg(unix)]
+    pub fn link(&self, target: impl AsRef<Path>, relative: &str) {
+        std::os::unix::fs::symlink(target, self.workspace().join(relative))
+            .unwrap_or_else(|error| panic!("symlink {relative}: {error}"));
+    }
+
+    /// Use a junction for an existing folder. A file link is a real symlink,
+    /// which requires Developer Mode or the create-symbolic-links privilege.
+    #[cfg(windows)]
+    pub fn link(&self, target: impl AsRef<Path>, relative: &str) {
+        let link = self.workspace().join(relative);
+        let resolved = link.parent().unwrap().join(&target);
+        if resolved.is_dir() {
+            let output = Command::new("cmd.exe")
+                .args(["/D", "/S", "/C", "mklink", "/J"])
+                .arg(link)
+                .arg(resolved)
+                .output()
+                .expect("invoke mklink /J");
+            assert!(
+                output.status.success(),
+                "junction {relative}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+                .unwrap_or_else(|error| panic!("file symlink {relative}: {error}"));
+        }
+    }
+
+    /// Both names are relative to the workspace.
+    pub fn hard_link(&self, original: &str, relative: &str) {
+        fs::hard_link(
+            self.workspace().join(original),
+            self.workspace().join(relative),
+        )
+        .unwrap_or_else(|error| panic!("hard link {relative} to {original}: {error}"));
+    }
+
+    /// Keep the guard alive through the run. Restore the original permissions
+    /// before the temporary workspace is removed, including on a test panic.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn read_only_dir(&self, relative: &str) -> impl Drop + '_ {
+        struct Restore {
+            folder: fs::File,
+            original: fs::Permissions,
+        }
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.folder
+                    .set_permissions(self.original.clone())
+                    .expect("restore folder permissions");
+            }
+        }
+
+        let path = self.workspace().join(relative);
+        fs::create_dir_all(&path).expect("create read-only fixture folder");
+        let folder = fs::File::open(path).expect("open fixture folder");
+        let original = folder.metadata().unwrap().permissions();
+        let mut permissions = original.clone();
+        permissions.set_readonly(true);
+        folder
+            .set_permissions(permissions)
+            .expect("make folder read-only");
+        Restore { folder, original }
+    }
+
+    /// Initialize the workspace and commit its files, including any supplied
+    /// ignore rules. Tests can run from a subdirectory of this repository.
+    pub fn git_repo(&self, gitignore: Option<&str>, ignore: Option<&str>) {
+        self.git(&["init", "-q"]);
+        self.git(&["config", "--local", "user.name", "Fixture"]);
+        self.git(&["config", "--local", "user.email", "fixture@example.org"]);
+        // FILE-E-025 cuts status output through UTF-8 names, so keep the
+        // actual bytes in the output instead of Git's octal escapes.
+        self.git(&["config", "--local", "core.quotePath", "false"]);
+        if let Some(rules) = gitignore {
+            self.write(".gitignore", rules);
+        }
+        if let Some(rules) = ignore {
+            self.write(".ignore", rules);
+        }
+        self.git_commit("initial");
+    }
+
+    /// Commit all changes, including new files and deletions.
+    pub fn git_commit(&self, message: &str) {
+        self.git(&["add", "--", ":/"]);
+        self.git(&["commit", "-qm", message]);
+    }
+
+    /// Run Git in the same isolated workspace as Risso.
+    pub fn git(&self, args: &[&str]) -> String {
+        let mut command = self.workspace_command("git", std::env::vars_os());
+        command.args(args).env("GIT_CONFIG_NOSYSTEM", "1");
+        // These override the local identity or install the caller's hooks.
+        for name in [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_TEMPLATE_DIR",
+        ] {
+            command.env_remove(name);
+        }
+        let description = format!("git {args:?}");
+        let finished = run_to_end(command, &description, None, RUN_LIMIT, None);
+        assert_eq!(
+            finished.code,
+            Some(0),
+            "{description} failed: {}",
+            String::from_utf8_lossy(&finished.stderr)
+        );
+        String::from_utf8(finished.stdout).expect("UTF-8 Git output")
     }
 
     /// Reads a file of the workspace.
@@ -169,39 +295,47 @@ impl TestEnv {
         );
     }
 
-    /// The binary, to start in the workspace with this test's home and
-    /// account. The caller's environment is kept, which Windows processes
-    /// need (`SystemRoot` and friends), except for every variable that could
-    /// steer a run: Risso's, Orca's and DeepSeek's, proxies and the web
-    /// search key.
-    pub fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    /// Keep the caller's platform environment (SystemRoot and friends) and
+    /// remove settings that could steer Risso or Git outside the fixture.
+    pub(crate) fn workspace_command(
+        &self,
+        program: &str,
+        variables: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Command {
+        let mut command = Command::new(program);
         // `CARGO_MANIFEST_DIR`, which cargo sets for the tests, passes through
         // on purpose. The binary built for the tests has the `test-utils`
         // features, and the variable switches its test-home fallbacks on:
         // user-level skills then come from a fresh temporary folder. Without
         // it Windows would read the real profile, since `dirs::home_dir()`
         // ignores `HOME` and `USERPROFILE` there.
-        for (name, _) in std::env::vars_os() {
+        for (name, _) in variables {
             if is_scrubbed(&name) {
                 command.env_remove(name);
             }
         }
+        command
+            .env("HOME", self.account())
+            .current_dir(self.workspace());
+        if cfg!(windows) {
+            command.env("USERPROFILE", self.account());
+        }
+        command
+    }
+
+    /// The binary, to start in the workspace with this test's home and account.
+    pub fn command(&self) -> Command {
+        let mut command = self.workspace_command(env!("CARGO_BIN_EXE_risso"), std::env::vars_os());
         // Set after the removals: on Windows, `no_proxy` and `NO_PROXY` are
         // one variable.
         command
             .env("RISSO_HOME", self.home())
             .env("ORCA_HOME", self.home())
-            .env("HOME", self.account())
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("RISSO_API_KEY", TEST_KEY)
             .env("RISSO_PRICING_URL", "off")
             .env(TEST_BRAVE_ORIGIN, self.search_refuser.url())
-            .env(TEST_EXA_ORIGIN, self.search_refuser.url())
-            .current_dir(self.workspace());
-        if cfg!(windows) {
-            command.env("USERPROFILE", self.account());
-        }
+            .env(TEST_EXA_ORIGIN, self.search_refuser.url());
         command
     }
 
@@ -231,6 +365,11 @@ pub(crate) fn is_scrubbed(name: &OsStr) -> bool {
         .any(|prefix| name.starts_with(prefix))
         || PROXY_VARIABLES.contains(&name.as_str())
         || name == WEB_SEARCH_KEY
+        || GIT_REPOSITORY_ENV.contains(&name.as_str())
+        || matches!(
+            name.as_str(),
+            "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "XDG_CONFIG_HOME"
+        )
 }
 
 /// One `risso exec` run, set up before it starts:

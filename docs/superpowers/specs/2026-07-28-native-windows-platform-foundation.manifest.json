@@ -1037,10 +1037,10 @@
       "windows-test-portability"
     ],
     [
-      "e2e-files-unix-links",
-      "tests/e2e/files.rs",
+      "risso-file-fixture-unix-link",
+      "tests/support/risso.rs",
       "unix_std_api",
-      2,
+      1,
       "windows-test-portability"
     ],
     [
