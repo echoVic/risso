@@ -302,13 +302,12 @@ This separation is critical for safety and enables features like:
 
 ### Automatic Retries
 
-Risso automatically retries certain failures:
+For each model request, the HTTP client, response recovery and runtime share a budget of five HTTP sends (including the first) and 120 seconds of retry waits. The HTTP client can retry up to three times per call. The task deadline can stop retries earlier.
 
-| Error Type | Retry Behavior | Max Retries |
+| Error Type | Retry Behavior | Retry Limit |
 |------------|---------------|-------------|
-| API rate limit | Exponential backoff | 3 |
-| API timeout | Linear backoff | 2 |
-| Transient network error | Immediate retry | 2 |
+| API rate limit (429) or server error (5xx) | Honor a valid `Retry-After` header, otherwise use exponential backoff with jitter | Shared budget |
+| API timeout or transient connection error | Exponential backoff with jitter | Shared budget |
 | Command reaches its execution deadline | Stop the command and report the timeout | 0 |
 | File read or write error | Return the error to the model | 0 |
 

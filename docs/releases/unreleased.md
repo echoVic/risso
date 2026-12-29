@@ -2,7 +2,7 @@
 
 ## Changes
 
-- **`glob` skips what `grep` skips.** It no longer lists `.git` or files your ignore rules exclude, and it lists hidden files and folders only when the pattern names them, such as `.github/**` or `**/.env`, or a `!` rule re-includes them. On Windows, the same rule applies to files and folders with the hidden attribute. Before, a pattern such as `**/*` listed Git's objects and ignored build output, which filled the output limit before the files you were looking for. `*` still matches across folders.
+- **`glob` skips what `grep` skips.** It no longer lists `.git` or files your ignore rules exclude, and it lists hidden files and folders only when the pattern names them, such as `.github/**` or `**/.env`, or a `!` rule re-includes them. On Windows, files and folders with the hidden attribute count as hidden too; a `!` rule re-includes them. Before, a pattern such as `**/*` listed Git's objects and ignored build output, which filled the output limit before the files you were looking for. `*` still matches across folders.
 
 ## Fixes
 
