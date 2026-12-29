@@ -188,7 +188,9 @@ mod tests {
 
         assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
         assert!(
-            !error.to_string().contains("path changed while it was opened"),
+            !error
+                .to_string()
+                .contains("path changed while it was opened"),
             "missing file was reported as a race: {error}"
         );
     }
