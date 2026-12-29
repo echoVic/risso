@@ -1023,6 +1023,20 @@
       "windows-test-portability"
     ],
     [
+      "e2e-files-fake-git-mode",
+      "tests/e2e/files.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "e2e-files-git-process-exit-check",
+      "tests/e2e/files.rs",
+      "unix_libc_process",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "interface-files-unreadable-mode",
       "tests/interface/files.rs",
       "unix_std_api",

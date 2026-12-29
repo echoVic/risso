@@ -1166,6 +1166,204 @@ fn file_e_024_grep_honors_ignore_rules_and_git_boundaries_from_a_subfolder_too()
 }
 
 #[test]
+fn file_e_025_git_status_reports_changes_counts_omitted_bytes_and_reports_a_clean_tree() {
+    let env = TestEnv::new();
+    env.git_repo(None, None);
+    env.git(&["config", "--local", "core.quotePath", "false"]);
+    env.git(&["config", "--local", "core.autocrlf", "false"]);
+    let status = || {
+        let requests = run(
+            &env,
+            [call("status", "git_status", json!({})), answer("done")],
+        );
+        tool_result(&requests[1], "status").to_owned()
+    };
+
+    env.write("README.md", "edited\n");
+    env.write("new.txt", "new\n");
+    assert_eq!(status(), " M README.md\n?? new.txt\n");
+
+    // Each added status line takes 32 bytes. Both cuts land inside Chinese
+    // characters before rounding to UTF-8 boundaries.
+    for i in 0..400 {
+        env.write(&format!("中文文件名测试{i:03}.txt"), "new\n");
+    }
+    let full = env.git(&["status", "--short"]);
+    assert!(full.len() > 8192 && full.contains("中文文件名测试"));
+    let long = status();
+    env.git_commit("all changes");
+    assert_eq!(status(), "(no changes)");
+
+    let page = long.strip_suffix("\n[output truncated]").unwrap_or(&long);
+    let (head, rest) = page.split_once("\n[").expect("omission after the head");
+    let (notice, tail) = rest.split_once("]\n").expect("tail after the omission");
+    assert!(head.contains("中文") && full.starts_with(head));
+    assert!(tail.contains("中文") && full.ends_with(tail));
+    let (bytes, _) = notice
+        .split_once(" bytes of output omitted")
+        .expect("omitted byte count");
+    assert_eq!(
+        bytes.parse::<usize>().unwrap(),
+        full.len() - head.len() - tail.len(),
+        "{notice}, original {} bytes, head {}, tail {}",
+        full.len(),
+        head.len(),
+        tail.len()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_e_026_escape_interrupts_git_status_stops_git_and_allows_another_message() {
+    // The sandbox session and the direct host process have different waiters.
+    interrupt_git_status("auto-edit");
+    interrupt_git_status("full-auto");
+}
+
+#[cfg(unix)]
+fn interrupt_git_status(mode: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::pty::Tui;
+
+    let env = TestEnv::new();
+    env.git_repo(None, None);
+    env.write_user_config(&format!("mode = \"{mode}\"\nauto_memory = false\n"));
+
+    // Hold the pipe open without writing. Even on panic, dropping the last
+    // writer releases a surviving fake git from its read.
+    let pipe = env.workspace().join("git.wait");
+    let created = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(created.success());
+    let _hold = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe)
+        .unwrap();
+    let git = env.root().join("git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+case " $* " in
+    *" status --short "*) ;;
+    *) PATH=${PATH#*:} exec git "$@" ;;
+esac
+exec < git.wait
+echo "$$" > git.pid
+read -r line
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(git, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(env.root()).chain(std::env::split_paths(&path)))
+            .unwrap();
+    let model = ScriptedModel::start([
+        call("status", "git_status", json!({})),
+        answer("next-answer"),
+    ]);
+    let mut command = env.command();
+    command.arg("--base-url").arg(model.url()).env("PATH", path);
+    let mut tui = Tui::spawn(command);
+    tui.accept_workspace_review();
+    tui.type_line("Check the repository.");
+    tui.wait_until("the fake git status to publish its PID", |_| {
+        fs::read_to_string(env.workspace().join("git.pid")).is_ok_and(|s| s.ends_with('\n'))
+    });
+    let pid = env.read("git.pid").trim().parse::<libc::pid_t>().unwrap();
+    assert!(pid > 0);
+    // SAFETY: signal zero probes the PID without sending a signal.
+    let probe = || unsafe { libc::kill(pid, 0) };
+    assert_eq!(probe(), 0, "git ({pid}) exited before Esc");
+    tui.press_escape();
+    tui.wait_until(
+        &format!("the interrupted git status row in {mode}"),
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.contains("git status") && line.contains("· interrupted"))
+        },
+    );
+    tui.wait_until(&format!("git ({pid}) to be reaped"), |_| {
+        probe() == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    });
+    tui.type_line("Continue here.");
+    tui.wait_for("next-answer");
+    tui.exit();
+    let requests = model.finish();
+    assert!(
+        messages(&requests[1])
+            .iter()
+            .any(|message| { message["role"] == "user" && message["content"] == "Continue here." })
+    );
+}
+
+#[test]
+fn file_e_027_configured_byte_limit_applies_to_read_grep_glob_and_git_status() {
+    const LIMIT: usize = 2000;
+    let env = TestEnv::new();
+    env.write_user_config("[tools]\noutput_truncation = { mode = \"bytes\", limit = 2000 }\n");
+    let exact = format!("head{}tail", "中".repeat(664));
+    let over = format!("{exact}!");
+    assert_eq!(exact.len(), LIMIT);
+    assert_eq!(over.len(), LIMIT + 1);
+    env.write("exact.txt", &exact);
+    env.write("over.txt", &over);
+    env.git_repo(None, None);
+    env.git(&["config", "--local", "core.autocrlf", "false"]);
+    for i in 0..400 {
+        env.write(&format!("search-result-{i:03}.txt"), "needle\n");
+    }
+    let model = ScriptedModel::start([
+        read_file("exact", "exact.txt"),
+        read_file("over", "over.txt"),
+        call("grep", "grep", json!({"pattern": "needle"})),
+        call("glob", "glob", json!({"pattern": "search-result-*.txt"})),
+        call("status", "git_status", json!({})),
+        answer("done"),
+    ]);
+    let run = env
+        .exec(&model)
+        .prompt("Read, search and check status.")
+        .run();
+    run.expect(0, "success");
+    let requests = model.finish();
+    assert!(
+        tool_result(&requests[1], "exact") == exact,
+        "2000-byte read changed"
+    );
+    assert_page_cut(&requests[2], &over, LIMIT);
+    assert_eq!(completion(&run, "over")["truncated"], true);
+
+    for (index, id, first) in [
+        (3, "grep", "search-result-000.txt:1:needle"),
+        (4, "glob", "search-result-000.txt"),
+        (5, "status", "?? search-result-000.txt"),
+    ] {
+        let result = tool_result(&requests[index], id);
+        // Git includes its notice in the byte budget. The runtime appends
+        // a separate truncation flag to grep and glob pages.
+        let page = if id == "status" {
+            result
+        } else {
+            result
+                .strip_suffix("\n[output truncated]")
+                .unwrap_or(result)
+        };
+        assert!(page.starts_with(first), "{id}: {page}");
+        assert!(
+            page.len() <= LIMIT,
+            "{id} returned {} bytes with limit {LIMIT}",
+            page.len()
+        );
+    }
+}
+
+#[test]
 fn file_e_028_write_tools_keep_repository_and_agent_settings_read_only() {
     let env = TestEnv::new();
     // What the shell sandbox keeps read-only: repository metadata, including
