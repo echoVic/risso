@@ -908,7 +908,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                     "head_limit": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Maximum number of matches to return. Defaults to 250. Use 0 for unlimited."
+                        "description": "Maximum number of matches to return. Defaults to 250, at most 1000; 0 means the default."
                     },
                     "offset": {
                         "type": "integer",
