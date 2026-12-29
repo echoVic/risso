@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +34,7 @@ enum GlobMode {
 const MAX_FUZZY_VISITS: usize = 10_000;
 const MAX_FUZZY_MATCHES: usize = 200;
 const DEFAULT_GLOB_HEAD_LIMIT: usize = 500;
+const MAX_HIDDEN_NAME_EXPANSIONS: usize = 64;
 
 pub fn execute(request: &ToolRequest, cwd: &Path, max_bytes: usize) -> ToolResult {
     execute_or_cancel(request, cwd, max_bytes, || false)
@@ -240,6 +242,76 @@ fn build_matcher(pattern: &str) -> Result<globset::GlobSet, String> {
         .map_err(|error| format!("invalid glob pattern: {error}"))
 }
 
+// The full pattern has already been validated by globset. Expand only for
+// identifying dot components, since an alternative can contain a separator.
+fn expand_hidden_patterns(pattern: &str) -> Option<Vec<String>> {
+    if !pattern.contains('{') {
+        return None;
+    }
+    let mut current = vec![String::new()];
+    let mut stack = Vec::new();
+    let mut chars = pattern.char_indices().peekable();
+    let mut start = 0;
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' if !std::path::is_separator('\\') => {
+                chars.next();
+                continue;
+            }
+            '[' => {
+                // A leading ']' after the optional negation is a class member.
+                chars.next_if(|(_, c)| matches!(c, '!' | '^'));
+                chars.next();
+                chars.find(|(_, c)| *c == ']');
+                continue;
+            }
+            '{' | '}' => {}
+            ',' if !stack.is_empty() => {}
+            _ => continue,
+        }
+        for prefix in &mut current {
+            prefix.push_str(&pattern[start..index]);
+        }
+        start = index + 1;
+        if ch == '{' {
+            stack.push((current, Vec::new()));
+            current = vec![String::new()];
+            continue;
+        }
+        let (_, alternatives) = stack.last_mut()?;
+        // globset ignores empty alternatives by default.
+        alternatives.extend(current.drain(..).filter(|s| !s.is_empty()));
+        if alternatives.len() > MAX_HIDDEN_NAME_EXPANSIONS {
+            return None;
+        }
+        if ch == ',' {
+            current.push(String::new());
+            continue;
+        }
+        let (prefixes, alternatives) = stack.pop()?;
+        if alternatives.is_empty() {
+            current = prefixes;
+            continue;
+        }
+        if prefixes.len() == 1 && prefixes[0].is_empty() {
+            current = alternatives;
+            continue;
+        }
+        if prefixes.len() * alternatives.len() > MAX_HIDDEN_NAME_EXPANSIONS {
+            return None;
+        }
+        for prefix in prefixes {
+            for suffix in &alternatives {
+                current.push(format!("{prefix}{suffix}"));
+            }
+        }
+    }
+    for prefix in &mut current {
+        prefix.push_str(&pattern[start..]);
+    }
+    Some(current)
+}
+
 fn match_tree(
     cwd: &Path,
     resolved: &ResolvedWorkspacePath,
@@ -249,9 +321,14 @@ fn match_tree(
 ) -> io::Result<Vec<(String, PathBuf)>> {
     // The full glob can match across folders. Only a dot-prefixed component
     // matching the entry's own name opts it into the walk.
-    let named_hidden: Vec<_> = pattern
-        .split(std::path::is_separator)
+    let patterns = expand_hidden_patterns(pattern).unwrap_or_else(|| vec![pattern.to_owned()]);
+    let parts: BTreeSet<_> = patterns
+        .iter()
+        .flat_map(|pattern| pattern.split(std::path::is_separator))
         .filter(|part| part.starts_with('.'))
+        .collect();
+    let named_hidden: Vec<_> = parts
+        .into_iter()
         .filter_map(|part| Glob::new(part).ok())
         .map(|part| part.compile_matcher())
         .collect();
@@ -411,6 +488,48 @@ mod tests {
         ] {
             assert_eq!(listing(root, &args), "(no matches)", "{args}");
         }
+    }
+
+    #[test]
+    fn glob_named_hidden_components_in_brace_alternatives() {
+        let workspace = tempdir().unwrap();
+        let root = workspace.path();
+        fs::create_dir(root.join(".github")).unwrap();
+        fs::write(root.join(".github/ci.yml"), "").unwrap();
+        fs::write(root.join(".github/.secret"), "").unwrap();
+        for pattern in [
+            ".github{/**,/foo}",
+            "{.github,src}/**",
+            "{src,{docs,.git{hub,lab}}}/**",
+            ".git{[h,{]ub,lab}/**",
+        ] {
+            assert_eq!(
+                listing(root, &serde_json::json!({"pattern": pattern})),
+                ".github/ci.yml",
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_limits_hidden_name_expansion_and_falls_back_to_literal_components() {
+        let workspace = tempdir().unwrap();
+        let root = workspace.path();
+        for folder in [".github", "src"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            for name in ["aaaaa", "aaaaaa", "aaaaaaa"] {
+                fs::write(root.join(folder).join(name), "").unwrap();
+            }
+        }
+        let matches = |base: &str, pairs| {
+            let pattern = format!("{base}/{}", "{a,b}".repeat(pairs));
+            listing(root, &serde_json::json!({"pattern": pattern}))
+        };
+        // 64 expansions are allowed. At 128 the full glob still matches,
+        // but only dot components visible without expansion open hidden names.
+        assert_eq!(matches("{.github,src}", 5), ".github/aaaaa\nsrc/aaaaa");
+        assert_eq!(matches("{.github,src}", 6), "src/aaaaaa");
+        assert_eq!(matches(".github", 7), ".github/aaaaaaa");
     }
 
     #[test]
