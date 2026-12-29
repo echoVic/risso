@@ -1131,6 +1131,12 @@ fn harness_git_repo_commits_the_workspace_with_local_identity_and_ignore_rules()
     for entry in config.lines() {
         assert_eq!(entry.split_whitespace().next(), Some("local"));
     }
+    for setting in ["maintenance.auto=false", "gc.auto=0"] {
+        assert!(
+            config.split_whitespace().any(|field| field == setting),
+            "missing local Git setting {setting}"
+        );
+    }
     assert_eq!(env.read(".gitignore"), "sub/ignored\n");
     assert_eq!(env.read(".ignore"), "search-only\n");
     assert_eq!(

@@ -228,6 +228,10 @@ impl TestEnv {
     /// ignore rules. Tests can run from a subdirectory of this repository.
     pub fn git_repo(&self, gitignore: Option<&str>, ignore: Option<&str>) {
         self.git(&["init", "-q"]);
+        // A commit can leave detached maintenance updating .git while a test
+        // snapshots the workspace. Disable it locally for every fixture commit.
+        self.git(&["config", "--local", "maintenance.auto", "false"]);
+        self.git(&["config", "--local", "gc.auto", "0"]);
         self.git(&["config", "--local", "user.name", "Fixture"]);
         self.git(&["config", "--local", "user.email", "fixture@example.org"]);
         if let Some(rules) = gitignore {
