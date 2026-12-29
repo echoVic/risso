@@ -689,7 +689,7 @@ fn file_e_012_numbered_crlf_pages_cover_the_file_and_byte_pages_are_refused() {
 }
 
 #[test]
-fn file_e_013_whole_and_ranged_reads_truncate_above_8192_bytes() {
+fn file_e_013_whole_and_ranged_reads_truncate_above_8192_bytes_even_with_history() {
     const LIMIT: usize = 8192;
     let env = TestEnv::new();
     let exact = format!("head\n{}end", "一行!\n".repeat(1023));

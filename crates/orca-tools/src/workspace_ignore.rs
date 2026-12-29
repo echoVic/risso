@@ -433,3 +433,47 @@ fn read_rules(base: &Path, path: &Path, file: File, reads: &IgnoreReads<'_>) -> 
     }
     builder.build().ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn ignored(root: &Path, name: &str, global: Option<&Path>) -> bool {
+        let reads = IgnoreReads::new(&|| false);
+        let ignores = WorkspaceIgnores::new(root, root, global, &reads);
+        let directory = open_directory(root, root).unwrap();
+        let rules = ignores.directory(root, &directory, &reads);
+        reads.check().unwrap();
+        ignores.entry_ignored(&root.join(name), false, false, &[rules])
+    }
+
+    #[test]
+    fn outside_git_only_ignore_and_rgignore_apply() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let root = workspace.path();
+        fs::write(root.join(".gitignore"), "git.txt\n").unwrap();
+        fs::write(root.join(".ignore"), "skip.txt\n").unwrap();
+        fs::write(root.join(".rgignore"), "rg.txt\n").unwrap();
+
+        assert!(!ignored(root, "git.txt", None));
+        assert!(ignored(root, "skip.txt", None));
+        assert!(ignored(root, "rg.txt", None));
+
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(ignored(root, "git.txt", None));
+    }
+
+    #[test]
+    fn global_excludes_apply_only_inside_git() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let root = fixture.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let global = fixture.path().join("global-excludes");
+        fs::write(&global, "global.txt\n").unwrap();
+
+        assert!(!ignored(&root, "global.txt", Some(&global)));
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(ignored(&root, "global.txt", Some(&global)));
+    }
+}
