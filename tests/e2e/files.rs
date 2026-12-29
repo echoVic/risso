@@ -154,7 +154,6 @@ fn file_e_002_reads_and_listings_stay_inside_the_workspace() {
     for (id, dir) in outside_dirs.into_iter().chain([("bare-parent", "..")]) {
         let search = json!({"path": dir, "pattern": "needle"}).to_string();
         refused.push((format!("{id}-grep-dir"), "grep", search));
-        // list_files shares glob's argument schema, including the required pattern.
         let listing = json!({"path": dir, "pattern": "**/*"}).to_string();
         refused.push((format!("{id}-glob"), "glob", listing.clone()));
         refused.push((format!("{id}-list"), "list_files", listing));

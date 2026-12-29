@@ -78,7 +78,7 @@ fn file_i_009_glob_applies_ignores_and_matches_only_named_or_reincluded_hidden_e
         ".github/ci.yml",
         ".keep.toml",
         ".git/private.rs",
-        "src/lib.rs",
+        "src/artifact.rs",
     ] {
         env.write(path, "");
     }
@@ -91,22 +91,28 @@ fn file_i_009_glob_applies_ignores_and_matches_only_named_or_reincluded_hidden_e
             call("env", "glob", json!({"pattern": "**/.env"})),
             call("git", "glob", json!({"pattern": ".git/**"})),
             call(
-                "fuzzy",
+                "ignored",
                 "glob",
                 json!({"mode": "fuzzy", "query": "unique_artifact"}),
+            ),
+            call(
+                "fuzzy",
+                "glob",
+                json!({"mode": "fuzzy", "query": "artifact"}),
             ),
             answer("done"),
         ],
     );
     assert_eq!(
         requests[1].last_tool_content(),
-        Some(".keep.toml\nREADME.md\nsrc\nsrc/lib.rs")
+        Some(".keep.toml\nREADME.md\nsrc\nsrc/artifact.rs")
     );
-    assert_eq!(requests[2].last_tool_content(), Some("src/lib.rs"));
+    assert_eq!(requests[2].last_tool_content(), Some("src/artifact.rs"));
     assert_eq!(requests[3].last_tool_content(), Some(".github/ci.yml"));
     assert_eq!(requests[4].last_tool_content(), Some(".env"));
     assert_eq!(requests[5].last_tool_content(), Some("(no matches)"));
     assert_eq!(requests[6].last_tool_content(), Some("(no matches)"));
+    assert_eq!(requests[7].last_tool_content(), Some("src/artifact.rs"));
 }
 
 #[test]
@@ -116,8 +122,7 @@ fn file_i_010_unadvertised_list_files_lists_one_level_including_hidden_entries()
         env.write(path, "");
     }
     fs::create_dir(env.workspace().join("empty")).unwrap();
-    // The alias uses glob's schema, which requires a pattern.
-    let list = |path: &str| call(path, "list_files", json!({"path": path, "pattern": "*"}));
+    let list = |path: &str| call(path, "list_files", json!({"path": path}));
     let model = ScriptedModel::start([list("dir"), list("empty"), list("missing"), answer("done")]);
     let result = env.exec(&model).prompt("List each folder.").run();
     result.expect(0, "success");
