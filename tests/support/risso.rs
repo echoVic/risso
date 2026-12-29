@@ -150,8 +150,9 @@ impl TestEnv {
             .unwrap_or_else(|error| panic!("symlink {relative}: {error}"));
     }
 
-    /// Use a junction for an existing folder. A file link is a real symlink,
-    /// which requires Developer Mode or the create-symbolic-links privilege.
+    /// Use a junction for an existing folder. A folder target that does not
+    /// exist yet gets a file symlink, just like a file target. File symlinks
+    /// require Developer Mode or the create-symbolic-links privilege.
     #[cfg(windows)]
     pub fn link(&self, target: impl AsRef<Path>, relative: &str) {
         let link = self.workspace().join(relative);
@@ -165,12 +166,18 @@ impl TestEnv {
                 .expect("invoke mklink /J");
             assert!(
                 output.status.success(),
-                "junction {relative}: {}",
+                "mklink /J for {relative} failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
         } else {
-            std::os::windows::fs::symlink_file(target, link)
-                .unwrap_or_else(|error| panic!("file symlink {relative}: {error}"));
+            std::os::windows::fs::symlink_file(target, link).unwrap_or_else(|error| {
+                panic!(
+                    "file symlink {relative}: {error}. Windows requires Developer Mode or the \
+                     create-symbolic-links privilege"
+                )
+            });
         }
     }
 
