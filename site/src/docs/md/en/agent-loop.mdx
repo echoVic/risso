@@ -205,7 +205,7 @@ Each execution produces a **result object** containing:
 apply_patch = true
 ```
 
-The tool takes a single `input` string containing the patch, from `*** Begin Patch` to `*** End Patch`. Risso checks every path and hunk before writing. If any check fails, the workspace stays untouched. If a write fails, Risso stops and reports which operations finished, which failed, and which it skipped. Expand the tool row to see the per-file diffs.
+The tool takes a single `input` string containing the patch, from `*** Begin Patch` to `*** End Patch`. Risso checks every path and hunk before writing. A patch can hold at most 100 operations and 1 MiB; a larger one is refused before anything is written. If any check fails, the workspace stays untouched. If a write fails, Risso stops and reports which operations finished, which failed, and which it skipped. Expand the tool row to see the per-file diffs.
 
 `apply_patch` follows the same approval policy as `edit`. With file history enabled, `/rewind` can restore the files the patch changed.
 
