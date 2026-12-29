@@ -417,7 +417,7 @@ fn assert_patch_refused(env: &TestEnv, input: &str, reason: &str) {
             .unwrap()
             .map(|entry| {
                 let entry = entry.unwrap();
-                assert!(entry.file_type().unwrap().is_file(), "{entry:?}");
+                assert!(entry.file_type().unwrap().is_file(), "{reason}: {entry:?}");
                 (entry.file_name(), fs::read(entry.path()).unwrap())
             })
             .collect::<std::collections::BTreeMap<_, _>>()
@@ -806,7 +806,6 @@ fn file_e_015_failed_reads_report_each_requested_path_and_leave_the_workspace_in
 #[test]
 fn file_e_016_read_follows_a_workspace_recreated_at_the_same_path() {
     use crate::command_tools::result;
-    use crate::risso::platform_command;
 
     let env = TestEnv::new();
     // Literal targets let Risso check both deletions before the command runs.
@@ -814,19 +813,16 @@ fn file_e_016_read_follows_a_workspace_recreated_at_the_same_path() {
         "'{}'",
         env.workspace().display().to_string().replace('\'', "'\\''")
     );
-    let recreate = platform_command(
-        &format!(
-            "rm {path}/README.md && cd .. && rmdir {path} && mkdir {path} && \
+    let recreate = format!(
+        "rm {path}/README.md && cd .. && rmdir {path} && mkdir {path} && \
              printf 'recloned\\n' > {path}/README.md"
-        ),
-        "",
     );
     let model = ScriptedModel::start([
         call("recreate", "bash", json!({"command": recreate})),
         read_file("read", "README.md"),
         answer("done"),
     ]);
-    // TestEnv's --mode full-auto lets the command write the workspace's parent.
+    // TestEnv's default `--mode full-auto` runs commands without the sandbox, which would refuse removing the workspace folder itself.
     let run = env
         .exec(&model)
         .prompt("Recreate the workspace and read its new README.")
