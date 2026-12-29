@@ -961,6 +961,48 @@ fn validator_ignores_unknown_type_names_including_in_type_lists() {
 }
 
 #[test]
+fn validator_type_lists_without_names_leave_the_value_unconstrained() {
+    for types in [json!([]), json!([null, 7, {"type": "string"}])] {
+        let schema = json!({"type": types});
+        assert_eq!(
+            validate_value("$.q", &json!("text"), &schema),
+            Ok(()),
+            "{schema}"
+        );
+    }
+    let mixed = json!({"type": [null, "integer"]});
+    assert_eq!(
+        validate_value("$.q", &json!("text"), &mixed).unwrap_err(),
+        "$.q: expected integer, got string"
+    );
+}
+
+#[test]
+fn validator_checks_structure_under_unknown_types() {
+    let schema = json!({
+        "type": "OBJECT",
+        "required": ["lines"],
+        "additionalProperties": false,
+        "properties": {"lines": {"type": "list", "items": {"type": "string"}}}
+    });
+    validate_value("$", &json!({"lines": ["text"]}), &schema).unwrap();
+    for (value, reason) in [
+        (json!({}), r#"missing required property "lines""#),
+        (
+            json!({"lines": [], "extra": 1}),
+            r#"unexpected property "extra""#,
+        ),
+        (
+            json!({"lines": [1]}),
+            "$.lines[0]: expected string, got number",
+        ),
+    ] {
+        let error = validate_value("$", &value, &schema).unwrap_err();
+        assert!(error.contains(reason), "{value}: {error}");
+    }
+}
+
+#[test]
 fn validator_type_lists_check_the_value_and_its_children() {
     let model = json!({"type": ["string", "null"]});
     validate_value("$.model", &json!("flash"), &model).unwrap();

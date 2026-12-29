@@ -489,9 +489,9 @@ fn validate_value(path: &str, value: &Value, schema: &Value) -> Result<(), Strin
             return Err(format!("{path}: expected {expected}, got {actual}"));
         }
         Some(Value::Array(types)) => {
-            let names = types.iter().filter_map(Value::as_str);
-            if !names.clone().any(matches_type) {
-                let expected = names.collect::<Vec<_>>().join(" or ");
+            let names = types.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            if !names.is_empty() && !names.iter().any(|name| matches_type(name)) {
+                let expected = names.join(" or ");
                 return Err(format!("{path}: expected {expected}, got {actual}"));
             }
         }
