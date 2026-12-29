@@ -14,7 +14,7 @@ use crate::{
 };
 
 #[derive(Deserialize)]
-struct GlobArgs {
+pub(crate) struct GlobArgs {
     pattern: Option<String>,
     query: Option<String>,
     mode: Option<GlobMode>,

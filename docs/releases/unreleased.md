@@ -6,6 +6,7 @@
 
 ## Fixes
 
+- A `list_files` call with only a `path`, as older prompts made it, failed schema validation; it lists the folder again.
 - Stopping a running `git_status` call now marks it as cancelled even when Git exits before the runtime receives the stop request.
 - `git_status` now keeps both ends of long output within the configured byte limit, including the notice that counts the omitted bytes. The cut preserves whole UTF-8 characters.
 - `read_file` now reports a missing file with the standard not-found reason. Before, it described the path as changed while it was being opened.

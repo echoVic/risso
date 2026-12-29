@@ -296,6 +296,22 @@ pub struct ResolvedTool<'a> {
     pub requested_name: ToolName,
 }
 
+impl ResolvedTool<'_> {
+    fn validate_request(&self, request: &ToolRequest) -> Result<(), String> {
+        let schema = &self.spec.input_schema;
+        if self.spec.name == ToolName::Glob && self.requested_name == ToolName::ListFiles {
+            // Validate the object and its properties without glob's top-level
+            // anyOf. The alias also needs glob's nullable field types checked:
+            // unlike glob, its executor only reads the resolved target.
+            let value = parse_arguments(request)?;
+            validate_object("$", &value, schema)?;
+            serde_json::from_value::<glob::GlobArgs>(value).map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+        validate_arguments(request, schema)
+    }
+}
+
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
     by_name: HashMap<String, usize>,
@@ -382,7 +398,7 @@ impl ToolRegistry {
                 None,
             );
         };
-        if let Err(error) = validate_arguments(request, &resolved.spec.input_schema) {
+        if let Err(error) = resolved.validate_request(request) {
             return ToolResult::invalid_input(
                 request,
                 format!("tool arguments failed schema validation: {error}"),
@@ -404,14 +420,16 @@ pub fn validate_tool_request(registry: &ToolRegistry, request: &ToolRequest) -> 
     let Some(resolved) = registry.resolve(request.name.as_str()) else {
         return Err(format!("unknown tool: {}", request.name.as_str()));
     };
-    validate_arguments(request, &resolved.spec.input_schema)
+    resolved.validate_request(request)
+}
+
+fn parse_arguments(request: &ToolRequest) -> Result<Value, String> {
+    let raw = request.raw_arguments.as_deref().unwrap_or("{}");
+    serde_json::from_str(raw).map_err(|error| format!("arguments are not valid JSON: {error}"))
 }
 
 fn validate_arguments(request: &ToolRequest, schema: &Value) -> Result<(), String> {
-    let raw = request.raw_arguments.as_deref().unwrap_or("{}");
-    let value: Value = serde_json::from_str(raw)
-        .map_err(|error| format!("arguments are not valid JSON: {error}"))?;
-    validate_value("$", &value, schema)
+    validate_value("$", &parse_arguments(request)?, schema)
 }
 
 fn validate_value(path: &str, value: &Value, schema: &Value) -> Result<(), String> {

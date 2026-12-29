@@ -716,6 +716,41 @@ fn update_goal_schema_accepts_structured_evidence_and_blocker() {
 }
 
 #[test]
+fn list_files_accepts_a_path_without_a_pattern_in_validation_and_execution() {
+    let registry = default_tool_registry();
+    let workspace = crate::workspace_tempdir().unwrap();
+    let dir = workspace.path().join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "").unwrap();
+    let ctx = ToolContext::new(workspace.path());
+
+    for args in [r#"{"path":"dir"}"#, r#"{"path":"dir","pattern":"*"}"#] {
+        let mut list = request(ToolName::ListFiles, args);
+        list.target = Some("dir".into());
+        let validation = validate_tool_request(registry, &list);
+        let result = registry.execute(&list, &ctx);
+        assert_eq!(validation, Ok(()), "{args}: {result:?}");
+        assert_eq!(
+            result.output.as_deref(),
+            Some("notes.txt"),
+            "{args}: {result:?}"
+        );
+    }
+
+    for args in [r#"{"path":42}"#, r#"{"path":"dir","extra":true}"#] {
+        let list = request(ToolName::ListFiles, args);
+        assert!(validate_tool_request(registry, &list).is_err(), "{args}");
+        assert_eq!(
+            registry.execute(&list, &ctx).kind,
+            orca_core::tool_types::ToolResultKind::InvalidInput,
+            "{args}"
+        );
+    }
+    let glob = request(ToolName::Glob, r#"{"path":"dir"}"#);
+    assert!(validate_tool_request(registry, &glob).is_err());
+}
+
+#[test]
 fn registry_rejects_glob_arguments_that_match_no_any_of_branch() {
     let registry = default_tool_registry();
     let result = validate_tool_request(registry, &request(ToolName::Glob, r#"{"mode":"fuzzy"}"#));
