@@ -597,7 +597,8 @@ mod tests {
         // safety rule 6 (179 chars); the measured prefix is 30,400 chars
         // after the task_read_output description change.
         // +190 (2026-12-29) for the glob and grep descriptions (165 + 14
-        // chars); the measured prefix is 30,579 chars with both changes.
+        // chars) and null in glob's mode enum (5 chars). The measured
+        // prefix is 30,584 chars.
         let limit = if cfg!(windows) { 31_319 } else { 30_619 };
         assert!(
             prefix <= limit,

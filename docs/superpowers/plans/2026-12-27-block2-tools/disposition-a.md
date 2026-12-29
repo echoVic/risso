@@ -630,7 +630,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `a_user_message_resets_the_count` | other: turn |
 | `argument_key_order_does_not_change_the_key` | other: final sweep |
 | `task_wait_never_triggers_a_reminder` | delete: FILE-I-008 (eight calls each to task_wait, task_read_output and task_list give no reminder and preserve the read streak) |
-| `the_reminder_survives_resume_as_a_system_message` | other: conversations on disk |
+| `the_reminder_survives_resume_as_a_system_message` | other: conversations on disk (also checks list A's poll exemptions for task_wait and task_read_output when rebuilding the streak from history) |
 | `tool_result_persistence_failure_keeps_the_live_result_and_marks_degraded` | other: conversations on disk |
 | `record_assistant_response_rejects_empty_payload` | other: turn |
 | `recorded_assistant_responses_age_an_open_plan_into_a_reminder` | other: TUI |
@@ -1295,7 +1295,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 
 | Test | Disposition |
 |---|---|
-| `in_workspace_links_still_read` | other: 权限与安全 (workspace boundaries. read_document returns OCR text through an inward link. FILE-E-002 checks that the file opens.) |
+| `in_workspace_links_still_read` | other: permissions and safety (workspace boundaries. read_document returns OCR text through an inward link. FILE-E-002 checks that the file opens.) |
 | `read_document_reads_a_pdf_through_ocr` | other: commands and web tools |
 | `read_document_reports_the_pages_deepseek_bills` | other: usage and cost |
 | `a_cached_read_is_not_billed` | other: usage and cost |
@@ -1380,7 +1380,7 @@ Each row gives the primary replacement from [the file cases](../../../testing/ca
 | `run_script_outside_the_runtime_says_so` | other: run_script |
 | `workflow_mailbox_tools_have_autoedit_safe_action_kinds` | other: workflows, Goal and schedules |
 | `workflow_task_list_tools_have_autoedit_safe_action_kinds` | other: workflows, Goal and schedules |
-| `package3_task_tools_are_model_visible_with_safe_action_kinds` | other: 权限与安全 (the snapshot omits approval classes and concurrency. task_stop is Write and runs alone. task_list is Read and concurrent-safe.) |
+| `package3_task_tools_are_model_visible_with_safe_action_kinds` | other: permissions and safety (the snapshot omits approval classes and concurrency. task_stop is Write and runs alone. task_list is Read and concurrent-safe.) |
 | `bash_is_the_only_model_visible_command_entry_point` | delete: FILE-I-001 |
 | `bash_schema_separates_waiting_from_the_execution_deadline` | delete: FILE-I-001 |
 | `workflow_and_subagent_schemas_document_runtime_contracts` | other: subagents |

@@ -1355,7 +1355,7 @@ CMD-E-015 now uses `--save-history` to exercise the persistent registry. On 2026
 
 | Test | Disposition |
 |---|---|
-| `in_workspace_links_still_read` | other: 权限与安全 (workspace boundaries. read_document returns OCR text through an inward link. FILE-E-002 checks that the file opens.) |
+| `in_workspace_links_still_read` | other: permissions and safety (workspace boundaries. read_document returns OCR text through an inward link. FILE-E-002 checks that the file opens.) |
 | `read_document_reads_a_pdf_through_ocr` | keep: CMD-U-006 (search and the DeepSeek client) |
 | `read_document_says_when_pages_are_missing` | delete: CMD-I-015 |
 | `read_document_reports_the_pages_deepseek_bills` | other: usage and cost |
