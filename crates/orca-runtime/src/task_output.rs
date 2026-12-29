@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use orca_core::retained_output::RetainedOutput;
+
 #[cfg(test)]
 mod owner_tests;
 mod persistence;
@@ -17,6 +19,7 @@ const MAX_RETAINED_CHUNKS: usize = 32 * 1024;
 #[derive(Clone, Debug)]
 pub struct TaskOutputStore {
     inner: Arc<Mutex<TaskOutputStoreInner>>,
+    stdout_capture: Option<Arc<Mutex<RetainedOutput>>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,6 +72,7 @@ impl TaskOutputStore {
 
     pub fn with_max_retained_bytes(max_retained_bytes: usize) -> Self {
         Self {
+            stdout_capture: None,
             inner: Arc::new(Mutex::new(TaskOutputStoreInner {
                 max_retained_bytes,
                 buffers: HashMap::new(),
@@ -76,6 +80,15 @@ impl TaskOutputStore {
                 route: None,
                 archive_error: None,
             })),
+        }
+    }
+
+    /// A private, single-command session can collect both ends of stdout
+    /// directly. The ordinary shell cache evicts the beginning of long runs.
+    pub(crate) fn with_stdout_capture(capture: Arc<Mutex<RetainedOutput>>) -> Self {
+        Self {
+            stdout_capture: Some(capture),
+            ..Self::new()
         }
     }
 
@@ -165,6 +178,13 @@ impl TaskOutputStore {
     }
 
     pub fn append_stdout(&self, task_id: &str, content: &str) -> io::Result<()> {
+        if let Some(capture) = &self.stdout_capture {
+            capture
+                .lock()
+                .expect("stdout capture poisoned")
+                .append(content.as_bytes());
+            return Ok(());
+        }
         self.append(task_id, TaskOutputStream::Stdout, content)
     }
 

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use orca_core::tool_types::{ToolRequest, ToolResult, truncate_output};
+use orca_core::tool_types::{ToolRequest, ToolResult};
 
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_GIT_STATUS_RETAINED_BYTES: usize = 8 * 1024;
@@ -46,10 +46,6 @@ fn run_status(
     }
     let mut command = status_command(cwd, program, arguments);
     crate::process::prepare_non_interactive_command(&mut command);
-    let retained_bytes = max_bytes.clamp(
-        MIN_GIT_STATUS_RETAINED_BYTES,
-        crate::process::DEFAULT_PROCESS_OUTPUT_RETAINED_BYTES_PER_STREAM,
-    );
     let output = crate::process::spawn_user_trusted(command, "tool:git-status", cwd)
         .map(|(child, process_job, _receipt)| (child, process_job))
         .and_then(|(child, process_job)| {
@@ -58,7 +54,7 @@ fn run_status(
                 process_job,
                 GIT_STATUS_TIMEOUT,
                 &should_cancel,
-                retained_bytes,
+                status_capture_limit(max_bytes),
             )
         });
     match output {
@@ -69,11 +65,15 @@ fn run_status(
                 exit_code: output.status.code(),
                 timed_out: output.timed_out,
                 cancelled: output.termination == crate::process::CommandTermination::Cancelled,
-                stdout_omitted_bytes: output.stdout_omitted_bytes,
                 output_omitted: output.output_was_omitted(),
-                stdout: output.stdout_text(),
                 stderr: output.stderr_text(),
-            },
+                ..StatusRun::default()
+            }
+            .with_stdout(
+                &output.stdout,
+                output.stdout_head_bytes,
+                output.stdout_omitted_bytes,
+            ),
             max_bytes,
         ),
         Err(error) => {
@@ -84,6 +84,15 @@ fn run_status(
 
 /// How long `git status` may run before it is stopped.
 pub const STATUS_TIMEOUT: Duration = GIT_STATUS_TIMEOUT;
+
+/// Both launch paths keep the beginning and end until the final byte budget
+/// is known, even for the worktree check with its unlimited display budget.
+pub fn status_capture_limit(max_bytes: usize) -> usize {
+    max_bytes.clamp(
+        MIN_GIT_STATUS_RETAINED_BYTES,
+        crate::process::DEFAULT_PROCESS_OUTPUT_RETAINED_BYTES_PER_STREAM,
+    )
+}
 
 /// What one run of [`STATUS_ARGS`] produced, on the host or in a sandbox.
 #[derive(Debug, Default)]
@@ -100,6 +109,54 @@ pub struct StatusRun {
     pub output_omitted: bool,
 }
 
+impl StatusRun {
+    /// The collector retains raw bytes. Discard only partial characters at
+    /// the gap before decoding, counting those bytes as part of the gap too.
+    pub fn with_stdout(mut self, bytes: &[u8], head_bytes: usize, omitted: usize) -> Self {
+        if omitted == 0 {
+            self.stdout = String::from_utf8_lossy(bytes).into_owned();
+            return self;
+        }
+        let (head, tail) = bytes.split_at(head_bytes);
+        let end = match std::str::from_utf8(head) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => head.len(),
+        };
+        let start = tail.iter().take_while(|byte| **byte & 0xc0 == 0x80).count();
+        self.stdout = String::from_utf8_lossy(&head[..end]).into_owned();
+        self.stdout
+            .push_str(&String::from_utf8_lossy(&tail[start..]));
+        self.stdout_omitted_bytes = omitted + (head.len() - end) + start;
+        self
+    }
+
+    fn output(self, max_bytes: usize) -> (String, bool) {
+        let mut text = self.stdout;
+        if self.stdout_omitted_bytes == 0 && text.trim().is_empty() {
+            text = "(no changes)".to_owned();
+        }
+        let total = text.len() + self.stdout_omitted_bytes;
+        if self.stdout_omitted_bytes == 0 && total <= max_bytes {
+            return (text, self.output_omitted);
+        }
+
+        // Reserve the widest possible count before choosing either end.
+        // As for read_file, a limit too small for a notice gets a prefix.
+        let notice = |count| format!("\n[{count} bytes of output omitted]\n");
+        let reserve = notice(total).len();
+        let budget = max_bytes.min(text.len());
+        if budget < reserve {
+            text.truncate(text.floor_char_boundary(budget));
+            return (text, true);
+        }
+        let side = (budget - reserve) / 2;
+        let head = &text[..text.floor_char_boundary(side)];
+        let tail = &text[text.ceil_char_boundary(text.len() - side)..];
+        let marker = notice(total - head.len() - tail.len());
+        (format!("{head}{marker}{tail}"), true)
+    }
+}
+
 /// The `git_status` result for `run`: the short status, or `(no changes)`,
 /// cut to `max_bytes`; git's error when it failed.
 pub fn status_result(request: &ToolRequest, run: StatusRun, max_bytes: usize) -> ToolResult {
@@ -107,14 +164,8 @@ pub fn status_result(request: &ToolRequest, run: StatusRun, max_bytes: usize) ->
         return ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None);
     }
     if run.success && !run.timed_out {
-        let text = if run.stdout.trim().is_empty() {
-            "(no changes)".to_string()
-        } else {
-            run.stdout
-        };
-        let (text, truncated) = truncate_output(text, max_bytes);
-        let text = crate::process::preserve_ingress_omission_notice(text, run.stdout_omitted_bytes);
-        return ToolResult::completed(request, text, run.output_omitted || truncated);
+        let (text, truncated) = run.output(max_bytes);
+        return ToolResult::completed(request, text, truncated);
     }
     let stderr = run.stderr.trim().to_string();
     ToolResult::failed(
@@ -369,6 +420,45 @@ mod tests {
     }
 
     #[test]
+    fn git_status_counts_the_bytes_missing_between_complete_characters() {
+        let request = ToolRequest {
+            id: "git-status-cut".into(),
+            name: ToolName::GitStatus,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let full = format!("?? {}{}\n", "文件".repeat(2000), "目录".repeat(2000));
+        for limit in [0, 1, 5, 128, 2000, 8192, full.len() - 1, full.len()] {
+            let run = StatusRun {
+                stdout: full.clone(),
+                success: true,
+                ..StatusRun::default()
+            };
+            let result = status_result(&request, run, limit);
+            assert_eq!(result.truncated, limit < full.len());
+            let text = result.output.as_deref().unwrap();
+            assert!(text.len() <= limit);
+            if limit <= 5 {
+                assert_eq!(text, &full[..full.floor_char_boundary(limit)]);
+                continue;
+            }
+            if limit == full.len() {
+                assert_eq!(text, full);
+                continue;
+            }
+            let (head, rest) = text.split_once("\n[").expect("omission after the head");
+            let (count, tail) = rest.split_once(" bytes of output omitted]\n").unwrap();
+            assert!(!head.is_empty() && full.starts_with(head));
+            assert!(!tail.is_empty() && full.ends_with(tail));
+            assert_eq!(
+                count.parse::<usize>().unwrap(),
+                full.len() - head.len() - tail.len()
+            );
+        }
+    }
+
+    #[test]
     fn git_status_output_is_bounded_at_ingress() {
         let repo = tempfile::tempdir().expect("repo");
         let init = Command::new("git")
@@ -393,11 +483,14 @@ mod tests {
 
         assert_eq!(result.status, ToolStatus::Completed);
         assert!(result.truncated);
-        assert!(
-            result
-                .output
-                .as_deref()
-                .is_some_and(|output| output.contains("bytes of output omitted"))
+        let text = result.output.as_deref().unwrap();
+        assert!(text.len() <= 4 * 1024, "{} bytes", text.len());
+        let (head, rest) = text.split_once("\n[").unwrap();
+        let (count, tail) = rest.split_once(" bytes of output omitted]\n").unwrap();
+        let line_bytes = "?? untracked-0000-.txt\n".len() + 180;
+        assert_eq!(
+            count.parse::<usize>().unwrap(),
+            6000 * line_bytes - head.len() - tail.len()
         );
     }
 }

@@ -6,6 +6,7 @@
 
 ## Fixes
 
+- `git_status` now keeps both ends of long output within the configured byte limit, including the notice that counts the omitted bytes. The cut preserves whole UTF-8 characters.
 - `read_file` now reports a missing file with the standard not-found reason. Before, it described the path as changed while it was being opened.
 - Given an absolute path inside the workspace, `grep` now reports paths relative to the workspace, as it does for relative paths. Before, it reported absolute paths.
 - The `grep` tool's description told the model that `head_limit: 0` returns every match. It returns the default page of 250, and any value is capped at 1000; the description now says so.
