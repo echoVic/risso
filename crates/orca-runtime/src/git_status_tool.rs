@@ -363,13 +363,20 @@ fn run_sandboxed(
     let store = crate::task_output::TaskOutputStore::with_stdout_capture(Arc::clone(&stdout));
     let mut sessions = RuntimeShellSessionManager::with_output_store(tasks, store);
     let handle = sessions.spawn(command)?;
+    let interrupted = sessions.interrupt_token(&handle.id)?;
     let deadline = Instant::now() + orca_tools::git::STATUS_TIMEOUT;
     loop {
-        if let Some(output) = sessions
-            .reap_completed()?
-            .into_iter()
-            .find(|output| output.id == handle.id)
-        {
+        // A direct Esc can make git exit before the turn cancel arrives.
+        // Recheck both stop signals after reaping and before using the exit.
+        let completed = sessions.reap_completed();
+        if interrupted.is_cancelled() || should_cancel() {
+            let _ = sessions.kill(&handle.id);
+            return Ok(StatusRun {
+                cancelled: true,
+                ..StatusRun::default()
+            });
+        }
+        if let Some(output) = completed?.into_iter().find(|output| output.id == handle.id) {
             let captured = stdout.lock().expect("stdout capture poisoned").snapshot();
             return Ok(StatusRun {
                 success: output.status == TaskStatus::Completed,
@@ -382,13 +389,6 @@ fn run_sandboxed(
                 captured.retained_head_bytes(),
                 captured.omitted_bytes,
             ));
-        }
-        if should_cancel() {
-            let _ = sessions.kill(&handle.id);
-            return Ok(StatusRun {
-                cancelled: true,
-                ..StatusRun::default()
-            });
         }
         if Instant::now() >= deadline {
             let stopped = sessions.kill(&handle.id);

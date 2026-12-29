@@ -11,8 +11,8 @@ use orca_core::cancel::CancelToken;
 use orca_core::config::RunConfig;
 use orca_core::external_config::ExternalToolConfig;
 use orca_core::tool_types::{
-    InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolName, ToolOutputTruncation,
-    ToolRequest, ToolResult,
+    InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolInvocationStarted, ToolName,
+    ToolOutputTruncation, ToolRequest, ToolResult, ToolStatus,
 };
 use orca_mcp::{McpElicitationHandler, McpElicitationRequest, McpElicitationResponse, McpRegistry};
 use tokio::runtime::Handle;
@@ -689,7 +689,20 @@ impl RuntimeToolCallRuntime {
             },
         };
         let terminal = RuntimeToolTerminal::new();
-        let completed = terminal.complete(worker_output.result);
+        // A git exit can wake the receiver between polls of the parent
+        // token. The worker may have missed a stop of this running call.
+        let result = if request.name == ToolName::GitStatus
+            && parent_cancel.is_cancelled()
+            && worker_output.result.terminal().started != ToolInvocationStarted::No
+            && matches!(
+                worker_output.result.status,
+                ToolStatus::Completed | ToolStatus::Failed
+            ) {
+            orca_tools::git::cancelled_status(&request)
+        } else {
+            worker_output.result
+        };
+        let completed = terminal.complete(result);
         debug_assert!(completed, "normal tool terminal must complete once");
         Ok(RuntimeNormalToolCallOutput {
             result: terminal.take().unwrap_or_else(|| {
@@ -1503,6 +1516,50 @@ pub(crate) mod tests {
             None,
         )));
         assert_eq!(terminal.take().unwrap().output.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn git_status_cancel_racing_the_workers_exit_wins_over_success_or_failure() {
+        struct ExitOnCancel(CancelToken, bool);
+
+        impl RuntimeNormalToolHandler for ExitOnCancel {
+            fn execute(
+                &self,
+                invocation: &RuntimeNormalToolInvocation,
+                _context: &mut RuntimeNormalToolWorkerContext<'_>,
+            ) -> ToolResult {
+                // The user stops the running call just as the waiter returns,
+                // before the runtime can forward the stop to the worker.
+                self.0.cancel();
+                if self.1 {
+                    ToolResult::completed(&invocation.request, "(no changes)".into(), false)
+                } else {
+                    ToolResult::failed(&invocation.request, "killed", None)
+                }
+            }
+        }
+
+        for success in [true, false] {
+            let cancel = CancelToken::new();
+            let handler = ExitOnCancel(cancel.clone(), success);
+            let runtime = RuntimeToolCallRuntime::with_normal_handler(Arc::new(handler)).unwrap();
+            let mut invocation =
+                normal_invocation("git-status", InterruptSemantics::CooperativeCancel);
+            invocation.request.name = ToolName::GitStatus;
+            invocation.request.action = ActionKind::Read;
+            let output = runtime
+                .execute_normal(
+                    invocation,
+                    &cancel,
+                    RuntimeNormalToolInteractions::default(),
+                )
+                .unwrap();
+            assert_eq!(output.result.status, ToolStatus::Cancelled);
+            assert_eq!(
+                output.result.error.as_deref(),
+                Some("git_status was cancelled")
+            );
+        }
     }
 
     #[test]

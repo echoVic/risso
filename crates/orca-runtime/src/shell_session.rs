@@ -12,6 +12,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+use orca_core::cancel::CancelToken;
 use orca_core::task_types::TaskStatus;
 use orca_platform::process::ProcessJob;
 #[cfg(windows)]
@@ -268,6 +269,7 @@ struct ShellSession {
     effective_terminal: ShellTerminalMode,
     capability_receipt: CapabilityReceipt,
     interrupt_pgid: u32,
+    interrupted: CancelToken,
 }
 
 struct SpawnedShellChild {
@@ -324,6 +326,11 @@ impl RuntimeShellSessionManager {
 
     pub fn output_store(&self) -> TaskOutputStore {
         self.output_store.clone()
+    }
+
+    /// A caller can still see a direct TUI stop after reaping the session.
+    pub(crate) fn interrupt_token(&mut self, id: &str) -> io::Result<CancelToken> {
+        Ok(self.session_mut(id)?.interrupted.clone())
     }
 
     pub fn capability_receipt(&self, id: &str) -> io::Result<CapabilityReceipt> {
@@ -513,7 +520,8 @@ impl RuntimeShellSessionManager {
                     )
                 });
                 let interrupt_pgid = child.id()?;
-                orca_tools::process::global_process_interrupt_handle().register(interrupt_pgid);
+                let interrupted =
+                    orca_tools::process::global_process_interrupt_handle().register(interrupt_pgid);
                 if let Err(error) = tasks.mark_worker_spawned(&task.id, interrupt_pgid) {
                     cleanup_failed_shell_start(
                         child,
@@ -547,6 +555,7 @@ impl RuntimeShellSessionManager {
                         effective_terminal,
                         capability_receipt: capability_receipt.clone(),
                         interrupt_pgid,
+                        interrupted,
                     },
                 );
                 return Ok(ShellSessionHandle {
@@ -649,7 +658,8 @@ impl RuntimeShellSessionManager {
                 )
             });
             let interrupt_pgid = child.id()?;
-            orca_tools::process::global_process_interrupt_handle().register(interrupt_pgid);
+            let interrupted =
+                orca_tools::process::global_process_interrupt_handle().register(interrupt_pgid);
             if let Err(error) = tasks.mark_worker_spawned(&task.id, interrupt_pgid) {
                 cleanup_failed_shell_start(
                     child,
@@ -683,6 +693,7 @@ impl RuntimeShellSessionManager {
                     effective_terminal,
                     capability_receipt: capability_receipt.clone(),
                     interrupt_pgid,
+                    interrupted,
                 },
             );
 

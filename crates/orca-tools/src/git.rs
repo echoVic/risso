@@ -7,7 +7,10 @@ use orca_core::tool_types::{ToolRequest, ToolResult};
 
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(120);
 const MIN_GIT_STATUS_RETAINED_BYTES: usize = 8 * 1024;
-const GIT_STATUS_CANCELLED: &str = "git_status was cancelled";
+
+pub fn cancelled_status(request: &ToolRequest) -> ToolResult {
+    ToolResult::cancelled(request, "git_status was cancelled", None)
+}
 
 pub fn status(request: &ToolRequest, cwd: &Path, max_bytes: usize) -> ToolResult {
     status_or_cancel(request, cwd, max_bytes, || false)
@@ -42,7 +45,7 @@ fn run_status(
     should_cancel: impl Fn() -> bool,
 ) -> ToolResult {
     if should_cancel() {
-        return ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None);
+        return cancelled_status(request);
     }
     let mut command = status_command(cwd, program, arguments);
     crate::process::prepare_non_interactive_command(&mut command);
@@ -57,6 +60,10 @@ fn run_status(
                 status_capture_limit(max_bytes),
             )
         });
+    // The waiter can observe the exit before polling the cancellation.
+    if should_cancel() {
+        return cancelled_status(request);
+    }
     match output {
         Ok(output) => status_result(
             request,
@@ -64,7 +71,8 @@ fn run_status(
                 success: output.status.success(),
                 exit_code: output.status.code(),
                 timed_out: output.timed_out,
-                cancelled: output.termination == crate::process::CommandTermination::Cancelled,
+                cancelled: output.interrupted
+                    || output.termination == crate::process::CommandTermination::Cancelled,
                 output_omitted: output.output_was_omitted(),
                 stderr: output.stderr_text(),
                 ..StatusRun::default()
@@ -161,7 +169,7 @@ impl StatusRun {
 /// cut to `max_bytes`; git's error when it failed.
 pub fn status_result(request: &ToolRequest, run: StatusRun, max_bytes: usize) -> ToolResult {
     if run.cancelled {
-        return ToolResult::cancelled(request, GIT_STATUS_CANCELLED, None);
+        return cancelled_status(request);
     }
     if run.success && !run.timed_out {
         let (text, truncated) = run.output(max_bytes);

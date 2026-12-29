@@ -13,6 +13,7 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+use orca_core::cancel::CancelToken;
 use orca_core::capability::{
     CapabilityProcessClass, CapabilityReceipt, CapabilitySet, EffectiveCapability,
     EnforcementState, SandboxEnforcementDecision,
@@ -33,7 +34,13 @@ pub const DEFAULT_PROCESS_OUTPUT_RETAINED_BYTES_PER_STREAM: usize = DEFAULT_RETA
 /// syscall even when session persistence is degraded.
 #[derive(Clone, Debug, Default)]
 pub struct ProcessInterruptHandle {
-    pgid: Arc<Mutex<Option<u32>>>,
+    current: Arc<Mutex<Option<InterruptTarget>>>,
+}
+
+#[derive(Debug)]
+struct InterruptTarget {
+    pgid: u32,
+    interrupted: CancelToken,
 }
 
 impl ProcessInterruptHandle {
@@ -41,41 +48,60 @@ impl ProcessInterruptHandle {
         Self::default()
     }
 
-    /// Records the current process group. A later registration supersedes the
-    /// previous one because the TUI can only be showing one foreground
-    /// command at a time.
-    pub fn register(&self, pgid: u32) {
-        *self
-            .pgid
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pgid);
+    pub fn shared_with_runtime() -> Self {
+        global_process_interrupt_handle().clone()
     }
 
-    /// Clears the handle only when it still belongs to `pgid`, so a finished
-    /// process cannot erase a newer registration.
-    pub fn clear(&self, pgid: u32) {
+    /// Record the current group. The token records only a stop of this
+    /// registration, even after another command takes its place.
+    pub fn register(&self, pgid: u32) -> CancelToken {
+        let interrupted = CancelToken::new();
         let mut current = self
-            .pgid
+            .current
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *current == Some(pgid) {
+        *current = Some(InterruptTarget {
+            pgid,
+            interrupted: interrupted.clone(),
+        });
+        interrupted
+    }
+
+    /// A finished process cannot erase a newer registration.
+    pub fn clear(&self, pgid: u32) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.as_ref().is_some_and(|target| target.pgid == pgid) {
             *current = None;
         }
     }
 
     pub fn current(&self) -> Option<u32> {
-        *self
-            .pgid
+        self.current
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|target| target.pgid)
     }
 
     /// Kills the registered process group with SIGKILL (or the platform
     /// equivalent) without consulting durable state. Returns whether a
     /// signal was delivered.
     pub fn force_kill(&self) -> bool {
-        let Some(pgid) = self.current() else {
-            return false;
+        let pgid = {
+            let current = self
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(target) = current.as_ref() else {
+                return false;
+            };
+            // Esc signals the group before the runtime gets the turn cancel.
+            // Record the stop before a waiter can observe the resulting exit.
+            target.interrupted.cancel();
+            target.pgid
         };
         let delivered = force_kill_process_group(pgid);
         if delivered {
@@ -89,13 +115,6 @@ static GLOBAL_PROCESS_INTERRUPT: OnceLock<ProcessInterruptHandle> = OnceLock::ne
 
 pub fn global_process_interrupt_handle() -> &'static ProcessInterruptHandle {
     GLOBAL_PROCESS_INTERRUPT.get_or_init(ProcessInterruptHandle::new)
-}
-
-/// The shared slot behind [`global_process_interrupt_handle`]. Callers that
-/// keep their own typed wrapper can hold exactly this `Arc` and therefore see
-/// the runtime's registration.
-pub fn global_process_interrupt_pgid() -> Arc<Mutex<Option<u32>>> {
-    Arc::clone(&global_process_interrupt_handle().pgid)
 }
 
 /// Delivers an uncatchable stop to a process group. The negative pid targets
@@ -126,12 +145,13 @@ const PROCESS_IO_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ProcessInterruptRegistration {
     pgid: u32,
+    interrupted: CancelToken,
 }
 
 impl ProcessInterruptRegistration {
     fn new(pgid: u32) -> Self {
-        global_process_interrupt_handle().register(pgid);
-        Self { pgid }
+        let interrupted = global_process_interrupt_handle().register(pgid);
+        Self { pgid, interrupted }
     }
 }
 
@@ -327,6 +347,8 @@ pub struct CommandOutput {
     pub stderr_omitted_bytes: usize,
     pub status: ExitStatus,
     pub timed_out: bool,
+    /// A direct foreground stop can precede the cooperative cancellation.
+    pub interrupted: bool,
     pub termination: CommandTermination,
 }
 
@@ -588,7 +610,10 @@ fn wait_for_child_output_with_limit(
         drain_deadline.as_ref(),
         max_retained_bytes_per_stream,
     );
-    drop(registration);
+    // Drop the registration before reading its final stop state.
+    let interrupted = registration
+        .map(|target| target.interrupted.clone())
+        .is_some_and(|token| token.is_cancelled());
     let (status, termination) = status?;
     let stdout = stdout?;
     let stderr = stderr?;
@@ -602,6 +627,7 @@ fn wait_for_child_output_with_limit(
         stdout_omitted_bytes: stdout.omitted_bytes,
         stderr_omitted_bytes: stderr.omitted_bytes,
         status,
+        interrupted,
         timed_out: termination == CommandTermination::TimedOut,
         termination,
     })
@@ -1562,7 +1588,8 @@ mod cancellation_tests {
         prepare_non_interactive_command(&mut command);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, _process_job) = spawn_test(&mut command).expect("spawn child");
-        handle.register(child.id());
+        let earlier = handle.register(child.id());
+        let interrupted = handle.register(child.id());
         let started = Instant::now();
 
         assert!(
@@ -1571,6 +1598,11 @@ mod cancellation_tests {
         );
         let _ = child.wait();
 
+        assert!(interrupted.is_cancelled());
+        assert!(
+            !earlier.is_cancelled(),
+            "each registration has its own stop"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "force kill waited for the child: {:?}",
