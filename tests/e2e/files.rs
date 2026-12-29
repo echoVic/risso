@@ -1222,7 +1222,8 @@ fn file_e_026_escape_interrupts_git_status_stops_git_and_allows_another_message(
 
 #[cfg(unix)]
 fn interrupt_git_status(mode: &str) {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     use crate::pty::Tui;
 
@@ -1230,19 +1231,32 @@ fn interrupt_git_status(mode: &str) {
     env.git_repo(None, None);
     env.write_user_config(&format!("mode = \"{mode}\"\nauto_memory = false\n"));
 
-    // Hold the pipe open without writing. Even on panic, dropping the last
-    // writer releases a surviving fake git from its read.
-    let pipe = env.workspace().join("git.wait");
+    let wait = env.workspace().join("git.wait");
+    let alive = env.workspace().join("git.alive");
     let created = std::process::Command::new("mkfifo")
-        .arg(&pipe)
+        .args([&wait, &alive])
         .status()
         .unwrap();
     assert!(created.success());
+    // Keep git blocked until it is stopped. Dropping the writer on panic
+    // releases a surviving fake git from its read.
     let _hold = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(pipe)
+        .open(wait)
         .unwrap();
+    // Open the reader before git starts so its writer can open immediately.
+    // An empty FIFO distinguishes a live writer from EOF across PID namespaces.
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(alive)
+        .unwrap();
+    let git_alive = || match (&reader).read(&mut [0]) {
+        Ok(0) => false,
+        Err(error) if error.kind() == ErrorKind::WouldBlock => true,
+        other => panic!("unexpected read from git.alive in {mode}: {other:?}"),
+    };
     let git = env.root().join("git");
     fs::write(
         &git,
@@ -1252,6 +1266,7 @@ case " $* " in
     *) PATH=${PATH#*:} exec git "$@" ;;
 esac
 exec < git.wait
+exec 9> git.alive
 echo "$$" > git.pid
 read -r line
 "#,
@@ -1274,11 +1289,7 @@ read -r line
     tui.wait_until("the fake git status to publish its PID", |_| {
         fs::read_to_string(env.workspace().join("git.pid")).is_ok_and(|s| s.ends_with('\n'))
     });
-    let pid = env.read("git.pid").trim().parse::<libc::pid_t>().unwrap();
-    assert!(pid > 0);
-    // SAFETY: signal zero probes the PID without sending a signal.
-    let probe = || unsafe { libc::kill(pid, 0) };
-    assert_eq!(probe(), 0, "git ({pid}) exited before Esc");
+    assert!(git_alive(), "git closed git.alive before Esc in {mode}");
     tui.press_escape();
     tui.wait_until(
         &format!("the interrupted git status row in {mode}"),
@@ -1288,9 +1299,7 @@ read -r line
                 .any(|line| line.contains("git status") && line.contains("· interrupted"))
         },
     );
-    tui.wait_until(&format!("git ({pid}) to be reaped"), |_| {
-        probe() == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    });
+    tui.wait_until(&format!("EOF on git.alive in {mode}"), |_| !git_alive());
     tui.type_line("Continue here.");
     tui.wait_for("next-answer");
     tui.exit();
