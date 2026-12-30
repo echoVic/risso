@@ -709,10 +709,10 @@ report](../../testing/block-2a-report.md) for the times by binary and platform.
 
 - **Run time**. On Linux at `61b062ecb`, the 214 tests summed to 241.903
   seconds, including 63.937 for the 43 file cases. They ran in parallel
-  over about 121.2 seconds. After the last interface assertions were added,
-  all 214 tests at `5ef12cf46` passed 20 times in a row on a developer's Mac
-  with zero retries, averaging 25.947 seconds (23.921 to 28.339). Six runs
-  reported seven leaky passes in total.
+  over about 121.2 seconds. On the final test code, `9cca0fa2f`, all 214
+  tests passed 20 times in a row on a developer's Mac with zero retries,
+  averaging 26.728 seconds (24.028 to 30.541). Six runs reported ten leaky
+  passes in total.
 - **Old tests**. Of 1,386 tests reviewed, 1,109 belong to other blocks,
   133 stay under list A's unit subjects and 144 were deleted. The deletion
   and restorations removed a net 3,601 lines.
