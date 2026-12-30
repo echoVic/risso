@@ -492,7 +492,7 @@ mod tests {
         let folder = verifier_folder();
 
         let result = run_with_timeout(
-            "(sleep 0.3; printf late) & printf early",
+            "printf early; (sleep 0.3; printf late) &",
             folder.path(),
             Duration::from_secs(30),
         );
