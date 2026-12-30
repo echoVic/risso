@@ -276,6 +276,10 @@ struct StoppableReader<R> {
 #[cfg(not(windows))]
 impl<R: Read> Read for StoppableReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // Output that never pauses must not outlast a stop.
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         read_child_pipe_interruptibly(&mut self.reader, self.stop.as_ref(), buffer)
     }
 }
@@ -283,6 +287,10 @@ impl<R: Read> Read for StoppableReader<R> {
 #[cfg(windows)]
 impl<R: Read + std::os::windows::io::AsRawHandle> Read for StoppableReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // Output that never pauses must not outlast a stop.
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         read_child_pipe_interruptibly(&mut self.reader, self.stop.as_ref(), buffer)
     }
 }
@@ -501,6 +509,29 @@ mod tests {
         assert_eq!(result.exit_code, Some(0), "{result:?}");
         assert_eq!(result.stdout, "earlylate", "{result:?}");
         assert!(!result.stderr.contains("timed out"), "{result:?}");
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn a_stopped_reader_returns_even_while_output_keeps_coming() {
+        // An escaped descendant can keep the pipe full after the verifier has
+        // been given up on; a reader that looked at its stop flag only when the
+        // pipe was empty would then keep the caller waiting past the deadline.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = StoppableReader {
+                reader: std::io::repeat(b'x'),
+                stop: Arc::new(AtomicBool::new(true)),
+            };
+            let _ = sender.send(read_to_retained(&mut reader, DEFAULT_RETAINED_OUTPUT_BYTES));
+        });
+
+        let finished = receiver.recv_timeout(Duration::from_secs(5));
+
+        assert!(
+            finished.is_ok(),
+            "a stopped reader kept reading endless output"
+        );
     }
 
     #[test]
