@@ -6,6 +6,7 @@
 
 ## Fixes
 
+- Before, `--verifier` could report a verifier that passed as `verifier timed out` on a busy machine: Risso gave its output only 20 ms to end after the verifier exited. It now waits up to 2 seconds, within the verifier's timeout. A verifier that leaves a process holding its output longer than that still counts as timed out.
 - Tool argument validation now checks `null` and lists of allowed types. Before, a value of the wrong type, such as `head_limit: "abc"` in `glob`, could pass validation and fail inside the tool.
 - Before, `read_file` refused `offset: null`, `limit: null` and `unit: null`, and `glob` refused `mode: null` alongside a pattern. Built-in tools now treat an optional top-level argument set to `null` as omitted unless its schema gives `null` a meaning.
 - A `list_files` call with only a `path`, as older prompts made it, failed schema validation; it lists the folder again.

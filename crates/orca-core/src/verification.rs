@@ -148,6 +148,12 @@ impl CommandOutput {
     }
 }
 
+/// How long the verifier's output may take to reach its end once the verifier
+/// has exited, within the verifier's own deadline. A busy machine can keep the
+/// readers from seeing the end for far longer than a few milliseconds; a child
+/// that still holds the output after this counts as a timeout.
+const VERIFIER_OUTPUT_DRAIN: Duration = Duration::from_secs(2);
+
 fn wait_for_child_output_with_timeout(
     mut child: Child,
     process_job: ProcessJob,
@@ -185,7 +191,9 @@ fn wait_for_child_output_with_timeout(
             match child.try_wait() {
                 Ok(Some(exit_status)) => {
                     status = Some(exit_status);
-                    let drain_deadline = std::time::Instant::now() + Duration::from_millis(20);
+                    let drain_deadline = std::time::Instant::now()
+                        .checked_add(VERIFIER_OUTPUT_DRAIN)
+                        .map_or(deadline, |drain| drain.min(deadline));
                     while (!stdout_handle.is_finished() || !stderr_handle.is_finished())
                         && std::time::Instant::now() < drain_deadline
                     {
@@ -473,6 +481,26 @@ mod tests {
         assert!(!result.success);
         assert!(result.stdout.contains("parent-done"), "{result:?}");
         assert!(result.stderr.contains("timed out"), "{result:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_verifier_whose_child_writes_after_it_exits_still_passes() {
+        // The shell exits at once while its child keeps the output open for a
+        // moment, as a busy machine can keep the readers from seeing the end.
+        // Output that finishes soon after the exit is not a timeout.
+        let folder = verifier_folder();
+
+        let result = run_with_timeout(
+            "(sleep 0.3; printf late) & printf early",
+            folder.path(),
+            Duration::from_secs(30),
+        );
+
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert_eq!(result.stdout, "earlylate", "{result:?}");
+        assert!(!result.stderr.contains("timed out"), "{result:?}");
     }
 
     #[test]
