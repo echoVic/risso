@@ -1,0 +1,1085 @@
+[
+  {
+    "function": {
+      "description": "Run background JavaScript orchestration. Returns task metadata immediately; final report arrives as a task notification.",
+      "name": "Workflow",
+      "parameters": {
+        "properties": {
+          "args": {
+            "description": "Structured input; script global args.",
+            "type": "object"
+          },
+          "description": {
+            "description": "Ignored compatibility field; use meta.description.",
+            "type": "string"
+          },
+          "draftId": {
+            "description": "Previewed draft to launch.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Saved name in .risso/workflows/ or user workflow directory.",
+            "type": "string"
+          },
+          "resumeFromRunId": {
+            "description": "Resume a prior same-session run id.",
+            "type": "string"
+          },
+          "script": {
+            "description": "Self-contained script with export const meta = { name, description, phases }. Exactly one shape: auto phases: [{ name, tasks: [{ prompt: \"...\" }] }] (each task an object with non-empty prompt); or hand-written phases: [\"phase-name\"] plus top-level await phase(\"phase-name\", async () => agent(\"prompt\")), then export default result. Do not export `run`, `async function run`, helper functions, or arbitrary symbols; only export const meta, phases, args, or default.",
+            "type": "string"
+          },
+          "scriptPath": {
+            "description": "Script file; precedes script/name.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Ignored compatibility field; use meta.name.",
+            "type": "string"
+          },
+          "tokenBudget": {
+            "description": "Run token budget: each child reserves available capacity before starting (no double claims), reconciles settled usage on completion. Report: total, spent, remaining.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Preview phases and raw JavaScript before launch; use Workflow.script syntax.",
+      "name": "WorkflowDraft",
+      "parameters": {
+        "properties": {
+          "script": {
+            "description": "Self-contained script to preview without running; launch with Workflow(draftId).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "script"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Decide a preview: run approved draft; edit script and re-render metadata; save reusable command; cancel/discard.",
+      "name": "WorkflowDraftAction",
+      "parameters": {
+        "properties": {
+          "action": {
+            "description": "Preview decision.",
+            "enum": [
+              "run",
+              "edit",
+              "save",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "args": {
+            "description": "run: structured args.",
+            "type": "object"
+          },
+          "draftId": {
+            "description": "WorkflowDraft id.",
+            "type": "string"
+          },
+          "saveAs": {
+            "description": "save: reusable name; defaults to meta.name.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Save scope: project=.risso/workflows; user=the Risso home's workflows/ (RISSO_HOME or ORCA_HOME overrides).",
+            "enum": [
+              "project",
+              "user"
+            ],
+            "type": "string"
+          },
+          "script": {
+            "description": "edit: replacement JavaScript.",
+            "type": "string"
+          },
+          "tokenBudget": {
+            "description": "Run token budget; see Workflow.tokenBudget.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "draftId",
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Start a command in the resolved host shell named in the environment. Use its syntax. The command is owned by the runtime task system from process start and can outlast `yield_time_ms`. Use `task_read_output` for more output, `task_send_input` for pty input, `task_wait` to wait, and `task_stop` to stop. This is the only command entry point. Each call starts a fresh shell. Set `workdir` instead of `cd`. A sandbox block is a policy decision. If blocked, report it or ask, and do not retry another way. In POSIX shells, guard variables with `${VAR:?}` when commands delete or overwrite paths built from them.",
+      "name": "bash",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "The shell command to run, in the host shell dialect named in the environment section",
+            "type": "string"
+          },
+          "lifetime": {
+            "description": "task (default) ties the command to this task: it must finish or be handed off before the task is done. workspace is only for long-lived services the user asked to keep running. This changes ownership, not permissions.",
+            "enum": [
+              "task",
+              "workspace"
+            ],
+            "type": "string"
+          },
+          "max_output_tokens": {
+            "description": "Approximate token budget for the output returned by this call. Defaults to 2000. It does not limit how long the command runs.",
+            "maximum": 20000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "terminal": {
+            "description": "pipe (default) captures stdout/stderr separately and closes stdin. Use pty for interactive programs and REPLs that need input.",
+            "enum": [
+              "pipe",
+              "pty"
+            ],
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Optional execution deadline in milliseconds, measured from process start. Omit for no extra deadline. This limits how long the process may run; yield_time_ms limits only this call.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "workdir": {
+            "description": "Working directory. Relative paths resolve from the workspace directory; the resolved path is checked against the workspace.",
+            "type": "string"
+          },
+          "yield_time_ms": {
+            "description": "How long this call waits before returning. Defaults to 10000 for pipe commands and 1000 for pty commands. 0 returns as soon as the process is registered. Elapsing never stops the command.",
+            "maximum": 30000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Replace exact text. `old_text` must match once. Read the file first unless you just created or edited it in this session.",
+      "name": "edit",
+      "parameters": {
+        "properties": {
+          "new_text": {
+            "description": "Replacement text",
+            "type": "string"
+          },
+          "old_text": {
+            "description": "Exact text to find (must match uniquely in the file)",
+            "type": "string"
+          },
+          "path": {
+            "description": "File path relative to workspace root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "old_text",
+          "new_text"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Show the git working tree status in short format.",
+      "name": "git_status",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Find files and directories by glob pattern or fuzzy path query. Use this for project file discovery. `*` also matches `/`. Skips `.git` and ignored files, and lists hidden files only when the pattern names them, such as `.github/**`, or a `!` rule re-includes them.",
+      "name": "glob",
+      "parameters": {
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "properties": {
+              "mode": {
+                "enum": [
+                  "glob",
+                  null
+                ]
+              }
+            },
+            "required": [
+              "pattern"
+            ]
+          },
+          {
+            "properties": {
+              "mode": {
+                "enum": [
+                  "fuzzy"
+                ]
+              }
+            },
+            "required": [
+              "mode",
+              "query"
+            ]
+          }
+        ],
+        "properties": {
+          "head_limit": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum number of paths to return. Defaults to 500. Use 0 for unlimited."
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "glob",
+                  "fuzzy"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Search mode. Defaults to glob."
+          },
+          "offset": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Zero-based result offset for pagination."
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Directory to search in (default: '.')"
+          },
+          "pattern": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Glob pattern such as **/*.rs"
+          },
+          "query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fuzzy path query used when mode is fuzzy, such as rcm for runtime/config/mod.rs"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Search for a regex pattern in files. Returns matching lines with line numbers.",
+      "name": "grep",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "head_limit": {
+            "description": "Maximum number of matches to return. Defaults to 250, at most 1000; 0 means the default.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Zero-based result offset for pagination.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Directory or file to search in (default: '.')",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Regex pattern to search for",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Search your earlier conversations with the person: their prompts, your replies and the names of the tools you called. Use it when they refer to earlier work or a decision that memory does not hold. query is keywords separated by spaces; it lists up to 10 conversations that contain any of the keywords, ignoring case, those with more of them first, then the newest, each with an excerpt. Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string. scope \"project\" (the default) searches this workspace; \"all\" searches every project. To see more matches in one conversation, pass its session_id. Tool results and the current conversation are not searched. What was said then may be out of date: check it before relying on it.",
+      "name": "history_search",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "project",
+              "all"
+            ],
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "List available user and project skills. Use before read_skill when the user asks for a skill or reusable procedure.",
+      "name": "list_skills",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Read your memory. names (1 to 10) returns those entries in full, from any project. query is keywords separated by spaces; it lists up to 20 entries whose name, description or body contains any of the keywords, ignoring case, those with more of them first, with their type and project. Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string. Give exactly one of names or query. Use it when an entry in the <memory> index bears on the task.",
+      "name": "memory_read",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "names": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "query": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Read a PDF, Word, PowerPoint or image file as text through DeepSeek OCR. Uploads the file (billed per page) and returns its pages; rereading the same file reuses the result. Use read_file for text files.",
+      "name": "read_document",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Number of lines of the recognized text to read.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "1-based line of the recognized text to start from.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "File path relative to workspace root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Read a file relative to the workspace root. Use this instead of `cat`, `head`, `tail` or `sed` through bash.",
+      "name": "read_file",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Line or byte count.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "1-based line or byte.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "File path relative to workspace root",
+            "type": "string"
+          },
+          "unit": {
+            "description": "Lines unless set for a saved result's absolute path.",
+            "enum": [
+              "bytes"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Read a skill's Markdown instructions by id after list_skills shows it is available.",
+      "name": "read_skill",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Skill id, usually the skill directory name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Call this tool when you cannot make progress because of something outside your control — for example, a read-only workspace, missing credentials, no network access, or a requirement you cannot satisfy. This ends the session and records the blocker. Do not claim success or simply stop: call this tool instead.",
+      "name": "report_blocker",
+      "parameters": {
+        "properties": {
+          "evidence": {
+            "description": "Optional supporting observations (at most 32 items).",
+            "items": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "summary"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "description": "Category of the blocker.",
+            "enum": [
+              "user_decision",
+              "missing_authority",
+              "external_state",
+              "environment_contradiction",
+              "unverifiable_requirement"
+            ],
+            "type": "string"
+          },
+          "question": {
+            "description": "One concrete question for a person whose answer would let the work continue. Set it only when an answer would unblock the work; ask exactly one question.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "Short explanation of why progress is blocked (at most 2000 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "summary"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Request additional permissions for the current turn. Compatible with Codex permission profiles; granted fileSystem.write roots are temporary and do not persist to thread metadata.",
+      "name": "request_permissions",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "permissions": {
+            "additionalProperties": false,
+            "properties": {
+              "fileSystem": {
+                "additionalProperties": false,
+                "properties": {
+                  "entries": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "access": {
+                          "enum": [
+                            "read",
+                            "write",
+                            "readWrite"
+                          ],
+                          "type": "string"
+                        },
+                        "path": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "access"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "globScanMaxDepth": {
+                    "type": "integer"
+                  },
+                  "read": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "write": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "network": {
+                "additionalProperties": false,
+                "properties": {
+                  "domains": {
+                    "additionalProperties": {
+                      "enum": [
+                        "allow",
+                        "deny"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "enabled": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "reason": {
+            "description": "Why the additional permission is required",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "permissions"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Launch/resume a bounded multi-step child; quickly returns task_id (queued means accepted: do not resubmit). Continue independent work; task_wait for needed results, task_read_output for evidence, subagent_message for guidance, task_stop to cancel. Wait timeouts do not stop execution. Completion: concise summary and resume hint. No mode parameter.\n\nBuilt-in roles (verbatim ids):\n- `explorer`: read-only multi-file exploration: locate symbols; trace source call chains/dependencies\n  Avoid: single-file/one-line lookups, edits, or command execution\n  Tools: read_file,glob,grep,git_status,memory_read,history_search\n  Report: direct answer;path:line evidence;open questions\n- `general`: bounded multi-step implementation, investigations needing execution, or tasks without a narrower role\n  Avoid: single-file edits or questions needing 1-2 direct tool calls\n  Tools: read_file,list_files,grep,bash,edit,write_file,git_status,memory_read,history_search,web_search,subagent,subagent_message,task_list,task_wait,task_read_output,task_send_input,task_stop\n  Report: outcome;changed files;verification actually run\n- `code_reviewer`: independent review of existing changes for defects, regressions, missing coverage\n  Avoid: implementing fixes or reviewing unwritten code\n  Tools: read_file,list_files,grep,git_status,memory_read,history_search\n  Report: defects by severity with path:line evidence;state when no defects found\n- `test_writer`: write/extend/run tests in an explicitly named scope\n  Avoid: production edits or undecided test scope\n  Tools: read_file,list_files,grep,memory_read,history_search,bash,task_list,task_wait,task_read_output,task_send_input,task_stop,edit,write_file\n  Report: test files changed;test command and observed result;uncovered cases\n- `debugger`: reproduce/root-cause failures, including instrumentation and fault injection\n  Avoid: working-code reviews or broad reading without a failure\n  Tools: read_file,list_files,grep,memory_read,history_search,bash,write_file,task_list,task_wait,task_read_output,task_send_input,task_stop\n  Report: reproduction steps;root cause;reproduced or only inferred\n- `documenter`: explicitly requested API references, usage examples, architecture notes, guides\n  Avoid: ordinary code changes or unrequested documentation\n  Tools: read_file,list_files,grep,memory_read,history_search,edit,write_file\n  Report: documentation files changed;source of truth for each claim\n\nAccepted aliases: explore/scout=explorer, reviewer=code_reviewer, tester=test_writer, debug=debugger, docs=documenter.",
+      "name": "subagent",
+      "parameters": {
+        "properties": {
+          "context": {
+            "default": "fresh",
+            "description": "Fork reuses completed parent history and its model. Fresh uses a standalone brief.",
+            "enum": [
+              "fresh",
+              "fork"
+            ],
+            "type": "string"
+          },
+          "deadline_ms": {
+            "description": "Deadline in ms from now, including queueing/suspension; never reset by a resume. Descendants cannot outlive it; omit for no deadline.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "description": {
+            "description": "3-8 word task label.",
+            "type": "string"
+          },
+          "isolation": {
+            "description": "none: current checkout. worktree: detached git worktree, preserved if files change.",
+            "enum": [
+              "none",
+              "worktree"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "description": "Override: auto routes, flash favors speed, pro deep reasoning.",
+            "enum": [
+              "auto",
+              "deepseek-flash",
+              "deepseek-v4-pro"
+            ],
+            "type": "string"
+          },
+          "prompt": {
+            "description": "Standalone goal, context, scope, permissions, and expected report.",
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "description": "Reasoning effort; omit to inherit, use low for quick lookups and simple edits.",
+            "enum": [
+              "low",
+              "high",
+              "max"
+            ],
+            "type": "string"
+          },
+          "resume_from": {
+            "description": "Prior continuation id/compatible agent_id: append prompt to same conversation, inherit subagent_type/model/isolation/cwd/worktree; conflicting overrides fail closed.",
+            "type": "string"
+          },
+          "schema": {
+            "description": "Final-output validation: type, required, properties. Only for a downstream machine requiring this structure; omit for ordinary human-readable evidence reports.",
+            "type": "object"
+          },
+          "subagent_type": {
+            "description": "Catalog role/alias or ASCII custom id; invalid/unknown agents fail closed. Omit on resume to inherit the frozen definition.",
+            "enum": [
+              "explorer",
+              "general",
+              "code_reviewer",
+              "test_writer",
+              "debugger",
+              "documenter"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "prompt"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Send guidance to a child agent that is still running. The message joins the child's conversation before its next model request; it is not a new task and does not start a new attempt. Sending takes no execution slot, so a saturated scope can still be steered. A child that already finished must be resumed with resume_from instead.",
+      "name": "subagent_message",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "description": "Guidance for the child. State what changed or what to do differently; the child keeps its original brief and reports conflicts.",
+            "type": "string"
+          },
+          "task_id": {
+            "description": "Task id of the running child agent, from subagent or task_list",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id",
+          "message"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "List background tasks in the current session, including shell, workflow, and subagent work.",
+      "name": "task_list",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Read task output. An explicit cursor returns the same page on repeat and moves nothing. Without a cursor, reads resume at and advance a bash command's own position. Other tasks, such as subagents, start at 0.",
+      "name": "task_read_output",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Byte offset for bash commands, character offset into the result for other tasks. For bash, omit to resume where bash, task_send_input or the last cursorless read stopped. Use next_cursor from the previous response to continue.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_output_tokens": {
+            "description": "Approximate token budget for this read. Defaults to 2000.",
+            "maximum": 20000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "task_id": {
+            "description": "Task id returned by bash, task_list, or a completion notification",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Write data to the standard input of a task started by bash with terminal \"pty\". Send eof to close stdin. This changes the running command's input, so it is not a read.",
+      "name": "task_send_input",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "chars": {
+            "description": "Characters to write. Control characters may be sent with their Unicode escape, for example \\u0003 for Ctrl-C.",
+            "type": "string"
+          },
+          "eof": {
+            "description": "Close the task's standard input after writing. Defaults to false.",
+            "type": "boolean"
+          },
+          "max_output_tokens": {
+            "description": "Approximate token budget for the output returned by this call. Defaults to 2000.",
+            "maximum": 20000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "task_id": {
+            "description": "Task id of a pty task started by bash",
+            "type": "string"
+          },
+          "yield_time_ms": {
+            "description": "How long to wait for output produced by this input. Defaults to 250.",
+            "maximum": 30000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Request that a running background task stop. Prefer task_id; shell_id is accepted as a deprecated compatibility alias.",
+      "name": "task_stop",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "shell_id": {
+            "description": "Deprecated alias accepted for package 3 compatibility",
+            "type": "string"
+          },
+          "task_id": {
+            "description": "Task id returned by task_list or shell/start",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Wait until one or more tasks change state or finish. Waiting never stops, restarts, or consumes a task, and a timeout returns the current state with everything still running. Use this instead of sleep or repeated short polling when you must have a result.",
+      "name": "task_wait",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "condition": {
+            "description": "Complete when any or all targets are terminal. Defaults to all.",
+            "enum": [
+              "any",
+              "all"
+            ],
+            "type": "string"
+          },
+          "max_output_tokens": {
+            "description": "Approximate token budget for the returned output tails. Defaults to 2000.",
+            "maximum": 20000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "task_ids": {
+            "description": "Task ids to wait for. The call returns as soon as any of them changes state.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "until": {
+            "description": "terminal (default) waits for a task to finish. state_change also returns on a non-terminal change such as an approval request.",
+            "enum": [
+              "state_change",
+              "terminal"
+            ],
+            "type": "string"
+          },
+          "wait_ms": {
+            "description": "How long to wait. Defaults to 30000, maximum 60000. On timeout every task keeps running.",
+            "maximum": 60000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_ids"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Update the current task plan. Use for complex multi-step tasks or when the user asks for a todo/task list. At most one step may be in_progress. Maximum 50 items, each step max 200 chars.",
+      "name": "update_plan",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "explanation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional short explanation for this plan update"
+          },
+          "plan": {
+            "description": "The complete current list of task steps",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "status": {
+                  "description": "Step status",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "completed"
+                  ],
+                  "type": "string"
+                },
+                "step": {
+                  "description": "Task step text",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "plan"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Fetch a URL and return its readable text content. Extracts the main body from HTML pages. Optionally filter the result to sections relevant to a prompt.",
+      "name": "web_fetch",
+      "parameters": {
+        "properties": {
+          "prompt": {
+            "description": "Optional topic or question; when provided, only sections relevant to the prompt are returned",
+            "type": "string"
+          },
+          "url": {
+            "description": "The URL to fetch (http or https)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Search the web for current information. Returns the top results with title, URL, publication date when known, and a summary.",
+      "name": "web_search",
+      "parameters": {
+        "properties": {
+          "count": {
+            "description": "Number of results to return, 1-10 (default: 5)",
+            "type": "integer"
+          },
+          "fresh_days": {
+            "description": "Optional recency window in days (1-365): only return pages published in the last N days. Use 1 for today, 7 for this week, 30 for recent news or releases.",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Search query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Create or overwrite a file with the given content. Use for creating new files or completely replacing file contents.",
+      "name": "write_file",
+      "parameters": {
+        "properties": {
+          "content": {
+            "description": "The full content to write to the file",
+            "type": "string"
+          },
+          "path": {
+            "description": "File path relative to workspace root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  }
+]

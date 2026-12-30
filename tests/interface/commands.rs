@@ -519,19 +519,29 @@ fn cmd_i_008_unknown_and_missing_task_ids_fail_the_call_and_the_turn_continues()
 #[test]
 fn cmd_i_009_a_late_wait_and_read_preserve_the_exit_before_the_deadline() {
     let env = TestEnv::new();
+    let deadline_ms = if cfg!(windows) { 2_000 } else { 500 };
+    let wait_ms = deadline_ms + 500;
     let requests = run(
         &env,
         [
+            // The deadline starts before launch. Warm PowerShell in this run
+            // so a cold start cannot use up the quick command's two seconds.
+            #[cfg(windows)]
+            call(
+                "warmup",
+                "bash",
+                json!({"command": "exit 0", "yield_time_ms": 30000}),
+            ),
             call(
                 "quick",
                 "bash",
-                json!({"command": "exit 3", "timeout_ms": 500, "yield_time_ms": 0}),
+                json!({"command": "exit 3", "timeout_ms": deadline_ms, "yield_time_ms": 0}),
             ),
-            Reply::from_request(|request| {
+            Reply::from_request(move |request| {
                 let args = json!({"task_ids": [command_id(request, "quick")]});
                 Stream::new()
                     .reasoning("Considering the next step.")
-                    .pause(Duration::from_secs(1))
+                    .pause(Duration::from_millis(wait_ms))
                     .tool_call("wait", "task_wait", &args.to_string())
                     .finish("tool_calls")
                     .usage(100, 10, 0)
@@ -542,10 +552,15 @@ fn cmd_i_009_a_late_wait_and_read_preserve_the_exit_before_the_deadline() {
             answer("done"),
         ],
     );
+    #[cfg(windows)]
+    let requests = {
+        assert_eq!(command_result(&requests[1], "warmup")["exit_code"], 0);
+        &requests[1..]
+    };
 
-    assert_waited(&requests[1], &requests[2], 1000);
+    assert_waited(&requests[1], &requests[2], wait_ms);
     let started = command_result(&requests[1], "quick");
-    assert_eq!(started["effective_deadline_ms"], 500);
+    assert_eq!(started["effective_deadline_ms"], deadline_ms);
     let id = task_id(&started);
     let waited = &result(&requests[2])["tasks"][0];
     assert_eq!(waited["task_id"], id);

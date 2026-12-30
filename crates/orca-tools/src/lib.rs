@@ -868,7 +868,7 @@ mod tests {
     #[cfg(unix)]
     use orca_core::mcp_types::{McpServerConfig, McpTransportKind};
     use orca_core::tool_types::{
-        InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolStatus, truncate_output,
+        InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolStatus,
     };
     use std::collections::HashMap;
     use std::fs;
@@ -876,32 +876,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(unix)]
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn a_file_used_as_a_directory_is_an_error() {
-        let workspace = workspace_tempdir().unwrap();
-        fs::write(workspace.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        fs::create_dir(workspace.path().join("crates")).unwrap();
-        assert!(resolve_workspace_path(workspace.path(), Some("Cargo.toml/../crates")).is_err());
-    }
-
-    #[test]
-    fn a_missing_intermediate_directory_is_an_error() {
-        let workspace = workspace_tempdir().unwrap();
-        fs::create_dir(workspace.path().join("crates")).unwrap();
-        assert!(resolve_workspace_path(workspace.path(), Some("missing/../crates")).is_err());
-        assert!(resolve_workspace_path(workspace.path(), Some("missing/file.txt")).is_err());
-        assert!(resolve_workspace_path(workspace.path(), Some("crates/file.txt")).is_ok());
-    }
-
-    #[test]
-    fn an_empty_path_means_the_workspace_root() {
-        let workspace = workspace_tempdir().unwrap();
-        assert_eq!(
-            resolve_workspace_path(workspace.path(), Some("")).unwrap(),
-            workspace.path()
-        );
-    }
 
     #[test]
     fn relative_targets_are_normalized_against_verbatim_workspace_spellings() {
@@ -1248,47 +1222,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn read_after_reclone(new_session: bool) {
-        let fixture = workspace_tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap().join("workspace");
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("notes.txt"), "original").unwrap();
-        let accepted = root.canonicalize().unwrap();
-        assert!(
-            read_workspace_notes(&accepted)
-                .output
-                .unwrap()
-                .contains("original")
-        );
-        fs::rename(&root, root.with_file_name("previous")).unwrap();
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("notes.txt"), "recloned").unwrap();
-        let accepted = if new_session {
-            root.canonicalize().unwrap()
-        } else {
-            accepted
-        };
-        assert!(
-            read_workspace_notes(&accepted)
-                .output
-                .unwrap()
-                .contains("recloned")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_recloned_workspace_at_the_same_path_keeps_working() {
-        read_after_reclone(false);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_new_session_after_a_reclone_reads_normally() {
-        read_after_reclone(true);
-    }
-
-    #[cfg(unix)]
     #[test]
     fn a_workspace_root_swapped_after_resolution_is_refused() {
         let fixture = workspace_tempdir().unwrap();
@@ -1302,46 +1235,6 @@ mod tests {
         fs::rename(&root, fixture.path().join("previous")).unwrap();
         symlink(&neighbor, &root).unwrap();
         assert!(crate::workspace_read::open_read_file(&path).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_outward_link_in_a_parent_is_refused() {
-        let fixture = workspace_tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap().join("workspace");
-        let neighbor = fixture.path().join("neighbor");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&neighbor).unwrap();
-        fs::write(neighbor.join("file.txt"), "neighbor text").unwrap();
-        let link = root.join("folder");
-        symlink(&neighbor, &link).unwrap();
-
-        let request = ToolRequest {
-            id: "read".into(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("folder/file.txt".into()),
-            raw_arguments: None,
-        };
-        let result = read_file::execute(&request, &root, 4096);
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("escapes workspace")
-        );
-    }
-
-    #[test]
-    fn micro_compact_preserves_head_and_tail() {
-        let output = format!("{}{}{}", "a".repeat(80), "middle", "z".repeat(80));
-        let (truncated, was_truncated) = truncate_output(output, 80);
-        assert!(was_truncated);
-        assert!(truncated.starts_with("aaaa"));
-        assert!(truncated.contains("micro-compacted"));
-        assert!(truncated.ends_with("zzzz"));
     }
 
     #[test]
@@ -1420,28 +1313,6 @@ mod tests {
             }),
             "dynamic tools cannot shadow a builtin policy"
         );
-    }
-
-    #[test]
-    fn registry_resolves_list_files_to_discovery_capabilities() {
-        let reg = registry::default_tool_registry();
-        let resolved = reg.resolve("list_files").expect("list_files alias");
-
-        assert_eq!(resolved.tool.name(), "glob");
-        assert!(resolved.spec.capabilities.is_read_only());
-        assert_eq!(resolved.requested_name.as_str(), "list_files");
-    }
-
-    #[test]
-    fn model_visible_tools_hide_list_files_after_glob_exists() {
-        let reg = registry::default_tool_registry();
-        let names = reg
-            .model_visible_tools()
-            .map(|tool| tool.name().to_string())
-            .collect::<Vec<_>>();
-
-        assert!(names.contains(&"glob".to_string()));
-        assert!(!names.contains(&"list_files".to_string()));
     }
 
     #[test]
@@ -2072,19 +1943,6 @@ done
     }
 
     #[test]
-    fn readonly_batch_ignores_caller_supplied_write_action_for_read_tool() {
-        let request = ToolRequest {
-            id: "read".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Write,
-            target: Some("README.md".to_string()),
-            raw_arguments: None,
-        };
-
-        assert!(should_run_readonly_batch(2, &request));
-    }
-
-    #[test]
     fn canonical_action_kind_ignores_caller_supplied_read_for_shell() {
         let request = ToolRequest {
             id: "bash".to_string(),
@@ -2095,170 +1953,5 @@ done
         };
 
         assert_eq!(canonical_action_kind(&request), ActionKind::Shell);
-    }
-
-    #[test]
-    fn registry_executes_glob_with_pattern_and_path() {
-        let temp_dir = workspace_tempdir().expect("temp dir");
-        fs::create_dir_all(temp_dir.path().join("src/bin")).expect("fixture dir");
-        fs::write(temp_dir.path().join("src/lib.rs"), "lib").expect("fixture");
-        fs::write(temp_dir.path().join("src/bin/main.rs"), "main").expect("fixture");
-        fs::write(temp_dir.path().join("src/readme.md"), "readme").expect("fixture");
-        let reg = registry::default_tool_registry();
-        let request = ToolRequest {
-            id: "glob".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: Some("src".to_string()),
-            raw_arguments: Some(r#"{"pattern":"**/*.rs","path":"src"}"#.to_string()),
-        };
-
-        let result = reg.execute(&request, &registry::ToolContext::new(temp_dir.path()));
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(
-            result.output.as_deref(),
-            Some("src/bin/main.rs\nsrc/lib.rs")
-        );
-    }
-
-    #[test]
-    fn registry_executes_glob_with_workspace_prefixed_pattern_from_dot_path() {
-        let temp_dir = workspace_tempdir().expect("temp dir");
-        fs::create_dir_all(temp_dir.path().join("src/bin")).expect("fixture dir");
-        fs::write(temp_dir.path().join("src/lib.rs"), "lib").expect("fixture");
-        fs::write(temp_dir.path().join("src/bin/main.rs"), "main").expect("fixture");
-        fs::write(temp_dir.path().join("README.md"), "readme").expect("fixture");
-        let reg = registry::default_tool_registry();
-        let request = ToolRequest {
-            id: "glob".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: Some(".".to_string()),
-            raw_arguments: Some(r#"{"pattern":"src/**/*.rs","path":"."}"#.to_string()),
-        };
-
-        let result = reg.execute(&request, &registry::ToolContext::new(temp_dir.path()));
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(
-            result.output.as_deref(),
-            Some("src/bin/main.rs\nsrc/lib.rs")
-        );
-    }
-
-    #[test]
-    fn registry_executes_glob_with_no_matches() {
-        let temp_dir = workspace_tempdir().expect("temp dir");
-        fs::create_dir_all(temp_dir.path()).expect("fixture dir");
-        let reg = registry::default_tool_registry();
-        let request = ToolRequest {
-            id: "glob".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: Some("missing".to_string()),
-            raw_arguments: Some(r#"{"pattern":"*.rs","path":"missing"}"#.to_string()),
-        };
-
-        let result = reg.execute(&request, &registry::ToolContext::new(temp_dir.path()));
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(result.output.as_deref(), Some("(no matches)"));
-        assert_eq!(
-            result.kind,
-            orca_core::tool_types::ToolResultKind::NoMatches
-        );
-    }
-
-    #[test]
-    fn registry_executes_glob_with_fuzzy_query() {
-        let temp_dir = workspace_tempdir().expect("temp dir");
-        fs::create_dir_all(temp_dir.path().join("src/runtime/config")).expect("fixture dir");
-        fs::write(temp_dir.path().join("src/runtime/config/mod.rs"), "mod").expect("fixture");
-        let reg = registry::default_tool_registry();
-        let request = ToolRequest {
-            id: "glob".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: None,
-            raw_arguments: Some(r#"{"mode":"fuzzy","query":"rcm"}"#.to_string()),
-        };
-
-        let result = reg.execute(&request, &registry::ToolContext::new(temp_dir.path()));
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(result.kind, orca_core::tool_types::ToolResultKind::Success);
-        let output = result.output.expect("fuzzy output");
-        assert!(
-            output
-                .lines()
-                .any(|line| line == "src/runtime/config/mod.rs")
-        );
-    }
-
-    #[test]
-    fn registry_exposes_glob_fuzzy_schema() {
-        let reg = registry::default_tool_registry();
-        let glob = reg.resolve("glob").expect("glob tool").tool;
-        let schema = &glob.spec().input_schema;
-
-        assert_eq!(schema["properties"]["mode"]["anyOf"][0]["enum"][1], "fuzzy");
-        assert_eq!(schema["properties"]["query"]["anyOf"][0]["type"], "string");
-        assert_eq!(schema["properties"]["query"]["anyOf"][1]["type"], "null");
-        assert!(
-            schema["anyOf"]
-                .as_array()
-                .expect("anyOf")
-                .iter()
-                .any(|entry| entry["required"]
-                    .as_array()
-                    .expect("required")
-                    .iter()
-                    .any(|value| value == "query"))
-        );
-    }
-
-    #[test]
-    fn registry_executes_glob_with_truncated_kind() {
-        let temp_dir = workspace_tempdir().expect("temp dir");
-        fs::create_dir_all(temp_dir.path().join("src")).expect("fixture dir");
-        fs::write(temp_dir.path().join("src/alpha.rs"), "alpha").expect("fixture");
-        fs::write(temp_dir.path().join("src/bravo.rs"), "bravo").expect("fixture");
-        let request = ToolRequest {
-            id: "glob".to_string(),
-            name: ToolName::Glob,
-            action: ActionKind::Read,
-            target: Some("src".to_string()),
-            raw_arguments: Some(r#"{"pattern":"*.rs","path":"src"}"#.to_string()),
-        };
-
-        let result = glob::execute(&request, temp_dir.path(), 12);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(
-            result.kind,
-            orca_core::tool_types::ToolResultKind::Truncated
-        );
-        assert!(result.truncated);
-    }
-
-    #[test]
-    fn registry_executes_builtin_tool_by_registered_name() {
-        let temp_dir = workspace_tempdir().expect("temp dir");
-        fs::write(temp_dir.path().join("note.txt"), "hello registry\n").expect("fixture");
-        let reg = registry::default_tool_registry();
-        let request = ToolRequest {
-            id: "read".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("note.txt".to_string()),
-            raw_arguments: Some(r#"{"path":"note.txt"}"#.to_string()),
-        };
-        let ctx = registry::ToolContext::new(temp_dir.path());
-
-        let result = reg.execute(&request, &ctx);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(result.output.as_deref(), Some("hello registry\n"));
     }
 }

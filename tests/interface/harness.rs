@@ -151,9 +151,8 @@ fn harness_scripted_model_reports_a_panicking_reply() {
     assert!(!message.contains("thread(s) panicked"), "{message}");
 }
 
-#[test]
-fn harness_request_reads_the_latest_tool_result_and_saved_path() {
-    let request = |messages: Value| Request {
+fn request(messages: Value) -> Request {
+    Request {
         method: "POST".into(),
         path: "/chat/completions".into(),
         headers: Vec::new(),
@@ -161,7 +160,44 @@ fn harness_request_reads_the_latest_tool_result_and_saved_path() {
         multipart: None,
         received: Instant::now(),
         received_unix_ms: 0,
-    };
+    }
+}
+
+#[test]
+fn harness_poll_until_enforces_the_deadline_even_on_the_final_poll() {
+    // Drive the computed replies directly so the two request timestamps can
+    // straddle the exact deadline without spending 30 seconds on a timeout.
+    for (elapsed_ms, finished) in [(29_999, true), (30_000, true), (30_001, false)] {
+        let reply = Reply::poll_until(
+            "completion",
+            move |_, attempt| (attempt == 1 || !finished).then_some(Reply::Drop),
+            Reply::Hold,
+        );
+        let mut observation = request(json!([]));
+        let Reply::FromRequest(first) = reply else {
+            panic!("expected a computed poll");
+        };
+        let (Reply::Drop, Some(Reply::FromRequest(second))) = first(&observation) else {
+            panic!("expected a second poll");
+        };
+        observation.received += Duration::from_millis(elapsed_ms);
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| second(&observation)));
+        if elapsed_ms < 30_000 {
+            assert!(matches!(outcome, Ok((Reply::Hold, None))));
+        } else {
+            let Err(payload) = outcome else {
+                panic!("accepted a poll at {elapsed_ms} ms (finished: {finished})");
+            };
+            assert_eq!(
+                panic_message(payload),
+                "timed out after 30s waiting for completion (2 polls)"
+            );
+        }
+    }
+}
+
+#[test]
+fn harness_request_reads_the_latest_tool_result_and_saved_path() {
     let notice = "preview\n\n[42 bytes omitted. The full result is saved at /a folder/one;two.txt; \
                   read it with read_file using unit=bytes, offset and limit, or search it with grep.]";
     let envelope = json!({"task_id": "task-2", "next_cursor": 8000});
@@ -538,6 +574,12 @@ fn harness_runs_ignore_the_callers_risso_environment() {
         ("RISSO_HOME", env.home().into()),
         ("ORCA_HOME", env.home().into()),
         ("HOME", env.account().into()),
+        ("GIT_CONFIG_GLOBAL", env.account().join(".gitconfig").into()),
+        (
+            "GIT_CONFIG_SYSTEM",
+            env.account().join("gitconfig-system").into(),
+        ),
+        ("XDG_CONFIG_HOME", env.account().join(".config").into()),
         ("NO_PROXY", "127.0.0.1,localhost".into()),
         ("RISSO_API_KEY", TEST_KEY.into()),
         ("RISSO_PRICING_URL", "off".into()),
@@ -556,7 +598,14 @@ fn harness_runs_ignore_the_callers_risso_environment() {
             "{name}"
         );
     }
-    for name in ["RISSO_HOME", "ORCA_HOME", "HOME"] {
+    for name in [
+        "RISSO_HOME",
+        "ORCA_HOME",
+        "HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "XDG_CONFIG_HOME",
+    ] {
         let value = changes[&env_key(name)].as_deref().unwrap();
         assert!(
             Path::new(value).starts_with(env.root()),
@@ -564,6 +613,16 @@ fn harness_runs_ignore_the_callers_risso_environment() {
             env.root().display()
         );
     }
+    assert!(
+        std::fs::read(env.account().join("gitconfig-system"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        std::fs::read(env.account().join(".config/git/ignore"))
+            .unwrap()
+            .is_empty()
+    );
     // Every variable of this process that could steer a run is removed or
     // replaced; none reaches the run as the caller set it.
     for (name, _) in std::env::vars_os() {
@@ -587,13 +646,36 @@ fn harness_runs_ignore_the_callers_risso_environment() {
     assert_eq!(command.get_current_dir(), Some(env.workspace().as_path()));
 }
 
-/// Whether a variable could steer a run away from what its test scripted:
-/// Risso's and Orca's settings, DeepSeek's, the web search key and proxies.
+// Keep this list independent of the product's Git guard. The first group is
+// from git rev-parse --local-env-vars, the last three locate ignore rules.
+const GIT_VARIABLES: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "XDG_CONFIG_HOME",
+];
+
+/// Whether a variable could steer a run away from what its test scripted.
 fn steers_a_run(name: impl AsRef<OsStr>) -> bool {
     let name = name.as_ref().to_string_lossy().to_ascii_uppercase();
     ["RISSO_", "ORCA_", "DEEPSEEK_"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+        || GIT_VARIABLES.contains(&name.as_str())
         || [
             "HTTP_PROXY",
             "HTTPS_PROXY",
@@ -615,7 +697,7 @@ fn env_key(name: impl AsRef<OsStr>) -> String {
 }
 
 #[test]
-fn harness_scrub_covers_each_prefix_proxy_and_the_search_key_in_any_case() {
+fn harness_scrub_covers_prefixes_proxies_search_and_git_in_any_case() {
     // A fixed list: `harness_runs_ignore_the_callers_risso_environment` checks
     // only the variables this process happens to have, and CI sets none.
     for name in [
@@ -635,17 +717,72 @@ fn harness_scrub_covers_each_prefix_proxy_and_the_search_key_in_any_case() {
         "no_proxy",
         "BRAVE_SEARCH_API_KEY",
         "brave_search_api_key",
-    ] {
+        "Git_Work_Tree",
+        "git_config_global",
+        "xdg_config_home",
+    ]
+    .into_iter()
+    .chain(GIT_VARIABLES.iter().copied())
+    {
         assert!(
             is_scrubbed(OsStr::new(name)),
             "the caller's {name} would reach a run"
         );
     }
-    for name in ["PATH", "HOME"] {
+    for name in [
+        "PATH",
+        "HOME",
+        "GIT_CONFIG_NOSYSTEM",
+        "XDG_DATA_HOME",
+        "USERPROFILE",
+    ] {
         assert!(
             !is_scrubbed(OsStr::new(name)),
             "the scrub must leave {name} alone"
         );
+    }
+}
+
+#[test]
+fn harness_scrub_removes_or_replaces_only_the_matching_injected_variables() {
+    let env = TestEnv::new();
+    let names = [
+        "risso_model",
+        "PATH",
+        "Orca_Home",
+        "DEEPSEEK_API_KEY",
+        "https_proxy",
+        "SystemRoot",
+        "BRAVE_SEARCH_API_KEY",
+        "Git_Index_File",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "XDG_CONFIG_HOME",
+    ];
+    let variables = names.map(|name| (OsString::from(name), OsString::from("caller")));
+    let command = env.workspace_command("git", variables);
+    let changes: HashMap<_, _> = command
+        .get_envs()
+        .map(|(name, value)| (env_key(name), value))
+        .collect();
+    for name in names {
+        let key = env_key(name);
+        match name {
+            "PATH" | "SystemRoot" => assert!(!changes.contains_key(&key), "must inherit {name}"),
+            "GIT_CONFIG_GLOBAL" => assert_eq!(
+                changes[&key],
+                Some(env.account().join(".gitconfig").as_os_str())
+            ),
+            "GIT_CONFIG_SYSTEM" => assert_eq!(
+                changes[&key],
+                Some(env.account().join("gitconfig-system").as_os_str())
+            ),
+            "XDG_CONFIG_HOME" => assert_eq!(
+                changes[&key],
+                Some(env.account().join(".config").as_os_str())
+            ),
+            _ => assert_eq!(changes.get(&key), Some(&None), "must remove {name}"),
+        }
     }
 }
 

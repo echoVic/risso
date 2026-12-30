@@ -10,6 +10,7 @@ mod risso;
 mod scripted_model;
 
 mod commands;
+mod files;
 mod harness;
 mod model;
 mod turn;

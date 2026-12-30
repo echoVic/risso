@@ -301,22 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn a_multi_line_edit_matches_a_crlf_file() {
-        let (result, text) = edit_text("a\r\nb\r\nc\r\n", "a\nb", "x\ny");
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(text, "x\r\ny\r\nc\r\n");
-        assert_eq!(
-            result.file_change_preview.as_deref(),
-            Some(&build_file_change_preview(
-                "test.txt",
-                Some("a\r\nb\r\nc\r\n"),
-                Some(&text),
-            ))
-        );
-    }
-
-    #[test]
     fn old_text_with_crlf_still_matches_a_crlf_file() {
         let (result, text) = edit_text("a\r\nb\r\nc\r\n", "a\r\nb", "x\r\ny");
 
@@ -338,14 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn an_lf_file_is_edited_as_before() {
-        let (result, text) = edit_text("a\nb\nc\n", "a\nb", "x\ny");
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(text, "x\ny\nc\n");
-    }
-
-    #[test]
     fn a_file_without_crlf_majority_is_edited_byte_exactly() {
         for (original, old, new, expected) in [
             ("a\rb\rc", "a\rb", "x\ry", "x\ry\rc"),
@@ -357,158 +333,6 @@ mod tests {
             assert_eq!(result.status, ToolStatus::Completed);
             assert_eq!(text, expected);
         }
-    }
-
-    #[test]
-    fn successful_edit_via_raw_arguments() {
-        let dir = temp_dir("raw-args");
-        let file = dir.join("test.txt");
-        fs::write(&file, "hello world\n").unwrap();
-
-        let raw = r#"{"path":"test.txt","old_text":"hello","new_text":"hi"}"#;
-        let req = make_request(None, Some(raw));
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "hi world\n");
-    }
-
-    #[test]
-    fn successful_edit_via_dsl_target() {
-        let dir = temp_dir("dsl");
-        let file = dir.join("note.txt");
-        fs::write(&file, "foo bar baz\n").unwrap();
-
-        let req = make_request(Some("note.txt :: foo => qux"), None);
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "qux bar baz\n");
-    }
-
-    #[test]
-    fn fails_when_old_text_not_found() {
-        let dir = temp_dir("not-found");
-        let file = dir.join("test.txt");
-        fs::write(&file, "hello world\n").unwrap();
-
-        let raw = r#"{"path":"test.txt","old_text":"missing","new_text":"x"}"#;
-        let req = make_request(None, Some(raw));
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(result.error.as_deref().unwrap().contains("not found"));
-        assert_eq!(fs::read_to_string(&file).unwrap(), "hello world\n");
-    }
-
-    #[test]
-    fn fails_when_old_text_matches_multiple() {
-        let dir = temp_dir("multi-match");
-        let file = dir.join("test.txt");
-        fs::write(&file, "aaa\naaa\n").unwrap();
-
-        let raw = r#"{"path":"test.txt","old_text":"aaa","new_text":"bbb"}"#;
-        let req = make_request(None, Some(raw));
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(result.error.as_deref().unwrap().contains("multiple"));
-        assert_eq!(fs::read_to_string(&file).unwrap(), "aaa\naaa\n");
-    }
-
-    #[test]
-    fn fails_when_old_text_is_empty() {
-        let dir = temp_dir("empty-old");
-        let file = dir.join("test.txt");
-        fs::write(&file, "content\n").unwrap();
-
-        let raw = r#"{"path":"test.txt","old_text":"","new_text":"x"}"#;
-        let req = make_request(None, Some(raw));
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(result.error.as_deref().unwrap().contains("empty"));
-    }
-
-    #[test]
-    fn fails_when_file_does_not_exist() {
-        let dir = temp_dir("no-file");
-
-        let raw = r#"{"path":"nonexistent.txt","old_text":"x","new_text":"y"}"#;
-        let req = make_request(None, Some(raw));
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(result.error.as_deref().unwrap().contains("failed to read"));
-    }
-
-    #[test]
-    fn fails_with_invalid_json_arguments() {
-        let dir = temp_dir("bad-json");
-
-        let req = make_request(None, Some("not json"));
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("invalid edit arguments")
-        );
-    }
-
-    #[test]
-    fn raw_arguments_takes_precedence_over_target() {
-        let dir = temp_dir("precedence");
-        let file = dir.join("a.txt");
-        fs::write(&file, "old content\n").unwrap();
-
-        let raw = r#"{"path":"a.txt","old_text":"old","new_text":"new"}"#;
-        let req = ToolRequest {
-            id: "test".to_string(),
-            name: ToolName::Edit,
-            action: ActionKind::Write,
-            target: Some("a.txt :: something => else".to_string()),
-            raw_arguments: Some(raw.to_string()),
-        };
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(fs::read_to_string(&file).unwrap(), "new content\n");
-    }
-
-    #[test]
-    fn oversized_file_is_rejected_before_exact_match_scan() {
-        const EXPECTED_EDIT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
-
-        let dir = temp_dir("oversized");
-        let file = dir.join("large.txt");
-        let handle = fs::File::create(&file).expect("create sparse fixture");
-        handle
-            .set_len(EXPECTED_EDIT_LIMIT_BYTES + 1)
-            .expect("size sparse fixture");
-        let raw = r#"{"path":"large.txt","old_text":"missing","new_text":"replacement"}"#;
-        let req = make_request(None, Some(raw));
-
-        let result = execute(&req, &dir);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("too large")),
-            "unexpected error: {:?}",
-            result.error
-        );
-        assert_eq!(
-            fs::metadata(file)
-                .expect("oversized fixture metadata")
-                .len(),
-            EXPECTED_EDIT_LIMIT_BYTES + 1
-        );
     }
 
     #[test]
@@ -540,25 +364,6 @@ mod tests {
         let raw = r#"{"path":"pages.py","old_text":"missing","new_text":"b"}"#;
 
         assert!(preview(&make_request(None, Some(raw)), &dir).is_none());
-    }
-
-    #[test]
-    fn successful_edit_emits_committed_file_change_preview() {
-        let dir = temp_dir("preview");
-        let file = dir.join("preview.txt");
-        fs::write(&file, "old\nsame\n").expect("write preview fixture");
-        let raw = r#"{"path":"preview.txt","old_text":"old","new_text":"new"}"#;
-        let req = make_request(None, Some(raw));
-
-        let result = execute(&req, &dir);
-
-        let preview = result.file_change_preview.expect("successful edit preview");
-        let FileChangePreview::UnifiedDiff { text, truncated } = preview.as_ref() else {
-            panic!("small edit should render a unified diff");
-        };
-        assert!(!*truncated);
-        assert!(text.contains("-old"));
-        assert!(text.contains("+new"));
     }
 
     /// Links inside the workspace: an edit never follows one out of it, nor

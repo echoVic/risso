@@ -579,60 +579,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn readonly_batch_requested_events_derive_provider_targets() {
-        let cwd = tempfile::tempdir().unwrap();
-        std::fs::write(cwd.path().join("notes.txt"), "hello").unwrap();
-        let requests = [ToolRequest {
-            id: "provider-read".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: None,
-            raw_arguments: Some(r#"{"path":"notes.txt"}"#.to_string()),
-        }];
-        let mut events = EventFactory::new("readonly-target".to_string());
-        let mut bytes = Vec::new();
-        let execution = execute_readonly_batch(RuntimeReadonlyBatchContext {
-            spill_directory: None,
-            cwd: cwd.path(),
-            workspace_read_root: None,
-            events: &mut events,
-            sink: &mut EventSink::new(&mut bytes, OutputFormat::Jsonl),
-            tool_requests: &requests,
-            emit_deltas: true,
-            mcp_registry: &McpRegistry::default(),
-            hooks: &HookRunner::default(),
-            cancel: &CancelToken::new(),
-            output_truncation: ToolOutputTruncation::default(),
-            max_parallel: 2,
-            network: None,
-            provider_response_ingress: None,
-        })
-        .unwrap();
-        assert!(execution.event_error.is_none());
-        assert_eq!(
-            execution.results[0].status,
-            ToolStatus::Completed,
-            "{:?}",
-            execution.results[0]
-        );
-        let events = String::from_utf8(bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .collect::<Vec<_>>();
-        let requested = events
-            .iter()
-            .find(|event| event["type"] == "tool.call.requested")
-            .unwrap();
-        assert_eq!(requested["payload"]["action"], "read");
-        assert_eq!(requested["payload"]["target"], "notes.txt");
-        assert_eq!(
-            requested["payload"]["raw_arguments"],
-            requests[0].raw_arguments.as_deref().unwrap()
-        );
-    }
-
     #[derive(Debug, Default)]
     struct RecordingReadonlyBatchIngress {
         batches: Mutex<Vec<Vec<String>>>,

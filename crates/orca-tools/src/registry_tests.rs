@@ -490,16 +490,6 @@ fn read_document_is_a_network_tool_outside_the_read_batch() {
 }
 
 #[test]
-fn web_search_schema_exposes_fresh_days() {
-    let registry = default_tool_registry();
-    let web_search = registry.resolve("web_search").expect("web search tool");
-    let properties = &web_search.spec.input_schema["properties"];
-
-    assert_eq!(properties["fresh_days"]["type"], "integer");
-    assert!(properties.get("freshness").is_none());
-}
-
-#[test]
 fn registry_control_semantics_are_conservative_by_resolved_identity() {
     let registry = default_tool_registry();
 
@@ -669,29 +659,6 @@ fn git_status_is_refused_outside_the_runtime() {
 }
 
 #[test]
-fn registry_rejects_arguments_that_do_not_match_tool_schema() {
-    let registry = default_tool_registry();
-    let result = registry.execute(
-        &request(
-            ToolName::UpdatePlan,
-            r#"{"plan":[{"completed":"Inspect references"}]}"#,
-        ),
-        &ToolContext::new(Path::new(".")),
-    );
-
-    assert_eq!(result.status, orca_core::tool_types::ToolStatus::Failed);
-    assert!(
-        result
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("tool arguments failed schema validation"),
-        "error={:?}",
-        result.error
-    );
-}
-
-#[test]
 fn update_goal_schema_accepts_structured_evidence_and_blocker() {
     validate_tool_request(
         default_tool_registry(),
@@ -713,6 +680,41 @@ fn update_goal_schema_accepts_structured_evidence_and_blocker() {
         ),
     )
     .expect("structured terminal evidence must match advertised schema");
+}
+
+#[test]
+fn list_files_accepts_a_path_without_a_pattern_in_validation_and_execution() {
+    let registry = default_tool_registry();
+    let workspace = crate::workspace_tempdir().unwrap();
+    let dir = workspace.path().join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "").unwrap();
+    let ctx = ToolContext::new(workspace.path());
+
+    for args in [r#"{"path":"dir"}"#, r#"{"path":"dir","pattern":"*"}"#] {
+        let mut list = request(ToolName::ListFiles, args);
+        list.target = Some("dir".into());
+        let validation = validate_tool_request(registry, &list);
+        let result = registry.execute(&list, &ctx);
+        assert_eq!(validation, Ok(()), "{args}: {result:?}");
+        assert_eq!(
+            result.output.as_deref(),
+            Some("notes.txt"),
+            "{args}: {result:?}"
+        );
+    }
+
+    for args in [r#"{"path":42}"#, r#"{"path":"dir","extra":true}"#] {
+        let list = request(ToolName::ListFiles, args);
+        assert!(validate_tool_request(registry, &list).is_err(), "{args}");
+        assert_eq!(
+            registry.execute(&list, &ctx).kind,
+            orca_core::tool_types::ToolResultKind::InvalidInput,
+            "{args}"
+        );
+    }
+    let glob = request(ToolName::Glob, r#"{"path":"dir"}"#);
+    assert!(validate_tool_request(registry, &glob).is_err());
 }
 
 #[test]
@@ -771,6 +773,226 @@ fn validation_errors_teach_allowed_and_required_properties() {
 }
 
 #[test]
+fn optional_nulls_are_omitted_only_for_builtin_arguments_that_reject_null() {
+    let mut registry = tool_registry_for_session(
+        None,
+        &[],
+        false,
+        orca_core::config::AlarmsConfig {
+            interactive: true,
+            ..Default::default()
+        },
+    );
+    let schema = json!({"type":"object", "properties":{"offset":{"type":"integer"}}});
+    registry.register(McpProxyTool::new(McpTool {
+        server: "docs".into(),
+        name: "search".into(),
+        schema_name: "mcp__docs__search".into(),
+        description: None,
+        input_schema: schema.clone(),
+        read_only: true,
+    }));
+    // apply_patch is off here. request_user_input maps to a built-in
+    // ToolName even though this session registers an external executor.
+    for name in ["lookup", "apply_patch", "request_user_input"] {
+        registry.register(ExternalTool::new(ExternalToolConfig {
+            name: name.into(),
+            description: "Check an offset".into(),
+            action_kind: ActionKind::Read,
+            command: "lookup".into(),
+            schema: schema.clone(),
+        }));
+    }
+    let normalize = |name, args| {
+        crate::schema::normalize_tool_request(&registry, &request(name, args)).unwrap()
+    };
+
+    // An explicit null removes a schedule's model pin. The optional mode
+    // has no such meaning, and its enum accepts only strings.
+    let schedule = normalize(
+        ToolName::Schedule,
+        r#"{"action":"update","model":null,"mode":null}"#,
+    );
+    assert_eq!(
+        parse_arguments(&schedule).unwrap(),
+        json!({"action":"update", "model":null})
+    );
+    validate_tool_request(&registry, &schedule).unwrap();
+
+    for name in [
+        ToolName::Mcp("mcp__docs__search".into()),
+        ToolName::External("lookup".into()),
+        ToolName::plain("apply_patch"),
+        ToolName::RequestUserInput,
+    ] {
+        let args = r#"{ "offset": null }"#;
+        let call = normalize(name, args);
+        assert_eq!(call.raw_arguments.as_deref(), Some(args), "{:?}", call.name);
+        assert_eq!(
+            validate_tool_request(&registry, &call).unwrap_err(),
+            "$.offset: expected integer, got null"
+        );
+    }
+
+    let bad_path = normalize(
+        ToolName::ReadFile,
+        r#"{"path":null,"offset":null,"unknown":null}"#,
+    );
+    assert_eq!(
+        parse_arguments(&bad_path).unwrap(),
+        json!({"path":null,"unknown":null})
+    );
+    assert!(
+        validate_tool_request(&registry, &bad_path)
+            .unwrap_err()
+            .contains("unexpected property")
+    );
+    let required = normalize(ToolName::ReadFile, r#"{"path":null}"#);
+    assert_eq!(
+        validate_tool_request(&registry, &required).unwrap_err(),
+        "$.path: expected string, got null"
+    );
+    let nested = normalize(
+        ToolName::Schedule,
+        r#"{"action":"update","at":{"time":"09:30","days":null}}"#,
+    );
+    assert!(
+        validate_tool_request(&registry, &nested)
+            .unwrap_err()
+            .contains("$.at.days")
+    );
+}
+
+#[test]
+fn registry_omits_null_read_options_even_for_direct_calls() {
+    let registry = default_tool_registry();
+    let workspace = crate::workspace_tempdir().unwrap();
+    std::fs::write(workspace.path().join("note"), "line one\nline two").unwrap();
+    let read = request(
+        ToolName::ReadFile,
+        r#"{"path":"note","offset":null,"limit":null,"unit":null}"#,
+    );
+    validate_tool_request(registry, &read).unwrap();
+    let result = registry.execute(&read, &ToolContext::new(workspace.path()));
+    assert_eq!(
+        result.output.as_deref(),
+        Some("line one\nline two"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn glob_accepts_null_mode_with_a_pattern_including_all_strict_fields() {
+    let registry = default_tool_registry();
+    let glob = request(
+        ToolName::Glob,
+        r#"{"mode":null,"pattern":"*","query":null,"path":null,"offset":null,"head_limit":null}"#,
+    );
+    validate_tool_request(registry, &glob).unwrap();
+    let missing = request(ToolName::Glob, r#"{"mode":null,"query":"file"}"#);
+    assert!(validate_tool_request(registry, &missing).is_err());
+}
+
+#[test]
+fn validator_null_branch_only_accepts_null() {
+    let registry = default_tool_registry();
+    let check = |args| validate_tool_request(registry, &request(ToolName::Glob, args));
+    let error = check(r#"{"pattern":"*","path":5}"#).unwrap_err();
+    assert!(
+        error.contains("$.path: expected null, got number"),
+        "{error}"
+    );
+    check(r#"{"pattern":"*","head_limit":null}"#).unwrap();
+    check(r#"{"pattern":"*","head_limit":10}"#).unwrap();
+    let error = check(r#"{"pattern":"*","head_limit":"abc"}"#).unwrap_err();
+    assert!(
+        error.contains("$.head_limit: expected integer, got string"),
+        "{error}"
+    );
+    assert!(
+        error.contains("$.head_limit: expected null, got string"),
+        "{error}"
+    );
+}
+
+#[test]
+fn validator_ignores_unknown_type_names_including_in_type_lists() {
+    for (kind, value) in [
+        (json!("OBJECT"), json!({})),
+        (json!("int"), json!(5)),
+        (json!(["string", "any"]), json!(false)),
+    ] {
+        let schema = json!({"type": kind});
+        assert_eq!(validate_value("$", &value, &schema), Ok(()), "{schema}");
+    }
+}
+
+#[test]
+fn validator_type_lists_without_names_leave_the_value_unconstrained() {
+    for types in [json!([]), json!([null, 7, {"type": "string"}])] {
+        let schema = json!({"type": types});
+        assert_eq!(
+            validate_value("$.q", &json!("text"), &schema),
+            Ok(()),
+            "{schema}"
+        );
+    }
+    let mixed = json!({"type": [null, "integer"]});
+    assert_eq!(
+        validate_value("$.q", &json!("text"), &mixed).unwrap_err(),
+        "$.q: expected integer, got string"
+    );
+}
+
+#[test]
+fn validator_checks_structure_under_unknown_types() {
+    let schema = json!({
+        "type": "OBJECT",
+        "required": ["lines"],
+        "additionalProperties": false,
+        "properties": {"lines": {"type": "list", "items": {"type": "string"}}}
+    });
+    validate_value("$", &json!({"lines": ["text"]}), &schema).unwrap();
+    for (value, reason) in [
+        (json!({}), r#"missing required property "lines""#),
+        (
+            json!({"lines": [], "extra": 1}),
+            r#"unexpected property "extra""#,
+        ),
+        (
+            json!({"lines": [1]}),
+            "$.lines[0]: expected string, got number",
+        ),
+    ] {
+        let error = validate_value("$", &value, &schema).unwrap_err();
+        assert!(error.contains(reason), "{value}: {error}");
+    }
+}
+
+#[test]
+fn validator_type_lists_check_the_value_and_its_children() {
+    let model = json!({"type": ["string", "null"]});
+    validate_value("$.model", &json!("flash"), &model).unwrap();
+    validate_value("$.model", &Value::Null, &model).unwrap();
+    assert_eq!(
+        validate_value("$.model", &json!(false), &model).unwrap_err(),
+        "$.model: expected string or null, got boolean"
+    );
+
+    let section = json!({
+        "type": ["object", "null"],
+        "properties": {"read": {"type": ["array", "null"], "items": {"type": "string"}}}
+    });
+    for value in [Value::Null, json!({"read": null}), json!({"read": ["dir"]})] {
+        validate_value("$.section", &value, &section).unwrap();
+    }
+    assert_eq!(
+        validate_value("$.section", &json!({"read": [1]}), &section).unwrap_err(),
+        "$.section.read[0]: expected string, got number"
+    );
+}
+
+#[test]
 fn validator_rejects_arguments_that_match_multiple_one_of_branches() {
     let schema = serde_json::json!({
         "type": "object",
@@ -784,13 +1006,7 @@ fn validator_rejects_arguments_that_match_multiple_one_of_branches() {
         ],
         "additionalProperties": false
     });
-    let result = validate_arguments(
-        &request(
-            ToolName::plain("custom_oneof"),
-            r#"{"path":"README.md","id":1}"#,
-        ),
-        &schema,
-    );
+    let result = validate_value("$", &json!({"path":"README.md","id":1}), &schema);
 
     assert!(
         result
@@ -814,10 +1030,7 @@ fn validator_accepts_arguments_that_match_any_of_branch() {
         "additionalProperties": false
     });
 
-    let result = validate_arguments(
-        &request(ToolName::plain("custom_anyof"), r#"{"path":"README.md"}"#),
-        &schema,
-    );
+    let result = validate_value("$", &json!({"path":"README.md"}), &schema);
 
     assert!(result.is_ok(), "result={result:?}");
 }
@@ -837,7 +1050,7 @@ fn validator_rejects_arguments_that_match_no_any_of_branch() {
         "additionalProperties": false
     });
 
-    let result = validate_arguments(&request(ToolName::plain("custom_anyof"), r#"{}"#), &schema);
+    let result = validate_value("$", &json!({}), &schema);
 
     assert!(
         result
@@ -979,85 +1192,6 @@ fn package3_task_tools_are_model_visible_with_safe_action_kinds() {
             .expect("properties")
             .contains_key("shell_id"),
         "task_stop should accept package 3's deprecated shell_id alias"
-    );
-}
-
-#[test]
-fn bash_is_the_only_model_visible_command_entry_point() {
-    let registry = default_tool_registry();
-
-    assert!(
-        registry.resolve("exec_command").is_none(),
-        "exec_command must not survive as a second start entry point"
-    );
-    assert!(
-        registry.resolve("write_stdin").is_none(),
-        "write_stdin mixed writing with reading and waiting"
-    );
-
-    let bash = registry.resolve("bash").expect("bash");
-    assert!(bash.tool.spec().exposure.is_model_visible());
-    assert_eq!(bash.tool.action_kind(), ActionKind::Shell);
-    assert!(
-        !bash
-            .tool
-            .is_concurrent_safe(&request(ToolName::Bash, r#"{"command":"sleep 1"}"#,))
-    );
-
-    let command_starters = registry
-        .model_visible_tools()
-        .filter(|tool| tool.action_kind() == ActionKind::Shell)
-        .map(|tool| tool.name().to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        command_starters,
-        vec!["bash".to_string()],
-        "exactly one model-visible tool may start a process"
-    );
-}
-
-#[test]
-fn bash_schema_separates_waiting_from_the_execution_deadline() {
-    let registry = default_tool_registry();
-    let bash = registry.get("bash").expect("bash");
-    let properties = bash.spec().input_schema["properties"]
-        .as_object()
-        .expect("bash properties");
-
-    for field in [
-        "command",
-        "workdir",
-        "terminal",
-        "yield_time_ms",
-        "timeout_ms",
-        "lifetime",
-        "max_output_tokens",
-    ] {
-        assert!(properties.contains_key(field), "bash is missing {field}");
-    }
-    assert!(
-        !properties.contains_key("run_in_background"),
-        "every command can outlive the call; a background flag would imply otherwise"
-    );
-    assert_eq!(
-        bash.spec().input_schema["required"],
-        json!(["command"]),
-        "only the command itself is required"
-    );
-    let yield_description = properties["yield_time_ms"]["description"]
-        .as_str()
-        .expect("yield_time_ms description");
-    assert!(
-        yield_description.contains("pipe") && yield_description.contains("10000"),
-        "ordinary pipe commands should advertise the longer inline wait: {yield_description}"
-    );
-    assert!(
-        yield_description.contains("pty") && yield_description.contains("1000"),
-        "interactive pty commands should preserve the short default: {yield_description}"
-    );
-    assert!(
-        yield_description.contains("0 returns"),
-        "explicit immediate yielding should remain documented: {yield_description}"
     );
 }
 

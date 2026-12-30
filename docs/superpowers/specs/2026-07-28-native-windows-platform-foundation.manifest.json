@@ -900,14 +900,14 @@
       "tools-grep-test-unix-fixture",
       "crates/orca-tools/src/grep.rs",
       "unix_std_api",
-      5,
+      1,
       "windows-test-portability"
     ],
     [
       "process-helper-shells",
       "crates/orca-tools/src/process.rs",
       "unix_shell_spawn",
-      9,
+      8,
       "process-ownership-plan"
     ],
     [
@@ -1023,6 +1023,20 @@
       "windows-test-portability"
     ],
     [
+      "e2e-files-fake-git-mode",
+      "tests/e2e/files.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "e2e-files-git-process-exit-check",
+      "tests/e2e/files.rs",
+      "unix_libc_process",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "risso-run-limit-kill-unix-libc",
       "tests/support/risso.rs",
       "unix_libc_process",
@@ -1037,8 +1051,8 @@
       "windows-test-portability"
     ],
     [
-      "e2e-files-unix-links",
-      "tests/e2e/files.rs",
+      "risso-file-fixture-unix-link-and-permissions",
+      "tests/support/risso.rs",
       "unix_std_api",
       2,
       "windows-test-portability"

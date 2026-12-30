@@ -5,7 +5,7 @@
 //! A [`TestEnv`] is one test's own folder with a Risso home, an account home
 //! and a workspace named `work space`, as people's folders have spaces.
 //! [`TestEnv::command`] starts the binary there without the caller's Risso,
-//! Orca, DeepSeek and proxy settings, so a developer's shell cannot steer a
+//! Orca, DeepSeek, Git and proxy settings, so a developer's shell cannot steer a
 //! run. [`Exec`] runs `risso exec` against a [`ScriptedModel`] and returns
 //! what a client of it sees: the exit code, stdout, stderr and the JSONL
 //! events.
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 
+use orca_tools::git_guard::GIT_REPOSITORY_ENV;
 use orca_tools::{TEST_BRAVE_ORIGIN, TEST_EXA_ORIGIN};
 
 use crate::scripted_model::ScriptedModel;
@@ -47,6 +48,10 @@ const SCRUBBED_PREFIXES: [&str; 3] = ["RISSO_", "ORCA_", "DEEPSEEK_"];
 /// Proxy variables, in any case: a proxy would carry the run's requests past
 /// the scripted model.
 const PROXY_VARIABLES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+/// Configuration locations that can point Git and grep at the caller's
+/// global ignore rules even with the test's own account home.
+const GIT_CONFIG_LOCATIONS: [&str; 3] =
+    ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"];
 /// The product's web search key: a caller's key would send a search to Brave.
 const WEB_SEARCH_KEY: &str = "BRAVE_SEARCH_API_KEY";
 /// How many lines of output, and events, a failure message shows.
@@ -101,6 +106,21 @@ impl TestEnv {
             fs::create_dir(&folder)
                 .unwrap_or_else(|error| panic!("create {}: {error}", folder.display()));
         }
+        // Answer global_excludes_path's first lookup. On Windows its next
+        // choice is the real profile's .gitconfig even with HOME redirected.
+        let account = env.account();
+        let git = account.join(".config").join("git");
+        fs::create_dir_all(&git).expect("create fixture Git config folder");
+        let ignore = git.join("ignore");
+        fs::write(&ignore, "").expect("create empty global ignore file");
+        fs::write(account.join("gitconfig-system"), "").expect("create empty system Git config");
+        // Quote spaces and comment characters, and escape Windows backslashes.
+        let quoted = serde_json::to_string(&ignore).expect("quote fixture ignore path");
+        fs::write(
+            account.join(".gitconfig"),
+            format!("[core]\nexcludesFile = {quoted}\n"),
+        )
+        .expect("set fixture global ignore file");
         env.write("README.md", "# Test workspace\n");
         env
     }
@@ -127,6 +147,11 @@ impl TestEnv {
 
     /// Writes a file of the workspace, creating its folders.
     pub fn write(&self, relative: &str, contents: &str) {
+        self.write_bytes(relative, contents.as_bytes());
+    }
+
+    /// Writes exact bytes, including invalid UTF-8 and NULs.
+    pub fn write_bytes(&self, relative: &str, contents: &[u8]) {
         let path = self.workspace().join(relative);
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)
@@ -134,6 +159,172 @@ impl TestEnv {
         }
         fs::write(&path, contents)
             .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+    }
+
+    /// A symlink in the workspace. Keep the target as given, including
+    /// relative paths (from the link's parent) and dangling links.
+    #[cfg(unix)]
+    pub fn link(&self, target: impl AsRef<Path>, relative: &str) {
+        std::os::unix::fs::symlink(target, self.workspace().join(relative))
+            .unwrap_or_else(|error| panic!("symlink {relative}: {error}"));
+    }
+
+    /// Use a junction for an existing folder. A folder target that does not
+    /// exist yet gets a file symlink, just like a file target. File symlinks
+    /// require Developer Mode or the create-symbolic-links privilege.
+    #[cfg(windows)]
+    pub fn link(&self, target: impl AsRef<Path>, relative: &str) {
+        let link = self.workspace().join(relative);
+        let resolved = link.parent().unwrap().join(&target);
+        if resolved.is_dir() {
+            let output = Command::new("cmd.exe")
+                .args(["/D", "/S", "/C", "mklink", "/J"])
+                .arg(link)
+                .arg(resolved)
+                .output()
+                .expect("invoke mklink /J");
+            assert!(
+                output.status.success(),
+                "mklink /J for {relative} failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            std::os::windows::fs::symlink_file(target, link).unwrap_or_else(|error| {
+                panic!(
+                    "file symlink {relative}: {error}. Windows requires Developer Mode or the \
+                     create-symbolic-links privilege"
+                )
+            });
+        }
+    }
+
+    /// Both names are relative to the workspace.
+    pub fn hard_link(&self, original: &str, relative: &str) {
+        fs::hard_link(
+            self.workspace().join(original),
+            self.workspace().join(relative),
+        )
+        .unwrap_or_else(|error| panic!("hard link {relative} to {original}: {error}"));
+    }
+
+    #[cfg(unix)]
+    fn expect_denied<T>(probe: io::Result<T>, operation: &str) -> io::Error {
+        let Err(error) = probe else {
+            panic!(
+                "{operation} succeeded despite fixture permissions. These tests require a user without DAC override (for example, not root)."
+            );
+        };
+        assert_eq!(
+            error.kind(),
+            ErrorKind::PermissionDenied,
+            "{operation}: {error}"
+        );
+        error
+    }
+
+    /// Return the OS error the tool should report for this file.
+    #[cfg(unix)]
+    pub fn make_unreadable(&self, relative: &str) -> io::Error {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = self.workspace().join(relative);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))
+            .expect("make fixture unreadable");
+        Self::expect_denied(fs::File::open(path), "opening the unreadable file")
+    }
+
+    /// Keep the guard alive through the run. Restore the original permissions
+    /// before the temporary workspace is removed, including on a test panic.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn read_only_dir(&self, relative: &str) -> impl Drop + '_ {
+        struct Restore {
+            folder: fs::File,
+            original: fs::Permissions,
+        }
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.folder
+                    .set_permissions(self.original.clone())
+                    .expect("restore folder permissions");
+            }
+        }
+
+        let path = self.workspace().join(relative);
+        fs::create_dir_all(&path).expect("create read-only fixture folder");
+        let folder = fs::File::open(&path).expect("open fixture folder");
+        let original = folder.metadata().unwrap().permissions();
+        let mut permissions = original.clone();
+        permissions.set_readonly(true);
+        folder
+            .set_permissions(permissions)
+            .expect("make folder read-only");
+        let restore = Restore { folder, original };
+        Self::expect_denied(
+            tempfile::NamedTempFile::new_in(&path),
+            "creating a file in the read-only folder",
+        );
+        restore
+    }
+
+    /// Initialize the workspace and commit its files, including any supplied
+    /// ignore rules. Tests can run from a subdirectory of this repository.
+    pub fn git_repo(&self, gitignore: Option<&str>, ignore: Option<&str>) {
+        self.git(&["init", "-q"]);
+        // A commit can leave detached maintenance updating .git while a test
+        // snapshots the workspace. Disable it locally for every fixture commit.
+        self.git(&["config", "--local", "maintenance.auto", "false"]);
+        self.git(&["config", "--local", "gc.auto", "0"]);
+        self.git(&["config", "--local", "user.name", "Fixture"]);
+        self.git(&["config", "--local", "user.email", "fixture@example.org"]);
+        if let Some(rules) = gitignore {
+            self.write(".gitignore", rules);
+        }
+        if let Some(rules) = ignore {
+            self.write(".ignore", rules);
+        }
+        self.git_commit("initial");
+    }
+
+    /// Commit all changes, including new files and deletions.
+    pub fn git_commit(&self, message: &str) {
+        self.git(&["add", "--", ":/"]);
+        self.git(&["commit", "-qm", message]);
+    }
+
+    /// Git with the fixture's own configuration and repository-local identity.
+    pub(crate) fn git_command(&self) -> Command {
+        let mut command = self.workspace_command("git", std::env::vars_os());
+        command.env("GIT_CONFIG_NOSYSTEM", "1");
+        // These override the local identity or install the caller's hooks.
+        for name in [
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_TEMPLATE_DIR",
+        ] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    /// Run Git in the same isolated workspace as Risso.
+    pub fn git(&self, args: &[&str]) -> String {
+        let mut command = self.git_command();
+        command.args(args);
+        let description = format!("git {args:?}");
+        let finished = run_to_end(command, &description, None, RUN_LIMIT, None);
+        assert_eq!(
+            finished.code,
+            Some(0),
+            "{description} failed: {}",
+            String::from_utf8_lossy(&finished.stderr)
+        );
+        String::from_utf8(finished.stdout).expect("UTF-8 Git output")
     }
 
     /// Reads a file of the workspace.
@@ -169,39 +360,50 @@ impl TestEnv {
         );
     }
 
-    /// The binary, to start in the workspace with this test's home and
-    /// account. The caller's environment is kept, which Windows processes
-    /// need (`SystemRoot` and friends), except for every variable that could
-    /// steer a run: Risso's, Orca's and DeepSeek's, proxies and the web
-    /// search key.
-    pub fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    /// Keep the caller's platform environment (SystemRoot and friends) and
+    /// remove settings that could steer Risso or Git outside the fixture.
+    pub(crate) fn workspace_command(
+        &self,
+        program: &str,
+        variables: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Command {
+        let mut command = Command::new(program);
         // `CARGO_MANIFEST_DIR`, which cargo sets for the tests, passes through
         // on purpose. The binary built for the tests has the `test-utils`
         // features, and the variable switches its test-home fallbacks on:
         // user-level skills then come from a fresh temporary folder. Without
         // it Windows would read the real profile, since `dirs::home_dir()`
         // ignores `HOME` and `USERPROFILE` there.
-        for (name, _) in std::env::vars_os() {
+        for (name, _) in variables {
             if is_scrubbed(&name) {
                 command.env_remove(name);
             }
         }
+        command
+            .env("HOME", self.account())
+            .env("GIT_CONFIG_GLOBAL", self.account().join(".gitconfig"))
+            .env("GIT_CONFIG_SYSTEM", self.account().join("gitconfig-system"))
+            .env("XDG_CONFIG_HOME", self.account().join(".config"))
+            .current_dir(self.workspace());
+        if cfg!(windows) {
+            command.env("USERPROFILE", self.account());
+        }
+        command
+    }
+
+    /// The binary, to start in the workspace with this test's home and account.
+    pub fn command(&self) -> Command {
+        let mut command = self.workspace_command(env!("CARGO_BIN_EXE_risso"), std::env::vars_os());
         // Set after the removals: on Windows, `no_proxy` and `NO_PROXY` are
         // one variable.
         command
             .env("RISSO_HOME", self.home())
             .env("ORCA_HOME", self.home())
-            .env("HOME", self.account())
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("RISSO_API_KEY", TEST_KEY)
             .env("RISSO_PRICING_URL", "off")
             .env(TEST_BRAVE_ORIGIN, self.search_refuser.url())
-            .env(TEST_EXA_ORIGIN, self.search_refuser.url())
-            .current_dir(self.workspace());
-        if cfg!(windows) {
-            command.env("USERPROFILE", self.account());
-        }
+            .env(TEST_EXA_ORIGIN, self.search_refuser.url());
         command
     }
 
@@ -231,6 +433,8 @@ pub(crate) fn is_scrubbed(name: &OsStr) -> bool {
         .any(|prefix| name.starts_with(prefix))
         || PROXY_VARIABLES.contains(&name.as_str())
         || name == WEB_SEARCH_KEY
+        || GIT_REPOSITORY_ENV.contains(&name.as_str())
+        || GIT_CONFIG_LOCATIONS.contains(&name.as_str())
 }
 
 /// One `risso exec` run, set up before it starts:

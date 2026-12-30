@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,66 +27,6 @@ use crate::{
 /// The failure an `ask_user_question` call gets when nobody can answer it.
 /// It tells the model what to do instead of asking.
 pub const ASK_USER_QUESTION_UNANSWERED: &str = "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide.";
-
-#[cfg(test)]
-mod windows_shell_prompt_contract_tests {
-    use super::*;
-
-    #[test]
-    fn bash_tool_description_does_not_claim_a_posix_shell_on_every_host() {
-        let registry = default_tool_registry();
-        let bash = registry.resolve("bash").expect("bash tool");
-
-        assert!(bash.tool.description().contains("resolved host shell"));
-        assert!(!bash.tool.description().contains("via sh -c"));
-    }
-
-    #[test]
-    fn the_bash_description_has_the_guidance_and_no_stray_spaces() {
-        let registry = default_tool_registry();
-        let description = registry.get("bash").unwrap().description();
-        assert!(description.contains("system from process start"));
-        assert!(!description.contains("  "));
-        for guidance in [
-            "Each call starts a fresh shell",
-            "`workdir` instead of `cd`",
-            "A sandbox block is a policy decision",
-            "report it or ask",
-            "do not retry another way",
-            "${VAR:?}",
-            "delete or overwrite paths",
-        ] {
-            assert!(description.contains(guidance), "missing {guidance}");
-        }
-    }
-
-    #[test]
-    fn the_edit_description_says_to_read_first() {
-        let registry = default_tool_registry();
-        let description = registry.get("edit").unwrap().description();
-        assert!(description.contains("Read the file first"));
-        assert!(description.contains("unless you just created or edited it in this session"));
-    }
-
-    #[test]
-    fn the_read_file_description_prefers_it_over_shell() {
-        let registry = default_tool_registry();
-        let description = registry.get("read_file").unwrap().description();
-        assert!(
-            description.contains("Use this instead of `cat`, `head`, `tail` or `sed` through bash")
-        );
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn apply_patch_catalog_describes_partial_commit_results() {
-    let registry = tool_registry_for_session(None, &[], true, Default::default());
-    let tool = registry.resolve("apply_patch").expect("apply_patch tool");
-    let description = tool.tool.description();
-    assert!(description.contains("preflight"));
-    assert!(description.contains("Written") && description.contains("Partially written"));
-}
 
 #[cfg(test)]
 #[test]
@@ -144,6 +85,11 @@ fn alarm_is_registered_only_for_an_enabled_session() {
 #[allow(dead_code)]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
+
+    /// An external executor can be registered under a built-in name.
+    fn is_builtin(&self) -> bool {
+        false
+    }
 
     fn name(&self) -> &str {
         self.spec().name.as_str()
@@ -296,6 +242,57 @@ pub struct ResolvedTool<'a> {
     pub requested_name: ToolName,
 }
 
+impl ResolvedTool<'_> {
+    /// Only declared, optional top-level arguments of built-ins can be omitted.
+    /// An accepted null can carry meaning, e.g. removing a scheduled model pin.
+    pub(crate) fn omit_optional_nulls(&self, arguments: &mut Value) -> bool {
+        if !self.tool.is_builtin() {
+            return false;
+        }
+        let schema = &self.spec.input_schema;
+        let (Some(fields), Some(properties)) = (
+            arguments.as_object_mut(),
+            schema.get("properties").and_then(Value::as_object),
+        ) else {
+            return false;
+        };
+        let required = schema.get("required").and_then(Value::as_array);
+        let before = fields.len();
+        fields.retain(|key, value| {
+            !value.is_null()
+                || required.is_some_and(|names| names.iter().any(|name| name == key))
+                || properties
+                    .get(key)
+                    .is_none_or(|property| validate_value("$", value, property).is_ok())
+        });
+        fields.len() != before
+    }
+
+    fn validate_request<'a>(
+        &self,
+        request: &'a ToolRequest,
+    ) -> Result<Cow<'a, ToolRequest>, String> {
+        let schema = &self.spec.input_schema;
+        // Direct registry calls can bypass the runtime's request normalization.
+        // Pass exactly the arguments validated here to the executor.
+        let mut value = parse_arguments(request)?;
+        let mut effective = Cow::Borrowed(request);
+        if self.omit_optional_nulls(&mut value) {
+            effective.to_mut().raw_arguments = Some(value.to_string());
+        }
+        if self.spec.name == ToolName::Glob && self.requested_name == ToolName::ListFiles {
+            // Validate the object and its properties without glob's top-level
+            // anyOf. The alias also needs glob's nullable field types checked:
+            // unlike glob, its executor only reads the resolved target.
+            validate_object("$", &value, schema)?;
+            serde_json::from_value::<glob::GlobArgs>(value).map_err(|error| error.to_string())?;
+        } else {
+            validate_value("$", &value, schema)?;
+        }
+        Ok(effective)
+    }
+}
+
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
     by_name: HashMap<String, usize>,
@@ -382,19 +379,22 @@ impl ToolRegistry {
                 None,
             );
         };
-        if let Err(error) = validate_arguments(request, &resolved.spec.input_schema) {
-            return ToolResult::invalid_input(
-                request,
-                format!("tool arguments failed schema validation: {error}"),
-            );
-        }
-        let mut result = resolved.tool.execute(request, ctx);
+        let effective = match resolved.validate_request(request) {
+            Ok(effective) => effective,
+            Err(error) => {
+                return ToolResult::invalid_input(
+                    request,
+                    format!("tool arguments failed schema validation: {error}"),
+                );
+            }
+        };
+        let mut result = resolved.tool.execute(&effective, ctx);
         if crate::tool_uses_mcp_registry(&resolved.spec.name) {
             crate::spill::shorten_result(&mut result, ctx.spill_dir);
         }
         if result.external.is_none() && !resolved.tool.writes_its_own_reply() {
             result.external =
-                crate::external_source::source_of(&resolved.spec.name, request, &result);
+                crate::external_source::source_of(&resolved.spec.name, &effective, &result);
         }
         result
     }
@@ -404,52 +404,43 @@ pub fn validate_tool_request(registry: &ToolRegistry, request: &ToolRequest) -> 
     let Some(resolved) = registry.resolve(request.name.as_str()) else {
         return Err(format!("unknown tool: {}", request.name.as_str()));
     };
-    validate_arguments(request, &resolved.spec.input_schema)
+    resolved.validate_request(request).map(|_| ())
 }
 
-fn validate_arguments(request: &ToolRequest, schema: &Value) -> Result<(), String> {
+fn parse_arguments(request: &ToolRequest) -> Result<Value, String> {
     let raw = request.raw_arguments.as_deref().unwrap_or("{}");
-    let value: Value = serde_json::from_str(raw)
-        .map_err(|error| format!("arguments are not valid JSON: {error}"))?;
-    validate_value("$", &value, schema)
+    serde_json::from_str(raw).map_err(|error| format!("arguments are not valid JSON: {error}"))
 }
 
 fn validate_value(path: &str, value: &Value, schema: &Value) -> Result<(), String> {
     validate_one_of(path, value, schema)?;
     validate_any_of(path, value, schema)?;
 
-    if let Some(expected_type) = schema.get("type").and_then(Value::as_str) {
-        match expected_type {
-            "object" => validate_object(path, value, schema)?,
-            "array" => validate_array(path, value, schema)?,
-            "string" if !value.is_string() => {
-                return Err(format!(
-                    "{path}: expected string, got {}",
-                    value_type(value)
-                ));
-            }
-            "number" if !value.is_number() => {
-                return Err(format!(
-                    "{path}: expected number, got {}",
-                    value_type(value)
-                ));
-            }
-            "integer" if value.as_i64().is_none() && value.as_u64().is_none() => {
-                return Err(format!(
-                    "{path}: expected integer, got {}",
-                    value_type(value)
-                ));
-            }
-            "boolean" if !value.is_boolean() => {
-                return Err(format!(
-                    "{path}: expected boolean, got {}",
-                    value_type(value)
-                ));
-            }
-            _ => {}
+    let actual = value_type(value);
+    let matches_type = |expected: &str| match expected {
+        "integer" => value.is_i64() || value.is_u64(),
+        "null" | "boolean" | "object" | "array" | "number" | "string" => expected == actual,
+        // MCP and external schemas can use nonstandard names such as "int".
+        // Only JSON Schema's seven type names constrain the value.
+        _ => true,
+    };
+    match schema.get("type") {
+        Some(Value::String(expected)) if !matches_type(expected) => {
+            return Err(format!("{path}: expected {expected}, got {actual}"));
         }
-    } else if value.is_object() && has_object_keywords(schema) {
+        Some(Value::Array(types)) => {
+            let names = types.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            if !names.is_empty() && !names.iter().any(|name| matches_type(name)) {
+                let expected = names.join(" or ");
+                return Err(format!("{path}: expected {expected}, got {actual}"));
+            }
+        }
+        _ => {}
+    }
+    if value.is_object() && has_object_keywords(schema) {
         validate_object(path, value, schema)?;
+    } else if value.is_array() && schema.get("type").is_some() {
+        validate_array(path, value, schema)?;
     }
 
     if let Some(values) = schema.get("enum").and_then(Value::as_array)
@@ -617,18 +608,6 @@ pub fn tool_registry_for_session(
     tool_registry_with_memory(mcp_registry, external_tools, apply_patch, alarms, true)
 }
 
-#[cfg(feature = "test-utils")]
-thread_local! {
-    static REGISTRY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many tool registries this thread has built, for a test that keeps
-/// count of the work a caller does.
-#[cfg(feature = "test-utils")]
-pub fn registry_builds_on_this_thread() -> usize {
-    REGISTRY_BUILDS.with(std::cell::Cell::get)
-}
-
 pub fn tool_registry_with_memory(
     mcp_registry: Option<&McpRegistry>,
     external_tools: &[ExternalToolConfig],
@@ -636,8 +615,6 @@ pub fn tool_registry_with_memory(
     alarms: orca_core::config::AlarmsConfig,
     agent_memory: bool,
 ) -> ToolRegistry {
-    #[cfg(feature = "test-utils")]
-    REGISTRY_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry, apply_patch);
     if agent_memory {
@@ -829,7 +806,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
     ));
     let mut glob = safe_local_read_builtin_spec(
         "glob",
-        "Find files and directories by glob pattern or fuzzy path query. Use this for project file discovery.",
+        "Find files and directories by glob pattern or fuzzy path query. Use this for project file discovery. `*` also matches `/`. Skips `.git` and ignored files, and lists hidden files only when the pattern names them, such as `.github/**`, or a `!` rule re-includes them.",
         json!({
             "type": "object",
             "properties": {
@@ -871,7 +848,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                 {
                     "required": ["pattern"],
                     "properties": {
-                        "mode": { "enum": ["glob"] }
+                        "mode": { "enum": ["glob", null] }
                     }
                 },
                 {
@@ -908,7 +885,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                     "head_limit": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Maximum number of matches to return. Defaults to 250. Use 0 for unlimited."
+                        "description": "Maximum number of matches to return. Defaults to 250, at most 1000; 0 means the default."
                     },
                     "offset": {
                         "type": "integer",
@@ -1017,7 +994,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
     if apply_patch {
         let mut spec = conservative_builtin_spec(
             "apply_patch",
-            "Apply a patch to one or more workspace files. A preflight error leaves the workspace unchanged. A commit error can leave changes listed under Written or Partially written. Use *** Add File, *** Delete File or *** Update File headers. Updates use @@ hunks with context lines prefixed by a space, removals by -, and additions by +. An update can include *** Move to immediately after its header. Example:\n*** Begin Patch\n*** Add File: notes.txt\n+Hello\n*** End Patch",
+            "Apply a patch to one or more workspace files. A patch may hold at most 100 operations and 1 MiB. A preflight error leaves the workspace unchanged. A commit error can leave changes listed under Written or Partially written. Use *** Add File, *** Delete File or *** Update File headers. Updates use @@ hunks with context lines prefixed by a space, removals by -, and additions by +. An update can include *** Move to immediately after its header. Example:\n*** Begin Patch\n*** Add File: notes.txt\n+Hello\n*** End Patch",
             json!({
                 "type": "object",
                 "properties": { "input": { "type": "string" } },
@@ -2383,6 +2360,10 @@ impl BuiltinTool {
 impl Tool for BuiltinTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn is_builtin(&self) -> bool {
+        true
     }
 
     fn action_kind(&self) -> ActionKind {

@@ -297,94 +297,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn truncated_read_completes_with_truncated_kind() {
-        let cwd = temp_dir("read-file-truncated");
-        fs::create_dir_all(&cwd).expect("create temp workspace");
-        fs::write(cwd.join("notes.txt"), "abcdef").expect("write fixture");
-        let request = ToolRequest {
-            id: "read-1".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("notes.txt".to_string()),
-            raw_arguments: None,
-        };
-
-        let result = execute(&request, &cwd, 3);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(result.kind, ToolResultKind::Truncated);
-        assert!(result.truncated);
-        assert_eq!(result.output.as_deref(), Some("abc"));
-    }
-
-    #[test]
-    fn read_file_respects_offset_and_limit() {
-        let cwd = temp_dir("read-file-range");
-        fs::create_dir_all(&cwd).expect("create temp workspace");
-        fs::write(cwd.join("notes.txt"), "one\ntwo\nthree\nfour\n").expect("write fixture");
-        let request = ToolRequest {
-            id: "read-1".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("notes.txt".to_string()),
-            raw_arguments: Some(r#"{"path":"notes.txt","offset":2,"limit":2}"#.to_string()),
-        };
-
-        let result = execute(&request, &cwd, 1024);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(result.output.as_deref(), Some("2: two\n3: three"));
-        assert!(!result.truncated);
-    }
-
-    #[test]
-    fn read_file_reports_short_file_when_offset_is_past_end() {
-        let cwd = temp_dir("read-file-short");
-        fs::create_dir_all(&cwd).expect("create temp workspace");
-        fs::write(cwd.join("notes.txt"), "one\n").expect("write fixture");
-        let request = ToolRequest {
-            id: "read-1".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("notes.txt".to_string()),
-            raw_arguments: Some(r#"{"path":"notes.txt","offset":5,"limit":2}"#.to_string()),
-        };
-
-        let result = execute(&request, &cwd, 1024);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(
-            result.output.as_deref(),
-            Some("[file has 1 lines; requested offset 5 is past end]")
-        );
-    }
-
-    #[test]
-    fn read_file_rejects_non_regular_paths_before_reading() {
-        let cwd = temp_dir("read-file-directory");
-        fs::create_dir_all(cwd.join("nested")).expect("create directory fixture");
-        let request = ToolRequest {
-            id: "read-directory".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("nested".to_string()),
-            raw_arguments: None,
-        };
-
-        let result = execute(&request, &cwd, 1024);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("not a regular file")),
-            "unexpected error: {:?}",
-            result.error
-        );
-    }
-
-    #[test]
     fn ranged_read_bounds_a_selected_newline_free_line() {
         let cwd = temp_dir("read-file-huge-line");
         fs::create_dir_all(&cwd).expect("create temp workspace");
@@ -442,32 +354,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_read_rejects_invalid_utf8_beyond_the_retained_preview() {
-        let cwd = temp_dir("read-file-invalid-utf8");
-        fs::create_dir_all(&cwd).expect("create temp workspace");
-        let mut bytes = vec![b'x'; 32 * 1024];
-        bytes[24 * 1024] = 0xff;
-        fs::write(cwd.join("invalid.txt"), bytes).expect("write invalid UTF-8 fixture");
-        let request = ToolRequest {
-            id: "read-invalid".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("invalid.txt".to_string()),
-            raw_arguments: None,
-        };
-
-        let result = execute(&request, &cwd, 1024);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("UTF-8"))
-        );
-    }
-
-    #[test]
     fn ranged_read_preserves_crlf_and_unterminated_final_line_semantics() {
         let cwd = temp_dir("read-file-line-endings");
         fs::create_dir_all(&cwd).expect("create temp workspace");
@@ -485,50 +371,6 @@ mod tests {
 
         assert_eq!(result.status, ToolStatus::Completed);
         assert_eq!(result.output.as_deref(), Some("1: one\n2: two\n3: three\r"));
-    }
-
-    #[test]
-    fn read_file_points_binary_documents_at_read_document() {
-        let cwd = temp_dir("read-file-binary-document");
-        fs::create_dir_all(&cwd).expect("create temp workspace");
-        fs::write(cwd.join("report.pdf"), b"%PDF-1.4\n\xff\xfe binary").expect("write document");
-        let request = ToolRequest {
-            id: "read-pdf".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("report.pdf".to_string()),
-            raw_arguments: None,
-        };
-
-        let result = execute(&request, &cwd, 1024);
-
-        assert_eq!(result.status, ToolStatus::Failed);
-        let error = result.error.as_deref().unwrap_or_default();
-        assert!(
-            error.ends_with(
-                "report.pdf is a PDF file, not text; read it with read_document, which uses DeepSeek's OCR API"
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn read_file_still_reads_documents_that_are_text() {
-        let cwd = temp_dir("read-file-text-document");
-        fs::create_dir_all(&cwd).expect("create temp workspace");
-        fs::write(cwd.join("notes.doc"), "plain text notes\n").expect("write text document");
-        let request = ToolRequest {
-            id: "read-doc".to_string(),
-            name: ToolName::ReadFile,
-            action: ActionKind::Read,
-            target: Some("notes.doc".to_string()),
-            raw_arguments: None,
-        };
-
-        let result = execute(&request, &cwd, 1024);
-
-        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
-        assert_eq!(result.output.as_deref(), Some("plain text notes\n"));
     }
 
     fn temp_dir(prefix: &str) -> std::path::PathBuf {

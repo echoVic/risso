@@ -671,7 +671,10 @@ the table above). See [the report](../../testing/block-2-report.md).
 
 - **Cases**. The 51 rows comprise 25 E2E cases, 17 interface cases, 8 unit
   subjects and 1 live check. Seven E2E cases run only on Unix and one
-  interface case runs only on Windows. List A follows in a separate PR.
+  interface case runs only on Windows. [List A](../../testing/block-2a-report.md)
+  has 52 rows with 28 E2E cases, 16 interface cases, 7 unit subjects and
+  1 live check. Five E2E cases and one interface case run only on Unix
+  and one interface case runs only on Windows.
 - **Run time**. The table sums individual nextest durations in seconds for
   each binary, including earlier cases and harness tests, as in the pilot.
   The last column sums only list B's cases across the two binaries.
@@ -700,6 +703,22 @@ the table above). See [the report](../../testing/block-2-report.md).
   test. E2E cases caught 22 of 26 breakages and interface cases caught the
   other four. No tests were added outside the lists for blocks 0 and 1
   since the pilot merged at `3ab8ddd65`.
+
+**Measured in block 2, list A** (2026-12-30). See [the file tools
+report](../../testing/block-2a-report.md) for the times by binary and platform.
+
+- **Run time**. On Linux at `61b062ecb`, the 214 tests summed to 241.903
+  seconds, including 63.937 for the 43 file cases. They ran in parallel
+  over about 121.2 seconds. On the final test code, `9cca0fa2f`, all 214
+  tests passed 20 times in a row on a developer's Mac with zero retries,
+  averaging 26.728 seconds (24.028 to 30.541). Six runs reported ten leaky
+  passes in total.
+- **Old tests**. Of 1,386 tests reviewed, 1,109 belong to other blocks,
+  133 stay under list A's unit subjects and 144 were deleted. The deletion
+  and restorations removed a net 3,601 lines.
+- **Break-it**. Of 25 breakages, list A's E2E and interface cases caught
+  20 and list B's CMD-I-011 caught one more. Two were caught only by unit
+  subjects and two by retained tests in other blocks. Six cases were extended.
 
 ## Facts the plan must confirm first
 

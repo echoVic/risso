@@ -212,7 +212,10 @@ pub fn normalize_tool_request(
         Some(raw) => {
             let value: Value = serde_json::from_str(raw)
                 .map_err(|error| format!("arguments are not valid JSON: {error}"))?;
-            let normalized = normalize_tool_arguments(&name, value.clone())?;
+            let mut normalized = normalize_tool_arguments(&name, value.clone())?;
+            if let Some(tool) = &resolved {
+                tool.omit_optional_nulls(&mut normalized);
+            }
             let raw_arguments = if normalized == value {
                 raw.to_string()
             } else {

@@ -7,9 +7,26 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use orca_platform::fs::VerifiedDirectory;
 
 use crate::{
-    open_workspace_file,
+    ResolvedWorkspacePath, open_workspace_file,
     workspace_read::{open_directory, open_file_in},
 };
+
+pub(crate) fn is_git_directory(name: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
+    } else {
+        name == ".git"
+    }
+}
+
+pub(crate) fn in_git_directory(workspace: &ResolvedWorkspacePath) -> bool {
+    [&workspace.path, &workspace.canonical]
+        .into_iter()
+        .any(|path| {
+            path.strip_prefix(&workspace.root)
+                .is_ok_and(|relative| relative.iter().any(is_git_directory))
+        })
+}
 
 pub(crate) struct IgnoreReads<'a> {
     pub stop: &'a dyn Fn() -> bool,
@@ -51,11 +68,6 @@ pub(crate) struct DirectoryRules {
     rules: [Option<Gitignore>; 3],
     git: bool,
     exclude: Option<Gitignore>,
-}
-
-pub(crate) struct IgnoreDirectory<'a> {
-    pub rules: DirectoryRules,
-    pub parent: Option<&'a IgnoreDirectory<'a>>,
 }
 
 impl<'a> WorkspaceIgnores<'a> {
@@ -134,13 +146,11 @@ impl<'a> WorkspaceIgnores<'a> {
         path: &Path,
         is_dir: bool,
         hidden: bool,
-        current: &IgnoreDirectory<'_>,
+        directories: &[DirectoryRules],
     ) -> bool {
-        let local =
-            std::iter::successors(Some(current), |entry| entry.parent).map(|entry| &entry.rules);
         let mut matches = [None; 4];
         let mut in_git = false;
-        for rules in local.chain(&self.ancestors) {
+        for rules in directories.iter().rev().chain(&self.ancestors) {
             for (index, matcher) in rules.rules.iter().enumerate() {
                 if index < 2 || !in_git {
                     first_match(&mut matches[index], matcher.as_ref(), path, is_dir);
@@ -422,4 +432,48 @@ fn read_rules(base: &Path, path: &Path, file: File, reads: &IgnoreReads<'_>) -> 
         let _ = builder.add_line(Some(path.to_owned()), pattern);
     }
     builder.build().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn ignored(root: &Path, name: &str, global: Option<&Path>) -> bool {
+        let reads = IgnoreReads::new(&|| false);
+        let ignores = WorkspaceIgnores::new(root, root, global, &reads);
+        let directory = open_directory(root, root).unwrap();
+        let rules = ignores.directory(root, &directory, &reads);
+        reads.check().unwrap();
+        ignores.entry_ignored(&root.join(name), false, false, &[rules])
+    }
+
+    #[test]
+    fn outside_git_only_ignore_and_rgignore_apply() {
+        let workspace = crate::workspace_tempdir().unwrap();
+        let root = workspace.path();
+        fs::write(root.join(".gitignore"), "git.txt\n").unwrap();
+        fs::write(root.join(".ignore"), "skip.txt\n").unwrap();
+        fs::write(root.join(".rgignore"), "rg.txt\n").unwrap();
+
+        assert!(!ignored(root, "git.txt", None));
+        assert!(ignored(root, "skip.txt", None));
+        assert!(ignored(root, "rg.txt", None));
+
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(ignored(root, "git.txt", None));
+    }
+
+    #[test]
+    fn global_excludes_apply_only_inside_git() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let root = fixture.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let global = fixture.path().join("global-excludes");
+        fs::write(&global, "global.txt\n").unwrap();
+
+        assert!(!ignored(&root, "global.txt", Some(&global)));
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(ignored(&root, "global.txt", Some(&global)));
+    }
 }

@@ -41,7 +41,7 @@ filter = "package(=orca-runtime) & test(/^((hooks::tests::hook_timeout_kills_des
 threads-required = 2
 
 [[profile.ci.overrides]]
-filter = "package(=orca-tools) & test(/^bash::tests::(streaming_large_unterminated_output_is_bounded_before_result_truncation|bash_wait_observes_cancel_callback|bash_wait_preserves_one_shot_cancel_observation|streaming_bash_wait_observes_cancel_callback|noisy_streaming_cancel_does_not_deadlock_reader_shutdown)$/)"
+filter = "package(=orca-tools) & test(/^bash::tests::(bash_wait_observes_cancel_callback|bash_wait_preserves_one_shot_cancel_observation|streaming_bash_wait_observes_cancel_callback|noisy_streaming_cancel_does_not_deadlock_reader_shutdown)$/)"
 threads-required = 2
 
 # Cold Windows runners need exclusive I/O and process capacity for these

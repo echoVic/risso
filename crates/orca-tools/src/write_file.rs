@@ -210,28 +210,6 @@ mod tests {
     }
 
     #[test]
-    fn writing_lf_text_over_a_crlf_file_keeps_crlf() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.txt");
-        let before = "one\r\ntwo\r\n";
-        fs::write(&path, before).unwrap();
-        let request = make_request("test.txt", "one\nthree\n");
-
-        let result = execute(&request, dir.path());
-        let text = fs::read_to_string(&path).unwrap();
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(text, "one\r\nthree\r\n");
-        assert_eq!(
-            result.file_change_preview.as_deref(),
-            Some(&build_file_change_preview(
-                "test.txt",
-                Some(before),
-                Some(&text),
-            ))
-        );
-    }
-
-    #[test]
     fn write_file_samples_the_start_of_a_large_file() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.txt");
@@ -271,59 +249,6 @@ mod tests {
     }
 
     #[test]
-    fn content_with_crlf_is_written_as_given() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.txt");
-        fs::write(&path, "one\r\ntwo\r\n").unwrap();
-        let text = "one\r\nthree\n";
-
-        assert_eq!(
-            execute(&make_request("test.txt", text), dir.path()).status,
-            ToolStatus::Completed
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), text);
-    }
-
-    #[test]
-    fn a_new_file_is_written_as_given() {
-        let dir = TempDir::new().unwrap();
-        let text = "one\r\nthree\n";
-
-        assert_eq!(
-            execute(&make_request("test.txt", text), dir.path()).status,
-            ToolStatus::Completed
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("test.txt")).unwrap(),
-            text
-        );
-    }
-
-    #[test]
-    fn write_creates_file() {
-        let dir = TempDir::new().unwrap();
-        let req = make_request("hello.txt", "world");
-        let result = execute(&req, dir.path());
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(
-            fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
-            "world"
-        );
-    }
-
-    #[test]
-    fn write_creates_parent_dirs() {
-        let dir = TempDir::new().unwrap();
-        let req = make_request("a/b/c.txt", "nested");
-        let result = execute(&req, dir.path());
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(
-            fs::read_to_string(dir.path().join("a/b/c.txt")).unwrap(),
-            "nested"
-        );
-    }
-
-    #[test]
     fn write_rejects_path_escape() {
         let dir = TempDir::new().unwrap();
         let req = make_request("../escape.txt", "bad");
@@ -336,23 +261,6 @@ mod tests {
                 .unwrap()
                 .contains("escapes workspace")
         );
-    }
-
-    #[test]
-    fn overwrite_emits_committed_file_change_preview() {
-        let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join("hello.txt"), "before\n").unwrap();
-        let req = make_request("hello.txt", "after\n");
-
-        let result = execute(&req, dir.path());
-
-        let preview = result.file_change_preview.expect("write preview");
-        let FileChangePreview::UnifiedDiff { text, truncated } = preview.as_ref() else {
-            panic!("small overwrite should render a unified diff");
-        };
-        assert!(!*truncated);
-        assert!(text.contains("-before"));
-        assert!(text.contains("+after"));
     }
 
     /// Links inside the workspace that lead out of it: the write must not

@@ -66,29 +66,15 @@ pub fn execute(request: &ToolRequest, cwd: &Path, max_bytes: usize) -> ToolResul
     ToolResult::completed_kind(request, output, truncated, kind)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
 
     use orca_core::approval_types::ActionKind;
-    use orca_core::tool_types::{ToolName, ToolResultKind, ToolStatus};
+    use orca_core::tool_types::ToolName;
 
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn list_files_skips_entries_whose_real_location_is_outside() {
-        let workspace = crate::workspace_tempdir().unwrap();
-        let neighbor = crate::workspace_tempdir().unwrap();
-        let root = workspace.path().canonicalize().unwrap();
-        let linked = root.join("linked");
-        fs::create_dir(neighbor.path().join("notes")).unwrap();
-        crate::tests::symlink(neighbor.path(), &linked).unwrap();
-
-        assert_eq!(listing_entry(&root, &linked.join("notes")), None);
-    }
-
-    #[cfg(unix)]
     #[test]
     fn list_files_rechecks_selected_entries_before_emission() {
         let workspace = crate::workspace_tempdir().unwrap();
@@ -114,25 +100,5 @@ mod tests {
         };
         let result = execute(&request, &root, 4096);
         assert_eq!(result.output.as_deref(), Some("keep.txt"));
-    }
-
-    #[test]
-    fn missing_directory_completes_with_empty_listing() {
-        let cwd = crate::workspace_tempdir().expect("create temp workspace");
-        fs::create_dir_all(cwd.path().join(".orca")).expect("create Orca project directory");
-        let request = ToolRequest {
-            id: "list-1".to_string(),
-            name: ToolName::ListFiles,
-            action: ActionKind::Read,
-            target: Some(".orca/workflows".to_string()),
-            raw_arguments: None,
-        };
-
-        let result = execute(&request, cwd.path(), 4096);
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert_eq!(result.kind, ToolResultKind::Empty);
-        assert_eq!(result.output.as_deref(), Some("(empty)"));
-        assert_eq!(result.error, None);
     }
 }

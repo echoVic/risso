@@ -151,19 +151,24 @@ node scripts/release/real-api-server-approval-recovery.mjs --bin "$risso_bin"
 node scripts/release/real-api-tui-approval-recovery.mjs --bin "$risso_bin"
 eval_out="$(mktemp -d)"
 python3 scripts/eval/capability/run.py --provider deepseek --binary "$risso_bin" \
-  --scenarios K-1-web-search,K-2-web-fetch,K-3-read-document-ocr --out "$eval_out"
+  --scenarios K-1-web-search,K-2-web-fetch,K-3-read-document-ocr,B-l2-three-files --out "$eval_out"
 ```
 
-These three scenarios run Risso's web tools against the real services. K-3
+K-1 through K-3 run Risso's web tools against the real services. K-3
 shows that DeepSeek still accepts Risso's OCR upload. K-1 passes with any search
 backend, so run it with `BRAVE_SEARCH_API_KEY` unset and check in its trajectory
 under `$eval_out` that `web_search` was answered by DeepSeek: after a DeepSeek
 failure Exa answers, and the result starts with a note saying so. K-2 fetches a
 page that answers directly, so it checks `web_fetch` end to end but not
-DeepSeek's Fetch API, which Risso calls only when a direct request fails. The
-runner exits zero even when a scenario fails. Check that K-1, K-2 and K-3 each
-print `attempt 1: pass`. Record their result with
-the others and delete `$eval_out` afterwards.
+DeepSeek's Fetch API, which Risso calls only when a direct request fails.
+
+`B-l2-three-files` asks DeepSeek to implement `compute_total` in a Rust crate
+with three source files. It passes when the fixture's `cargo test --quiet`
+succeeds and the tests are unchanged.
+
+The runner exits zero even when a scenario fails. Check that K-1, K-2, K-3
+and `B-l2-three-files` each print `attempt 1: pass`. Record all four results
+with the others and delete `$eval_out` afterwards.
 
 `real-api-e2e.mjs` bounds each non-Goal command with `--timeout-ms` (default
 180000) and the Goal Mode matrix with `--goal-mode-timeout-ms` (default

@@ -229,21 +229,6 @@ fn finish_task_maps_run_status_to_lifecycle_status() {
 }
 
 #[test]
-fn shell_task_snapshot_serializes_lifecycle_payload() {
-    let task = orca_runtime::lifecycle::RuntimeTaskLifecycle::new_snapshot(
-        "shell-call-1:task-1",
-        RuntimeTaskKind::Shell,
-        RuntimeTaskStatus::Succeeded,
-        1,
-    );
-
-    assert_eq!(task.payload()["task_id"], "shell-call-1:task-1");
-    assert_eq!(task.payload()["kind"], "shell");
-    assert_eq!(task.payload()["status"], "succeeded");
-    assert_eq!(task.payload()["turn"], 1);
-}
-
-#[test]
 fn task_actor_starts_turns_without_implicit_ceiling() {
     let mut lifecycle = RuntimeSessionLifecycle::new("run-actor");
     lifecycle.start_task(RuntimeTaskKind::Agent);
@@ -461,36 +446,6 @@ fn task_actor_calls_streaming_provider_and_forwards_model_deltas() {
         usage.input_tokens + usage.output_tokens + usage.cache_tokens,
         160
     );
-}
-
-#[test]
-fn task_actor_builds_shell_tool_events_with_task_lifecycle() {
-    let mut lifecycle = RuntimeSessionLifecycle::new("run-actor");
-    lifecycle.start_task(RuntimeTaskKind::Agent);
-    let mut actor = RuntimeTaskActor::new(&mut lifecycle);
-    let mut events = EventFactory::new("run-actor".to_string());
-    let request = ToolRequest {
-        id: "tool-1".to_string(),
-        name: ToolName::Bash,
-        action: ActionKind::Shell,
-        target: Some("printf hi".to_string()),
-        raw_arguments: None,
-    };
-
-    let requested = actor.tool_call_requested_event(&mut events, &request);
-
-    assert_eq!(requested.payload["task"]["task_id"], "shell-tool-1:task-1");
-    assert_eq!(requested.payload["task"]["kind"], "shell");
-    assert_eq!(requested.payload["task"]["status"], "running");
-    assert_eq!(requested.payload["task"]["turn"], 1);
-
-    let result = ToolResult::completed(&request, "hi".to_string(), false);
-    let completed = actor.tool_call_completed_event(&mut events, &request, &result);
-
-    assert_eq!(completed.payload["task"]["task_id"], "shell-tool-1:task-1");
-    assert_eq!(completed.payload["task"]["kind"], "shell");
-    assert_eq!(completed.payload["task"]["status"], "succeeded");
-    assert_eq!(completed.payload["task"]["turn"], 1);
 }
 
 #[test]

@@ -362,50 +362,6 @@ mod tests {
     }
 
     #[test]
-    fn non_repo_prompt_hides_git_status_and_reports_environment() {
-        let cwd = tempfile::tempdir().unwrap();
-        assert!(cwd.path().ancestors().all(|dir| !dir.join(".git").exists()));
-        let prompt = build_system_prompt_with_shell(cwd.path(), None);
-
-        assert!(!prompt.contains("### git_status\n"));
-        let environment = prompt.split("# How you work").next().unwrap();
-        assert!(environment.contains("- Git repository: no\n"));
-    }
-
-    #[test]
-    fn repo_prompt_preserves_existing_text_except_non_repo_git_context() {
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::create_dir(repo.path().join(".git")).unwrap();
-        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        let non_repo = tempfile::tempdir().unwrap();
-        assert!(
-            non_repo
-                .path()
-                .ancestors()
-                .all(|dir| !dir.join(".git").exists())
-        );
-        let repo_prompt = build_system_prompt_with_shell(repo.path(), None);
-        let non_repo_prompt = build_system_prompt_with_shell(non_repo.path(), None);
-
-        assert!(!repo_prompt.contains("### git_status\n"));
-        assert!(!repo_prompt.contains("Git repository"));
-        assert_eq!(
-            repo_prompt.replace(&repo.path().display().to_string(), "<cwd>"),
-            non_repo_prompt
-                .replace(&non_repo.path().display().to_string(), "<cwd>")
-                .replace("- Git repository: no\n", "")
-        );
-    }
-
-    #[test]
-    fn prompt_recommends_glob_without_repeating_the_tool_catalog() {
-        let prompt = build_system_prompt(std::path::Path::new("/repo"));
-
-        assert!(!prompt.contains("## Available Tools"));
-        assert!(prompt.contains("prefer `read_file`, `glob`, and `grep`"));
-    }
-
-    #[test]
     fn prompt_does_not_inline_full_tool_json_schemas() {
         let prompt = build_system_prompt(std::path::Path::new("/repo"));
 
@@ -638,8 +594,12 @@ mod tests {
         // nothing. Measure with TMPDIR outside any git checkout: inside one,
         // the prompt gains git context and the prefix is 159 chars longer.
         // +179 (2026-12-22) for the sentence on `<external-data>` blocks in
-        // safety rule 6 (179 chars); the measured prefix is 30,394 chars.
-        let limit = if cfg!(windows) { 31_129 } else { 30_429 };
+        // safety rule 6 (179 chars); the measured prefix is 30,400 chars
+        // after the task_read_output description change.
+        // +190 (2026-12-29) for the glob and grep descriptions (165 + 14
+        // chars) and null in glob's mode enum (5 chars). The measured
+        // prefix is 30,584 chars.
+        let limit = if cfg!(windows) { 31_319 } else { 30_619 };
         assert!(
             prefix <= limit,
             "system + tool prefix is {prefix} chars (limit {limit})"

@@ -453,20 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn streamed_utf8_rejects_invalid_bytes_outside_retained_output() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("invalid.txt");
-        let mut bytes = vec![b'x'; RETAINED_OUTPUT_READ_CHUNK_BYTES * 2];
-        bytes[RETAINED_OUTPUT_READ_CHUNK_BYTES + 10] = 0xff;
-        std::fs::write(&path, bytes).expect("write invalid UTF-8 fixture");
-
-        let error = stream_utf8_file(&path, (), || false, |_, _| ControlFlow::Continue(()))
-            .expect_err("invalid UTF-8 must fail even outside retained output");
-
-        assert!(matches!(error, FileAdmissionError::InvalidUtf8));
-    }
-
-    #[test]
     fn streamed_read_observes_cancellation_between_chunks() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("cancel.txt");
@@ -490,20 +476,6 @@ mod tests {
 
         assert!(matches!(error, FileAdmissionError::Cancelled));
         assert_eq!(polls.get(), 2);
-    }
-
-    #[test]
-    fn bounded_text_matches_existing_micro_compaction_shape() {
-        let mut output = BoundedTextOutput::new(128);
-        output.append(format!("HEAD{}TAIL", "x".repeat(512)).as_bytes());
-
-        let (text, truncated) = output.finish();
-
-        assert!(truncated);
-        assert!(text.starts_with("HEAD"));
-        assert!(text.ends_with("TAIL"));
-        assert!(text.contains("tool output micro-compacted"));
-        assert!(text.len() <= 128);
     }
 
     #[test]

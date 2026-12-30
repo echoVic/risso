@@ -791,53 +791,6 @@ mod tests {
     }
 
     #[test]
-    fn streaming_large_unterminated_output_is_bounded_before_result_truncation() {
-        if !sandbox_enforcement_available() {
-            return;
-        }
-        let dir = tempfile::TempDir::new().unwrap();
-        let logical_bytes = process::DEFAULT_PROCESS_OUTPUT_RETAINED_BYTES_PER_STREAM * 2;
-        let command = platform_script(
-            format!(
-                "printf HEAD; yes x | tr -d '\\n' | head -c {}; printf TAIL",
-                logical_bytes - 8
-            ),
-            format!(
-                "[Console]::Out.Write('HEAD'); [Console]::Out.Write('x' * {}); [Console]::Out.Write('TAIL'); [Console]::Out.Flush()",
-                logical_bytes - 8
-            ),
-        );
-        let request = bash_request(&command);
-        let mut streamed_bytes = 0usize;
-
-        let result = execute_host_test_streaming_with_policy_or_cancel(
-            &request,
-            dir.path(),
-            ToolOutputTruncation::bytes(4096),
-            Duration::from_secs(10),
-            &mut |chunk| streamed_bytes = streamed_bytes.saturating_add(chunk.len()),
-            || false,
-        );
-
-        assert_eq!(result.status, ToolStatus::Completed);
-        assert!(result.truncated);
-        let output = result.output.as_deref().expect("bounded output");
-        assert!(
-            output.starts_with("HEAD"),
-            "missing stable prefix: {output}"
-        );
-        assert!(output.ends_with("TAIL"), "missing rolling suffix: {output}");
-        assert!(
-            output.contains("omitted"),
-            "missing omission marker: {output}"
-        );
-        assert!(
-            streamed_bytes <= process::DEFAULT_PROCESS_OUTPUT_RETAINED_BYTES_PER_STREAM,
-            "live callback admitted {streamed_bytes} bytes"
-        );
-    }
-
-    #[test]
     fn host_bash_fixture_does_not_inherit_open_stdin() {
         const CHILD_ENV: &str = "ORCA_BASH_STDIN_FIXTURE_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {

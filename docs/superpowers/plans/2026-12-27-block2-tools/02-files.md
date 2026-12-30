@@ -9,7 +9,7 @@
 - **模型**：除「实测」一节外，模型是本地的脚本化假服务，按测试的安排调用工具；工具交回模型的结果，从它收到的下一次请求里看。
 - **默认值**：工具结果的输出上限默认 8 KiB（配置项 `[tools] output_truncation`）；apply_patch 默认关着，用到它的用例在用户配置里写 `[tools] apply_patch = true`。
 - **不在这里**：跑命令、后台任务、网络工具和保存的大结果在 `03-commands-web.md`；run_script（code mode）另有一份清单 `04-code-mode.md`，另起一轮写和翻新；批准和沙箱、停止、会话的保存各在自己的块里；update_plan 归终端界面那一块（人看到的是计划面板），ask_user_question 归协议那一块（约定写了它的 JSON-RPC 回答格式）。工具定义的快照（FILE-I-001）也管着那份清单里的工具。
-- **和别的块共用的行**：FILE-E-001、FILE-E-002 碰到权限与安全那一块的工作区边界，FILE-E-026 和 FILE-U-003 里「git_status 启动 git 之前就被取消」那条单测碰到停止那一块。它们守的 bug 出在工具里，所以留在这里；那两块翻新时引用这些 ID，不再另写。
+- **和别的块共用的行**：FILE-E-001、FILE-E-002 的工作区边界和 FILE-E-028 的受保护目录都碰到权限与安全那一块。FILE-E-026 和 FILE-U-003 里两条检查 git_status 取消的单测碰到停止那一块。一条查启动 Git 前就已取消，另一条查取消和工作线程退出同时发生。它们守的 bug 出在工具里，所以留在这里；那两块翻新时引用这些 ID，不再另写。
 - **「状态」一栏**：空着表示正常；「待定」表示这个行为还没有约定，等你决定；「阻塞 #编号」表示测试已写好，但在等一个产品修复。
 
 ## E2E：模型读、搜、改文件时，用户看到什么
@@ -20,6 +20,7 @@
 |---|---|---|---|---|---|
 | FILE-E-001 | 工作区里有指向工作区外的链接（比如克隆来的仓库里带着的，写成相对路径或绝对路径都有），模型让 write_file 写这个链接、写一个指向不存在的外部文件的链接，或者往指向外部目录的链接里写（目录存在或不存在） | 都拒绝：工作区外的文件不变，外面不会多出文件或目录，告诉模型路径越出了工作区；指向工作区内的链接照常能写 | exec（仅 Unix） | GHSA-7xq6-cpqj-m4m3 | |
 | FILE-E-002 | 模型用 read_file、read_document、grep、glob 和 list_files 去碰工作区外：以 `../` 开头的路径、工作区外的绝对路径、工作区里一个指向外面的链接；工作区里另有一个指向工作区内文件的链接和一个硬链接 | 越出工作区的都被拒绝，告诉模型路径越出了工作区，外面文件的内容不出现在任何结果里；glob 和 list_files 列目录时，不列出经链接通到外面的条目；指向工作区内的链接和硬链接照常读到目标文件（read_document 照常接受这个路径） | exec（仅 Unix） | 约定、v0.5.24、v0.5.28 | |
+| FILE-E-028 | 默认模式下（命令在沙箱里跑的模式），模型让 write_file 或 edit 写 `.git/config`、`.git/hooks/pre-commit`、`.agents/x`、`.codex/x`、子目录里另一个仓库的 `sub/.git/config`，或者（Unix 上）写一个指向 `.git/config` 的链接 | 都拒绝：文件不变，告诉模型路径在受保护的目录里，和沙箱里的命令一样；`.gitignore`、`.github/workflows/ci.yml`、`docs/.gitkeep` 这些只是名字像的照常能写 | exec | v0.6.9 | |
 
 ### 写文件和改文件
 
@@ -44,10 +45,10 @@
 
 | ID | 场景 | 期望 | 入口 | 来源 | 状态 |
 |---|---|---|---|---|---|
-| FILE-E-012 | 模型用 offset 和 limit 分三段读一个 300 行的 CRLF 文件，再从第 301 行读一次，再对这个文件用 `unit: "bytes"` 按字节读 | 每段是带行号（`N: `）的那几行，行尾不带 CR，三段拼起来就是整个文件；从第 301 行读交回「文件只有 300 行」的说明，不算失败；按字节读失败，说明按字节分页只用于保存下来的工具结果 | exec | 工具说明、旧测试 | |
-| FILE-E-013 | 模型整篇读一个正好 8192 字节的文件和一个 8193 字节的文件；另一次在记录历史的运行里，整篇读一个超过 12,500 token 的文件 | 8192 字节的原样完整交回，不带行号；8193 字节的交回开头和结尾、中间标出省略，模型看到的结果末尾有 `[output truncated]`，JSONL 的完成事件标 `truncated: true`；那个很长的文件也只是这样截断，不另存，结果里没有保存路径 | exec | 约定、站点 context-window | |
+| FILE-E-012 | 模型用 offset 和 limit 分三段读一个 300 行的 CRLF 文件，再分别从第 300 行和第 301 行读一次，再对这个文件用 `unit: "bytes"` 按字节读 | 每段是带行号（`N: `）的那几行，行尾不带 CR，三段拼起来就是整个文件；从第 300 行读交回 `300: ` 和最后一行的内容；从第 301 行读交回「文件只有 300 行」的说明，不算失败；按字节读失败，说明按字节分页只用于保存下来的工具结果 | exec | 工具说明、旧测试 | |
+| FILE-E-013 | 模型整篇读一个正好 8192 字节的文件和一个 8193 字节的文件，再用 offset 和 limit 读一段超过输出上限的内容；另一次在记录历史的运行里，整篇读一个超过 12,500 token 的文件 | 8192 字节的原样完整交回，不带行号；8193 字节的交回开头和结尾，按段读的交回所选那段带行号的开头和结尾，两次都在中间标出省略，模型看到的结果末尾有 `[output truncated]`，JSONL 的完成事件标 `truncated: true`；那个很长的文件也只是这样截断，不另存，结果里没有保存路径 | exec | 约定、站点 context-window | |
 | FILE-E-014 | 模型读一个不是 UTF-8 的二进制文件（坏字节在 8 KiB 之后）、一个 PDF，和一个扩展名是 `.doc`、内容是纯文本的文件 | 前两个失败并说明原因：一个不是有效的 UTF-8，一个是文档、要用 read_document 读；`.doc` 的纯文本照常读出；任务继续 | exec | 站点 configuration、v0.5.20 | |
-| FILE-E-015 | 模型读一个不存在的文件、一个目录、`missing/a.txt`（中间目录不存在）、`README.md/x` 和 `README.md/../README.md`（把文件当成目录） | 都失败，错误里带着请求的路径；任务继续，工作区不变 | exec | 约定、v0.5.28 | |
+| FILE-E-015 | 模型读一个不存在的文件、一个目录、`missing/a.txt`（中间目录不存在）、`README.md/x` 和 `README.md/../README.md`（把文件当成目录） | 都失败，错误里带着请求的路径；第一个说明文件不存在，不说路径变了；任务继续，工作区不变 | exec | 约定、v0.5.28 | |
 | FILE-E-016 | 运行中，模型用命令把工作区目录删掉，再在原来的路径上重建（就像重新克隆了一遍），然后读其中的文件 | 照常读到重建后目录里的文件 | exec（仅 Unix） | 约定、v0.5.28 | |
 
 ### 找文件（glob）
@@ -66,7 +67,7 @@
 | FILE-E-021 | 工作区里有一个内容是 `touch pwned` 的脚本；模型 grep `--pre=sh`、`-> Result` 这类以 `-` 开头的模式，并在一个名叫 `-` 的文件里搜 | 都按正则表达式搜，交回匹配的行，不报用法错误；什么都没有被执行，`pwned` 没有出现 | exec | v0.5.24 | |
 | FILE-E-022 | grep 匹配到 251 行；另一次正好 250 行 | 251 行时交回前 250 条和续页提示，模型按提示再调一次拿到第 251 条，两页按路径顺序接上、不重不漏；正好 250 行时没有续页提示 | exec | 工具说明、v0.5.28 | |
 | FILE-E-023 | grep 的匹配行很长，几十条加起来超过输出上限；另一次输出上限比一条匹配还小 | 交回放得下的那些匹配和续页提示，提示里的 offset 指向第一条没放下的匹配，按它续页不漏不重；放不下一条时这次调用失败，说明上限太小 | exec | v0.5.28 | |
-| FILE-E-024 | 在 Git 仓库里递归 grep：有被 .gitignore 列出的文件、被 .ignore 列出的文件、隐藏文件、`.git` 里的文件，以及被 `!` 规则放回来的隐藏文件；再显式搜 `.git` 下的一个文件；再把工作区设成仓库里的一个子目录，搜被仓库根的 .gitignore 列出的文件 | 被列出的文件、隐藏文件和 `.git` 里的文件都不出现，放回来的隐藏文件出现；显式搜 `.git` 下的文件交回 `(no matches)`；子目录做工作区时，仓库根的 .gitignore 照样生效 | exec | 约定、v0.5.28 | |
+| FILE-E-024 | 在 Git 仓库里递归 grep：有被 .gitignore 列出的文件、被 .ignore 列出的文件、隐藏文件、`.git` 里的文件，以及被 `!` 规则放回来的隐藏文件；再显式搜 `.git` 下的一个文件；再把工作区设成仓库里的一个子目录，搜被仓库根的 .gitignore 列出的文件；再到一个不是 Git 仓库的文件夹里搜 | 被列出的文件、隐藏文件和 `.git` 里的文件都不出现，放回来的隐藏文件出现；显式搜 `.git` 下的文件交回 `(no matches)`；子目录做工作区时，仓库根的 .gitignore 照样生效；在仓库外，.gitignore 列出的文件能搜到，.ignore 列出的搜不到 | exec | 约定、v0.5.28 | |
 
 ### Git 状态
 
@@ -87,20 +88,20 @@
 
 | ID | 场景 | 期望 | 入口 | 来源 | 状态 |
 |---|---|---|---|---|---|
-| FILE-I-001 | 默认的 exec 运行发给模型的工具列表 | 每个内置工具的名字、说明和参数（类型、必填、默认值、范围、枚举）与仓库里审阅过的快照一致；list_files、apply_patch 和 run_script 不在里面；开了 `[tools] apply_patch = true` 只多出 apply_patch 一个定义，其余逐字节不变；没开时模型硬调 apply_patch，按不认识的工具失败，工作区不变 | exec | 约定、README、v0.5.26 | |
+| FILE-I-001 | 默认的 exec 运行发给模型的工具列表 | 每个内置工具的名字、说明和参数（类型、必填、默认值、范围、枚举）与仓库里审阅过的快照一致；list_files、apply_patch 和 run_script 不在里面；开了 `[tools] apply_patch = true` 只多出 apply_patch 一个定义，其余逐字节不变；多出的 apply_patch 定义也和审阅过的快照一致；没开时模型硬调 apply_patch，按不认识的工具失败，工作区不变 | exec | 约定、README、v0.5.26 | |
 | FILE-I-002 | 在不是 Git 仓库的文件夹里运行一次，在 Git 仓库里再运行一次 | 不是仓库时，发给模型的工具里没有 git_status，系统提示写着 `Git repository: no`；是仓库时有 git_status，系统提示里也没有这一句 | exec | #138 | |
 | FILE-I-003 | 模型给的参数不合工具的定义：edit 缺 old_text、read_file 的 offset 写成字符串、unit 写成 `"lines"`、grep 多了一个不认识的参数、glob 既没有 pattern 也没有 fuzzy 的 query；glob 的模式本身写错（`[`）；glob 和 read_file 的可选参数写成 null | 前五个都没有执行，错误以 `tool arguments failed schema validation:` 开头并指出是哪个参数；模式写错的说明模式无效；可选参数为 null 时当作没写，照常执行；模型改正后任务照常完成 | exec | 约定、v0.2.2 | |
-| FILE-I-004 | 开着 apply_patch，补丁的格式不对：没有 `*** Begin Patch` 和 `*** End Patch`、空补丁、不认识的标题行、一个 hunk 里只有上下文没有增删、Update 后面既没有 hunk 也没有 Move to | 都失败，并说明问题出在第几个操作、哪一行；工作区不变 | exec | 工具说明 | |
+| FILE-I-004 | 开着 apply_patch，补丁的格式不对：没有 `*** Begin Patch` 和 `*** End Patch`、空补丁、不认识的标题行、一个 hunk 里只有上下文没有增删、Update 后面既没有 hunk 也没有 Move to | 都失败并说明原因；问题出在某个操作里时，说明是第几个操作，并引出这个操作的标题行；工作区不变 | exec | 工具说明 | |
 | FILE-I-005 | 读文件成功、读文件失败、搜索没有匹配，分别用 JSONL 和默认的文本输出 | JSONL 里每个调用一对 `tool.call.requested` 和 `tool.call.completed`，完成事件带 name、status（completed 或 failed）、output 和 truncated；文本输出逐个打印 `tool requested: <名字>` 和 `tool completed: <名字> (<状态>)` | exec | 约定 | |
-| FILE-I-006 | 用 JSONL 运行：模型读一个文件、读一个不存在的文件、用 write_file 新建一个文件、再用 edit 改它、跑两个命令（退出码 0 和 3）；另一次用 `--max-tool-calls 1` 运行，模型在一次回复里要跑两个命令 | 每个 `tool.call.completed` 的 id 和它的 `tool.call.requested` 相同；失败的调用带 error（不为空），成功的调用 error 为空；命令的完成事件带它的退出码（0 和 3）；write_file 和 edit 的完成事件带 diff，是统一 diff 的格式，写着改的是哪个文件，删掉的行以 `-` 开头、加上的行以 `+` 开头；预算拦下、没有执行的那个命令，完成事件的 status 是 cancelled，error 说明它没有执行；约定没写的字段（kind、terminal_source、file_effects、命令任务的快照）和其他状态值不在这一条里 | exec | 约定、站点 jsonl-output | |
+| FILE-I-006 | 用 JSONL 运行：模型读一个文件、读一个不存在的文件、用 write_file 新建一个文件、再用 edit 和 apply_patch（已开启）先后改它、用 write_file 覆盖这个小文件、再覆盖一个大到没法比较的文件、跑两个命令（退出码 0 和 3）；另一次用 `--max-tool-calls 1` 运行，模型在一次回复里要跑两个命令 | 每个 `tool.call.completed` 的 id 和它的 `tool.call.requested` 相同；失败的调用带 error（不为空），成功的调用 error 为空；命令的完成事件带它的退出码（0 和 3）；用 write_file 新建和覆盖小文件、用 edit 和 apply_patch 改文件时，完成事件都带 diff，是统一 diff 的格式，写着改的是哪个文件，删掉的行以 `-` 开头、加上的行以 `+` 开头；覆盖大文件时，完成事件的 diff 说明文件太大，没法比较；预算拦下、没有执行的那个命令，完成事件的 status 是 cancelled，error 说明它没有执行；约定没写的字段（kind、terminal_source、file_effects、命令任务的快照）和其他状态值不在这一条里 | exec | 约定、站点 jsonl-output | |
 | FILE-I-007 | 模型在一次回复里同时读三个文件、glob 一次、grep 一次 | 五个调用都执行，结果按调用的先后交回模型 | exec | v0.5.26 | |
-| FILE-I-008 | 模型用完全相同的参数连续调 read_file 8 次，再换一个参数调；另一次连续调 task_list 8 次 | 每次都照常执行；第 3、5、8 次之后各多一条提醒，说已经用相同参数连续调了几次、结果不会变，第 5 和第 8 次的提醒附上参数；第 2、4 次之后没有；换了参数就重新计数；task_list 不提醒 | exec | v0.5.26 | |
+| FILE-I-008 | 模型用完全相同的参数连续调 read_file 8 次，再换一个参数调；另一次先跑一个命令，等它结束后按 A、A、B、A、A 的顺序读两个文件，再对这个任务连续调 task_wait 8 次、task_read_output 8 次，连续调 task_list 8 次，最后再读 A；每种轮询工具每次都用相同的参数；还有一次在一条回复里连读 A 三次、读 B 一次，接着用超过 300 个字符的相同参数连读 8 次 | 每次都照常执行；第 3、5、8 次之后各多一条提醒，说已经用相同参数连续调了几次、结果不会变，第 5 和第 8 次的提醒附上参数；第 2、4 次之后没有；换了参数就重新计数，A、A、B、A、A 这五次都没有提醒；task_list、task_wait 和 task_read_output 都不提醒；两次相同的读取之间插入轮询，连续次数照算，最后再读 A 时收到第 3 次的提醒；同一条回复里连读 A 三次也算连续 3 次，等这一组结果都回来后才提醒一次；参数超过 300 个字符时，第 5 和第 8 次只附上参数 JSON 的前 300 个字符 | exec | v0.5.26 | |
 
 ### 找文件、搜索和路径的细节
 
 | ID | 场景 | 期望 | 入口 | 来源 | 状态 |
 |---|---|---|---|---|---|
-| FILE-I-009 | 在 Git 仓库里 glob：仓库里有被 .gitignore 列出的文件和目录、被 .ignore 列出的文件、隐藏的 `.env` 和 `.github/ci.yml`、一个被 `!` 规则放回来的隐藏文件 `.keep.toml`、`.git` 里的文件，以及子目录里的 `.rs` 文件；模式分别写 `**/*`、`*.rs`、`.github/**`、`**/.env` 和 `.git/**`；再用模糊查询找一个只在被忽略的目录里出现的名字 | `.git` 里的文件从不出现，`.git/**` 交回 `(no matches)`；被忽略规则列出的文件和目录不出现，模糊查询也不交回它们；隐藏的文件和目录只在模式里有一段以 `.` 开头、点名了它们时才出现：`.github/**` 交回 `.github/ci.yml`，`**/.env` 交回 `.env`，`**/*` 两个都不列，但和 grep 一样列出被 `!` 规则放回来的 `.keep.toml`；`*` 跨目录匹配，`*.rs` 也交回子目录里的 `.rs` 文件 | exec | 约定、工具说明 | |
+| FILE-I-009 | 在 Git 仓库里 glob：仓库里有被 .gitignore 列出的文件和目录、被 .ignore 列出的文件、隐藏的 `.env` 和 `.github/ci.yml`、一个被 `!` 规则放回来的隐藏文件 `.keep.toml`、`.git` 里的文件，以及子目录里的 `.rs` 文件；模式分别写 `**/*`、`*.rs`、`.github/**`、`**/.env` 和 `.git/**`；再用模糊查询找一个只在被忽略的目录里出现的名字；再到一个不是 Git 仓库的文件夹里 glob | `.git` 里的文件从不出现，`.git/**` 交回 `(no matches)`；被忽略规则列出的文件和目录不出现，模糊查询也不交回它们；隐藏的文件和目录只在模式里有一段以 `.` 开头、点名了它们时才出现：`.github/**` 交回 `.github/ci.yml`，`**/.env` 交回 `.env`，`**/*` 两个都不列，但和 grep 一样列出被 `!` 规则放回来的 `.keep.toml`；`*` 跨目录匹配，`*.rs` 也交回子目录里的 `.rs` 文件；在仓库外，.gitignore 列出的文件能找到，.ignore 列出的找不到 | exec | 约定、工具说明 | |
 | FILE-I-010 | 模型调用不在工具列表里的 list_files：列一个目录、一个空目录、一个不存在的目录 | 交回目录下的名字（不递归、排序，隐藏的也列）；空目录和不存在的目录交回 `(empty)`，这次调用算完成 | exec | 约定、v0.1.10 | |
 | FILE-I-011 | 用户把输出上限设得够大，grep 匹配到 1500 行，`head_limit` 分别写 0、1000、1001 | 0 和不写一样，一页 250 条并给出续页提示；1000 一页 1000 条；1001 也是一页 1000 条，续页提示说用 offset=1000 继续 | exec | 工具说明 | |
 | FILE-I-012 | grep 的匹配规则：在带 BOM 的 UTF-8 文件、带 BOM 的 UTF-16 文件、CRLF 文件里搜 `^needle$`；模式写 `é`、`(?-u:\xff)`、空字符串；模式里有字面的换行、有 NUL | BOM 和 CRLF 的文件都匹配上，交回的内容不带 BOM 和 CR；`é` 按 Unicode、`(?-u:\xff)` 按原始字节各自匹配到对应的行；空模式匹配每一行；有换行的被拒绝并说明不支持跨行，有 NUL 的被拒绝并说明 | exec | 约定、v0.5.28 | |
@@ -115,12 +116,12 @@
 
 | ID | 主题 | 覆盖什么 | 在哪 | 为什么留在单测 |
 |---|---|---|---|---|
-| FILE-U-001 | 路径怎么解析 | Windows 上普通写法、`\\?\` 写法、UNC 和混用的分隔符都认成同一个位置，UNC 路径换成工作区自己的写法；macOS 上大小写或 Unicode 写法不同的工作区绝对路径照样能读 | `orca-tools` 的 `lib.rs` | 工作区路径的写法由测试工具定死，从外面换不了；macOS 那条只在 macOS 上成立，而清单的平台标注只有 Unix 和 Windows |
-| FILE-U-002 | 流式读文件 | 多字节字符被拆在两次读取之间；读到一半文件变长；按行读一个只有一行的 2 MiB 文件；最后一行没有换行时保留它的 CR；上限比省略标记还小时只留一段合法的开头 | `orca-tools` 的 `read_file.rs`、`file_admission.rs` | 每次读多少、读的时候文件怎么变，从外面控制不了 |
-| FILE-U-003 | grep 和 git_status 的分页与故障 | 跨读取块和线程批次续页不漏；文件描述符很少时搜很深的目录；搜索线程池起不来时重试；前一次搜索卡住后下一次照常完成；读卡住时 120 秒到点返回；git_status 在启动 git 之前就被取消时不启动 git（v0.5.32） | `orca-tools` 的 `grep.rs`、`git.rs` | 线程、描述符和读取的边界从外面控制不了；120 秒没法在 E2E 里等；取消落在启动之前是竞态 |
-| FILE-U-004 | Git 仓库的判断和忽略规则 | 工作区算不算 Git 仓库（根目录或上层的 `.git`、worktree 和子模块的 `.git` 文件、`GIT_DIR`、无效的标记），它决定给不给 git_status；忽略规则的先后、上层的规则到 Git 根为止、全局 excludes 的位置（XDG，相对路径从工作区算）、worktree 的 info/exclude 要先确认关联、不是 Git 仓库时只认 .ignore 和 .rgignore | `orca-tools` 的 `grep.rs`、`workspace_ignore.rs`，`orca-runtime` 的 `workspace_git.rs` | 组合很多，有的要改全局 Git 配置、设 `GIT_DIR` 或造 worktree |
+| FILE-U-001 | 路径怎么解析 | Windows 上普通写法、`\\?\` 写法、UNC 和混用的分隔符都认成同一个位置，UNC 路径换成工作区自己的写法；macOS 上大小写或 Unicode 写法不同的工作区绝对路径照样能读；grep 从工作区内的绝对路径开始搜，结果里的路径仍相对工作区 | `orca-tools` 的 `lib.rs`、`grep.rs` | 工作区路径的写法由测试工具定死，从外面换不了；macOS 那条只在 macOS 上成立，而清单的平台标注只有 Unix 和 Windows |
+| FILE-U-002 | 流式读文件 | 多字节字符被拆在两次读取之间；读到一半文件变长；按行读一个只有一行的 2 MiB 文件；最后一行没有换行时保留它的 CR；上限比省略标记还小时只留一段合法的开头；打开不存在的文件时报文件不存在 | `orca-tools` 的 `read_file.rs`、`file_admission.rs`、`workspace_read.rs` | 每次读多少、读的时候文件怎么变，从外面控制不了 |
+| FILE-U-003 | grep 和 git_status 的分页与故障 | 跨读取块和线程批次续页不漏；文件描述符很少时搜很深的目录；搜索线程池起不来时重试；前一次搜索卡住后下一次照常完成；读卡住时 120 秒到点返回；git_status 在启动 git 之前就被取消时不启动 git（v0.5.32），取消和工作线程退出撞在一起时仍报取消 | `orca-tools` 的 `grep.rs`、`git.rs`，`orca-runtime` 的 `runtime_tool_call.rs` | 线程、描述符和读取的边界从外面控制不了；120 秒没法在 E2E 里等；取消和启动、退出的先后从外面控制不了 |
+| FILE-U-004 | Git 仓库的判断和忽略规则 | 工作区算不算 Git 仓库（根目录或上层的 `.git`、worktree 和子模块的 `.git` 文件、`GIT_DIR`、无效的标记），它决定给不给 git_status；忽略规则的先后、上层的规则到 Git 根为止、全局 excludes 的位置（XDG，相对路径从工作区算）、worktree 的 info/exclude 要先确认关联、不是 Git 仓库时只认 .ignore 和 .rgignore；glob 两种模式都跳过 `.git` 和被忽略的文件和目录，隐藏项要由点开头的模式段点名或用 `!` 放回，Windows 的隐藏属性也生效；判断是否点名时展开嵌套的花括号选项，超过 64 个模式就按原模式的各段判断 | `orca-tools` 的 `grep.rs`、`glob.rs`、`workspace_ignore.rs`，`orca-runtime` 的 `workspace_git.rs` | 组合很多，有的要改全局 Git 配置、设 `GIT_DIR` 或造 worktree |
 | FILE-U-005 | 行尾和补丁的规则 | CRLF 多数的判断（看前 64 KiB）和写回、不够多数时逐字节改；补丁的解析、三级宽松匹配、歧义、后面的宽松匹配不能压过前面的精确匹配、Unicode 等价名和大小写不敏感卷上的重复路径、保留文件末尾的换行；保留内容 64 MiB 和匹配工作量 256 MiB 的上限；准备好之后文件被编辑器另存、移动的目标在写失败前就设好权限 | `orca-tools` 的 `edit.rs`、`write_file.rs`、`apply_patch.rs` | 纯逻辑、组合多；上限要几十 MiB 的文件；准备好之后文件被改是竞态 |
-| FILE-U-006 | 输出的截断、参数校验和 `[tools]` 配置 | 按字节和按 token 截断以及提示的文字；很长的输出只留开头和结尾（零预算、一字节预算、标记放在哪）；改文件时 diff 的截短（超过 256 KiB）和省略（改动前后的文件超过 4 MiB），约定只说大的改动会截短，不写这两个数；参数校验器对 oneOf、anyOf 的组合和报错；`[tools]` 各项的读取和越界值的处理 | `orca-core` 的 `tool_types.rs`、`retained_output.rs`、`config/file.rs`，`orca-tools` 的 `file_admission.rs`、`registry_tests.rs` | 纯逻辑 |
+| FILE-U-006 | 输出的截断、参数校验和 `[tools]` 配置 | 按字节和按 token 截断以及提示的文字；很长的输出只留开头和结尾（零预算、一字节预算、标记放在哪）；git_status 截断时两端拆开的 UTF-8 字符怎么算，遇到无效 UTF-8 时按显示文本限制长度、按 Git 写出的原始字节计算省略数，Unix 沙箱里两端和省略字节数能否一起放进上限；改文件时 diff 的截短（超过 256 KiB）和省略（改动前后的文件超过 4 MiB），约定只说大的改动会截短，不写这两个数；参数校验器对 oneOf、anyOf、null、类型列表和未知类型的处理及报错；`[tools]` 各项的读取和越界值的处理 | `orca-core` 的 `tool_types.rs`、`retained_output.rs`、`config/file.rs`，`orca-tools` 的 `file_admission.rs`、`git.rs`、`registry_tests.rs`，`orca-runtime` 的 `git_status_tool.rs`、`shell_session.rs` | 组合多；有的文件系统无法创建含无效 UTF-8 字节的文件名；Windows 在沙箱里拒绝对临时目录里的仓库运行 git_status，所以跨平台的 E2E 在主机上跑，沙箱里的截断只在 Unix 上用单测检查 |
 | FILE-U-007 | 一次回复里的多个调用 | 哪些调用一起跑（相邻的读一起、遇到写就断开、bash 和 MCP 总是单独跑、同一份文档的两次读先后跑、网页抓取成批时受剩余调用次数限制）；工作线程的顺序、汇合和崩溃；写事件失败时每个调用仍以已知的结果收尾；结果先记下再发出 | `orca-runtime` 的 `runtime_tool_scheduler.rs`、`runtime_tool_call.rs`、`tool_turn_tests.rs`、`controller_tests.rs`、`tool_execution.rs` | 组合多；工作线程崩溃、写事件失败从外面触发不了 |
 
 ## 实测：真实模型，发布前跑

@@ -16,9 +16,11 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orca_core::config::RunConfig;
+use orca_core::retained_output::RetainedOutput;
 use orca_core::task_types::TaskStatus;
 use orca_core::tool_types::{ToolRequest, ToolResult};
 use orca_tools::git::StatusRun;
@@ -228,14 +230,16 @@ pub(crate) fn execute(
         Ok(StatusLaunch::Host(root)) => {
             orca_tools::git::status_or_cancel(request, &root, max_bytes, should_cancel)
         }
-        Ok(StatusLaunch::Sandboxed(command)) => match run_sandboxed(*command, &should_cancel) {
-            Ok(run) => orca_tools::git::status_result(request, run, max_bytes),
-            Err(error) => ToolResult::failed(
-                request,
-                format!("failed to run git status in the sandbox: {error}"),
-                None,
-            ),
-        },
+        Ok(StatusLaunch::Sandboxed(command)) => {
+            match run_sandboxed(*command, max_bytes, &should_cancel) {
+                Ok(run) => orca_tools::git::status_result(request, run, max_bytes),
+                Err(error) => ToolResult::failed(
+                    request,
+                    format!("failed to run git status in the sandbox: {error}"),
+                    None,
+                ),
+            }
+        }
     }
 }
 
@@ -325,7 +329,7 @@ pub(crate) fn worktree_has_changes(
         ),
         StatusLaunch::Sandboxed(command) => orca_tools::git::status_result(
             &request,
-            run_sandboxed(*command, &|| false)?,
+            run_sandboxed(*command, usize::MAX, &|| false)?,
             usize::MAX,
         ),
     };
@@ -349,34 +353,42 @@ pub(crate) fn worktree_has_changes(
 /// [`orca_tools::git::STATUS_TIMEOUT`].
 fn run_sandboxed(
     command: ShellSessionCommand,
+    max_bytes: usize,
     should_cancel: &dyn Fn() -> bool,
 ) -> io::Result<StatusRun> {
-    let mut sessions = RuntimeShellSessionManager::new(crate::tasks::TaskRegistry::new(format!(
-        "git-status-{}",
-        uuid::Uuid::new_v4()
+    let tasks = crate::tasks::TaskRegistry::new(format!("git-status-{}", uuid::Uuid::new_v4()));
+    let stdout = Arc::new(Mutex::new(RetainedOutput::new(
+        orca_tools::git::status_capture_limit(max_bytes),
     )));
+    let store = crate::task_output::TaskOutputStore::with_stdout_capture(Arc::clone(&stdout));
+    let mut sessions = RuntimeShellSessionManager::with_output_store(tasks, store);
     let handle = sessions.spawn(command)?;
+    let interrupted = sessions.interrupt_token(&handle.id)?;
     let deadline = Instant::now() + orca_tools::git::STATUS_TIMEOUT;
     loop {
-        if let Some(output) = sessions
-            .reap_completed()?
-            .into_iter()
-            .find(|output| output.id == handle.id)
-        {
-            return Ok(StatusRun {
-                success: output.status == TaskStatus::Completed,
-                exit_code: output.exit_code,
-                stdout: output.stdout,
-                stderr: output.stderr,
-                ..StatusRun::default()
-            });
-        }
-        if should_cancel() {
+        // A direct Esc can make git exit before the turn cancel arrives.
+        // Recheck both stop signals after reaping and before using the exit.
+        let completed = sessions.reap_completed();
+        if interrupted.is_cancelled() || should_cancel() {
             let _ = sessions.kill(&handle.id);
             return Ok(StatusRun {
                 cancelled: true,
                 ..StatusRun::default()
             });
+        }
+        if let Some(output) = completed?.into_iter().find(|output| output.id == handle.id) {
+            let captured = stdout.lock().expect("stdout capture poisoned").snapshot();
+            return Ok(StatusRun {
+                success: output.status == TaskStatus::Completed,
+                exit_code: output.exit_code,
+                stderr: output.stderr,
+                ..StatusRun::default()
+            }
+            .with_stdout(
+                &captured.bytes,
+                captured.retained_head_bytes(),
+                captured.omitted_bytes,
+            ));
         }
         if Instant::now() >= deadline {
             let stopped = sessions.kill(&handle.id);
@@ -765,6 +777,35 @@ mod tests {
 
             assert_eq!(output(&result), " M tracked.txt\n", "trusted: {trusted}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_status_in_the_sandbox_fits_both_ends_and_the_count_before_the_truncation_mark() {
+        let _home = crate::history::isolated_test_orca_home();
+        let (_fixture, workspace, config) = session(ApprovalMode::AutoEdit, true);
+        let mut full = String::from(" M tracked.txt\n");
+        for i in 0..100 {
+            let name = format!("file-{i:03}-{}.txt", "x".repeat(80));
+            std::fs::write(workspace.join(&name), "new").unwrap();
+            full.push_str(&format!("?? {name}\n"));
+        }
+        assert!(full.len() > 8192);
+        let result = execute(&request(), &config, &workspace, 128, || false);
+        assert!(result.truncated);
+        let text = crate::agent_common::format_tool_result_for_model(&result);
+        let page = text
+            .strip_suffix("\n[output truncated]")
+            .expect("git_status truncation mark");
+        assert!(page.len() <= 128, "{page}");
+        let (head, rest) = page.split_once("\n[").unwrap();
+        let (count, tail) = rest.split_once(" bytes of output omitted]\n").unwrap();
+        assert!(head.starts_with(" M tracked.txt\n?? file-000") && full.starts_with(head));
+        assert!(!tail.is_empty() && full.ends_with(tail));
+        assert_eq!(
+            count.parse::<usize>().unwrap(),
+            full.len() - head.len() - tail.len()
+        );
     }
 
     /// In a folder that is not trusted the sandbox reads only the workspace,
