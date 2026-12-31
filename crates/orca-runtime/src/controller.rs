@@ -1946,7 +1946,8 @@ fn run_headless<W: io::Write>(
         .unwrap_or_else(|| headless_operation_exit_code(&terminal));
     shutdown?;
     if config.desktop_notifications {
-        let _ = crate::notify::notify("Risso", &format!("Session {}", status.as_str()));
+        let _ =
+            crate::notify::notify_for(&config, "Risso", &format!("Session {}", status.as_str()));
     }
     if config.output_format == OutputFormat::Text
         && status != RunStatus::Success

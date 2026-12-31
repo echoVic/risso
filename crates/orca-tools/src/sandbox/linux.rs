@@ -598,9 +598,10 @@ fn plain_command(command: &str, cwd: &std::path::Path) -> Command {
 }
 
 /// A command that always fails without running anything, used for fail-closed
-/// strict mode when no sandbox backend can enforce the policy.
+/// strict mode when no sandbox backend can enforce the policy. It runs on the
+/// host, so its shell is named by its path, not looked up on `PATH`.
 fn fail_closed_command(reason: &str) -> Command {
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg("echo \"risso: refusing to run: $ORCA_SANDBOX_ERROR\" >&2; exit 126")
         .env("ORCA_SANDBOX_ERROR", reason);
@@ -1450,6 +1451,13 @@ mod tests {
         }
         std::fs::create_dir(workspace.path().join("not-there")).unwrap();
         assert_eq!(policy_refusal(&bwrap_decision(), &request), None);
+    }
+
+    #[test]
+    fn the_refusal_command_starts_the_shell_by_its_path() {
+        let command = fail_closed_command("no sandbox");
+
+        assert_eq!(command.get_program(), "/bin/sh");
     }
 
     #[test]

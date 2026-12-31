@@ -928,7 +928,7 @@
       "linux-sandbox-shells",
       "crates/orca-tools/src/sandbox/linux.rs",
       "unix_shell_spawn",
-      2,
+      1,
       "windows-sandbox-plan"
     ],
     [

@@ -160,6 +160,16 @@ pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::g
     }
 }
 
+/// The folders a program Risso starts outside the sandbox for the person (a
+/// hook, an external tool, a desktop notification) is not looked up in, and
+/// which its search path leaves out: as many as the session's commands in
+/// `cwd` can write, the folders [`git_trust_for_cwd`] keeps git out of.
+/// `None` where those commands run without a sandbox and can write
+/// anywhere, so nothing is narrowed.
+pub(crate) fn host_program_guard_roots(config: &RunConfig, cwd: &Path) -> Option<Vec<PathBuf>> {
+    git_trust_for_cwd(config, cwd).writable_roots
+}
+
 pub(crate) fn command_exec_sandbox_mode(
     config: &RunConfig,
     options: &protocol::CommandExecOptions,

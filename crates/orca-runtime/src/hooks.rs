@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -14,6 +15,10 @@ use orca_core::tool_types::{ToolRequest, ToolResult};
 pub struct HookRunner {
     hooks: Vec<HookConfig>,
     capabilities: CapabilitySet,
+    /// The folders the session's sandboxed commands can write, where a
+    /// hook's shell is not looked up and which its search path leaves out;
+    /// `None` where those commands run without a sandbox.
+    host_program_guard: Option<Vec<PathBuf>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -58,6 +63,7 @@ impl HookRunner {
         Self {
             hooks,
             capabilities: CapabilitySet::read_only(),
+            host_program_guard: None,
         }
     }
 
@@ -65,7 +71,16 @@ impl HookRunner {
         Self {
             hooks,
             capabilities,
+            host_program_guard: None,
         }
+    }
+
+    /// Hooks whose shell is not looked up in `guard_roots`, the folders the
+    /// session's sandboxed commands can write, and whose search path leaves
+    /// them out ([`orca_tools::process::host_shell`]).
+    pub fn with_host_program_guard(mut self, guard_roots: Option<Vec<PathBuf>>) -> Self {
+        self.host_program_guard = guard_roots;
+        self
     }
 
     pub fn run(&self, event: HookEvent, context: HookContext<'_>) -> Result<HookOutcome, String> {
@@ -122,8 +137,7 @@ impl HookRunner {
     ) -> Result<HookOutcome, HookRunError> {
         let mut outcome = HookOutcome::default();
         for hook in self.matching_hooks(event, context.tool_request) {
-            let shell = orca_platform::shell::ShellResolver::for_current_host()
-                .resolve_from_environment()
+            let shell = orca_tools::process::host_shell(self.host_program_guard.as_deref())
                 .map_err(|error| {
                     HookRunError::Failed(format!(
                         "hook '{}' could not resolve the host shell: {error}",
@@ -131,6 +145,10 @@ impl HookRunner {
                     ))
                 })?;
             let mut command = orca_tools::process::shell_command(&shell, &hook.command);
+            orca_tools::process::narrow_search_path(
+                &mut command,
+                self.host_program_guard.as_deref(),
+            );
             let tool_name = context
                 .tool_request
                 .map(|request| request.name.as_str())
@@ -427,6 +445,52 @@ mod tests {
             "echo blocked >&2; exit 7",
             "[Console]::Error.Write('blocked'); exit 7",
         )
+    }
+
+    /// Where the session's commands run in a sandbox, a hook's search path
+    /// leaves out the folders they can write, and its shell is not looked up
+    /// there; elsewhere the search path is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_searches_no_folder_the_sessions_commands_can_write() {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let Some(guarded) = std::env::split_paths(&inherited)
+            .find(|folder| folder.is_absolute() && folder.is_dir())
+        else {
+            eprintln!("skipped: the search path holds no absolute folder");
+            return;
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let seen = fixture.path().join("path.txt");
+        let hooks = vec![HookConfig {
+            event: HookEvent::SessionStart,
+            command: format!("printf '%s' \"$PATH\" > '{}'", seen.display()),
+            tool: None,
+        }];
+        let context = || HookContext {
+            cwd: fixture.path().to_str().unwrap(),
+            session_status: None,
+            tool_request: None,
+            tool_result: None,
+            before_messages: None,
+            after_messages: None,
+            usage: None,
+        };
+        let search_path = || {
+            let text = std::fs::read_to_string(&seen).unwrap();
+            std::env::split_paths(&text).collect::<Vec<_>>()
+        };
+
+        HookRunner::new(hooks.clone())
+            .with_host_program_guard(Some(vec![guarded.clone()]))
+            .run(HookEvent::SessionStart, context())
+            .unwrap();
+        assert!(!search_path().contains(&guarded), "{:?}", search_path());
+
+        HookRunner::new(hooks)
+            .run(HookEvent::SessionStart, context())
+            .unwrap();
+        assert!(search_path().contains(&guarded), "{:?}", search_path());
     }
 
     #[test]

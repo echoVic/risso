@@ -337,6 +337,40 @@ pub fn shell_command(shell: &ShellSpec, script: &str) -> Command {
     shell.command(script).to_command()
 }
 
+/// The shell a program Risso runs outside the sandbox for the person (a
+/// hook, an external tool) runs its command with. With `guard_roots`, the
+/// folders the session's sandboxed commands can write, the shell is not
+/// looked up in them
+/// ([`orca_platform::shell::ShellResolver::for_current_host_outside`]);
+/// with `None` those commands run without a sandbox and can write anywhere,
+/// so nothing is narrowed.
+pub fn host_shell(
+    guard_roots: Option<&[std::path::PathBuf]>,
+) -> Result<ShellSpec, orca_platform::PlatformError> {
+    match guard_roots {
+        Some(roots) => {
+            orca_platform::shell::ShellResolver::for_current_host_outside(roots.to_vec())
+                .resolve_from_environment()
+        }
+        None => orca_platform::shell::ShellResolver::for_current_host().resolve_from_environment(),
+    }
+}
+
+/// Gives `command`, a program Risso runs outside the sandbox, a search path
+/// without its relative folders and the folders in `guard_roots`
+/// ([`orca_platform::shell::search_path_outside`]), so that a program it
+/// starts by name is not one the session's sandboxed commands put there.
+/// With `None` the search path is left as it is, as for [`host_shell`].
+pub fn narrow_search_path(command: &mut Command, guard_roots: Option<&[std::path::PathBuf]>) {
+    if let Some(roots) = guard_roots {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        command.env(
+            "PATH",
+            orca_platform::shell::search_path_outside(&path, roots),
+        );
+    }
+}
+
 pub struct CommandOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,

@@ -303,7 +303,7 @@ pub(crate) fn handle_hosted_submitted_turn(
         control,
     );
     if cfg.desktop_notifications {
-        let _ = orca_runtime::notify::notify("Risso", "Task completed");
+        let _ = orca_runtime::notify::notify_for(&cfg, "Risso", "Task completed");
     }
 }
 

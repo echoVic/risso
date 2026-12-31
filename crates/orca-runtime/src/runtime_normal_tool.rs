@@ -147,6 +147,7 @@ pub(crate) fn execute_runtime_normal_tool(
         .with_additional_working_directories(invocation.additional_roots.iter().cloned())
         .with_execution_profile(invocation.config.execution_profile)
         .with_deepseek_web(deepseek_web_access(&invocation.config))
+        .with_host_program_guard(external_tool_guard(invocation))
         .with_spill_directory(
             invocation
                 .task_registry
@@ -164,6 +165,22 @@ pub(crate) fn execute_runtime_normal_tool(
         &invocation.external_tools,
         ctx,
     )
+}
+
+/// For a call to one of the person's external tools, the folders its shell
+/// is not looked up in and its search path leaves out
+/// ([`crate::server::host_program_guard_roots`]); other tools start no
+/// program outside the sandbox and get `None`.
+fn external_tool_guard(
+    invocation: &RuntimeNormalToolInvocation,
+) -> Option<Vec<std::path::PathBuf>> {
+    let name = invocation.request.name.as_str();
+    invocation
+        .external_tools
+        .iter()
+        .any(|tool| tool.name == name)
+        .then(|| crate::server::host_program_guard_roots(&invocation.config, &invocation.cwd))
+        .flatten()
 }
 
 /// The DeepSeek API access this session's `web_search`, `web_fetch` and
