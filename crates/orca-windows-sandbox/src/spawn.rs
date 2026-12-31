@@ -1647,6 +1647,280 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restricted_workspace_write_cannot_write_another_plans_workspace() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).expect("first workspace");
+        std::fs::create_dir(&second).expect("second workspace");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let first_plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &first, true);
+        let (status, output, error) =
+            run_cmd(&first_plan, &capabilities, &first, "echo one> one.txt", &[]);
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        assert!(first.join("one.txt").is_file());
+
+        let second_plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &second, true);
+        let target = first.join("two.txt");
+        let (status, output, error) = run_cmd(
+            &second_plan,
+            &capabilities,
+            &second,
+            r#"echo two> "%RISSO_TEST_TARGET%""#,
+            &[("RISSO_TEST_TARGET", &target)],
+        );
+
+        assert!(
+            !target.exists(),
+            "expected a refusal: status={status:?}, stdout={output:?}, stderr={error:?}"
+        );
+        assert!(!status.success(), "stdout={output:?}, stderr={error:?}");
+    }
+
+    #[test]
+    fn restricted_command_cannot_hard_link_a_protected_metadata_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".git")).expect(".git");
+        let config = workspace.join(".git").join("config");
+        std::fs::write(&config, "[core]\n").expect("config");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, true);
+
+        let (status, output, error) = run_cmd(
+            &plan,
+            &capabilities,
+            &workspace,
+            r"mklink /H linked-config .git\config",
+            &[],
+        );
+        run_cmd(
+            &plan,
+            &capabilities,
+            &workspace,
+            "echo [alias]>> linked-config",
+            &[],
+        );
+        let links = orca_platform::fs::file_links(&std::fs::File::open(&config).expect("config"))
+            .expect("link count")
+            .count;
+
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("config"),
+            "[core]\n",
+            "expected the metadata file to keep its text"
+        );
+        assert_eq!(
+            links, 1,
+            "expected the link to be refused: stdout={output:?}, stderr={error:?}"
+        );
+        assert!(!status.success(), "stdout={output:?}, stderr={error:?}");
+    }
+
+    #[test]
+    fn restricted_command_cannot_write_in_existing_metadata_folders() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        for name in [".git", ".agents", ".codex"] {
+            std::fs::create_dir_all(workspace.join(name)).expect("metadata folder");
+        }
+        std::fs::write(workspace.join(".git").join("config"), "[core]\n").expect("config");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, true);
+
+        for script in [
+            r"mkdir .agents\skills",
+            r"echo x> .codex\config.toml",
+            r"echo x> .git\HEAD",
+            r"echo [alias]>> .git\config",
+            r"mkdir .git\hooks",
+        ] {
+            run_cmd(&plan, &capabilities, &workspace, script, &[]);
+        }
+
+        for absent in [
+            r".agents\skills",
+            r".codex\config.toml",
+            r".git\HEAD",
+            r".git\hooks",
+        ] {
+            assert!(
+                !workspace.join(absent).exists(),
+                "expected a refusal for {absent}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(".git").join("config")).expect("config"),
+            "[core]\n"
+        );
+    }
+
+    #[test]
+    fn restricted_workspace_write_makes_missing_metadata_folders_before_the_command() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, true);
+
+        for script in [
+            r"mkdir .agents\skills",
+            r"echo x> .codex\config.toml",
+            r"echo x> .git\HEAD",
+            r"mkdir .git\hooks",
+        ] {
+            run_cmd(&plan, &capabilities, &workspace, script, &[]);
+        }
+
+        for made in [".git", ".agents", ".codex"] {
+            assert!(workspace.join(made).is_dir(), "expected {made} to be made");
+        }
+        for absent in [
+            r".agents\skills",
+            r".codex\config.toml",
+            r".git\HEAD",
+            r".git\hooks",
+        ] {
+            assert!(
+                !workspace.join(absent).exists(),
+                "expected a refusal for {absent}"
+            );
+        }
+    }
+
+    #[test]
+    fn appcontainer_workspace_write_makes_missing_metadata_folders_before_the_command() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, false);
+
+        let (status, output, error) = run_cmd(&plan, &capabilities, &workspace, "echo ok", &[]);
+
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        for made in [".git", ".agents", ".codex"] {
+            assert!(workspace.join(made).is_dir(), "expected {made} to be made");
+        }
+    }
+
+    #[test]
+    fn read_only_plan_makes_no_metadata_folders() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(
+            SandboxFilesystemMode::ReadOnly {
+                allow_global_read: true,
+            },
+            &workspace,
+            true,
+        );
+
+        let (status, output, error) = run_cmd(&plan, &capabilities, &workspace, "echo ok", &[]);
+
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        for name in [".git", ".agents", ".codex"] {
+            assert!(!workspace.join(name).exists(), "{name} must not be made");
+        }
+    }
+
+    #[test]
+    fn appcontainer_command_cannot_remove_or_move_entries_outside_its_roots() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::create_dir_all(outside.join("folder")).expect("outside folder");
+        std::fs::write(outside.join("file.txt"), "kept").expect("outside file");
+        std::fs::write(outside.join("moved-file.txt"), "kept").expect("outside file");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, false);
+
+        for (script, target) in [
+            (r#"del "%RISSO_TEST_TARGET%""#, outside.join("file.txt")),
+            (
+                r#"ren "%RISSO_TEST_TARGET%" renamed-folder"#,
+                outside.join("folder"),
+            ),
+            (
+                r#"move "%RISSO_TEST_TARGET%" moved.txt"#,
+                outside.join("moved-file.txt"),
+            ),
+        ] {
+            run_cmd(
+                &plan,
+                &capabilities,
+                &workspace,
+                script,
+                &[("RISSO_TEST_TARGET", &target)],
+            );
+        }
+
+        assert!(
+            outside.join("file.txt").is_file(),
+            "expected file.txt to stay"
+        );
+        assert!(outside.join("folder").is_dir(), "expected folder to stay");
+        assert!(
+            outside.join("moved-file.txt").is_file(),
+            "expected moved-file.txt to stay"
+        );
+        assert!(!workspace.join("moved.txt").exists());
+    }
+
+    fn cmd_plan(
+        mode: SandboxFilesystemMode,
+        cwd: &Path,
+        network_access: bool,
+    ) -> WindowsSandboxPlan {
+        WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode,
+            cwd: cwd.to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access,
+        })
+        .expect("sandbox plan")
+    }
+
+    /// Runs `script` with cmd.exe under `plan` and returns its exit status,
+    /// standard output and standard error.
+    fn run_cmd(
+        plan: &WindowsSandboxPlan,
+        capabilities: &CapabilityStore,
+        cwd: &Path,
+        script: &str,
+        env: &[(&str, &Path)],
+    ) -> (ExitStatus, String, String) {
+        let program = PathBuf::from(std::env::var_os("COMSPEC").expect("COMSPEC"));
+        let args = ["/D", "/S", "/C", script].map(OsString::from);
+        let env = env
+            .iter()
+            .map(|(name, path)| ((*name).to_string(), Some(path.display().to_string())))
+            .collect::<BTreeMap<_, _>>();
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &program,
+            args: &args,
+            cwd,
+            env: &env,
+            plan,
+            capabilities,
+        })
+        .expect("sandboxed cmd.exe");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let output_reader = text_reader(stdout, "stdout");
+        let error_reader = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "sandboxed cmd.exe");
+        let output = output_reader.join().expect("join stdout reader");
+        let error = error_reader.join().expect("join stderr reader");
+        (status, output, error)
+    }
+
     fn run_pipe_child(network_access: bool, allow_global_read: bool) {
         let temp = tempfile::tempdir().expect("tempdir");
         let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {

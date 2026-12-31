@@ -178,13 +178,13 @@ fn apply_plan_acls(
     }
     for denied in &plan.denied_roots {
         if !denied.exists() {
-            if is_optional_metadata_root(denied) {
-                continue;
+            if !is_protected_metadata_root(denied) {
+                return Err(WindowsSandboxError::InvalidPolicy(format!(
+                    "denied root does not exist: {}",
+                    denied.display()
+                )));
             }
-            return Err(WindowsSandboxError::InvalidPolicy(format!(
-                "denied root does not exist: {}",
-                denied.display()
-            )));
+            create_metadata_placeholder(denied)?;
         }
         for sid in readable_sids {
             ensure_acl_entry(
@@ -250,7 +250,26 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn is_optional_metadata_root(path: &Path) -> bool {
+/// Makes the protected metadata folder `path` (`.git`, `.agents` or
+/// `.codex`), empty, where the workspace has none, so that the deny for it
+/// applies before a command starts and the command cannot make the folder
+/// itself. Something made at the same path in between is kept; the deny
+/// then applies to it, and its opening refuses a link there.
+fn create_metadata_placeholder(path: &Path) -> Result<(), WindowsSandboxError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(WindowsSandboxError::Io(io::Error::new(
+            error.kind(),
+            format!(
+                "cannot make the protected folder {}: {error}",
+                path.display()
+            ),
+        ))),
+    }
+}
+
+fn is_protected_metadata_root(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
