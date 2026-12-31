@@ -252,9 +252,14 @@ fn wide(value: &str) -> Vec<u16> {
 
 /// Makes the protected metadata folder `path` (`.git`, `.agents` or
 /// `.codex`), empty, where the workspace has none, so that the deny for it
-/// applies before a command starts and the command cannot make the folder
-/// itself. Something made at the same path in between is kept; the deny
-/// then applies to it, and its opening refuses a link there.
+/// is in place before a command starts. Something made at the same path in
+/// between is kept; the deny then applies to it, and its opening refuses a
+/// link there.
+///
+/// This does not hold yet on Windows: the deny ACE does not keep the folder
+/// read-only for every sandboxed command, so a command may still change
+/// what is made here. The folder is made now so that the deny, once it
+/// holds, covers a folder that was missing too.
 fn create_metadata_placeholder(path: &Path) -> Result<(), WindowsSandboxError> {
     match std::fs::create_dir(path) {
         Ok(()) => Ok(()),
