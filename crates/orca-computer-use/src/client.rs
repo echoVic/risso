@@ -76,11 +76,7 @@ pub enum CallError {
 }
 
 fn failed(message: impl Into<String>) -> DriverError {
-    DriverError {
-        kind: ErrorKind::Failed,
-        message: message.into(),
-        candidates: vec![],
-    }
+    DriverError::new(ErrorKind::Failed, message)
 }
 
 fn disconnect(pending: &Pending, connected: &AtomicBool) {
@@ -247,12 +243,10 @@ impl DriverClient {
                 permissions,
             }) => {
                 if protocol != PROTOCOL_VERSION {
-                    return Err(DriverError {
-                        kind: ErrorKind::VersionMismatch,
-                        message: "Risso was updated; start a new session to use computer use"
-                            .into(),
-                        candidates: vec![],
-                    });
+                    return Err(DriverError::new(
+                        ErrorKind::VersionMismatch,
+                        "Risso was updated; start a new session to use computer use",
+                    ));
                 }
                 Ok((
                     client,

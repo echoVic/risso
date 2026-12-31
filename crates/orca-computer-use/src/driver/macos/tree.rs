@@ -2,10 +2,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::ax::AxElement;
+use std::cell::RefCell;
+
 use crate::{
     geometry::CaptureGeometry,
     observation::filter_elements,
-    protocol::{DriverError, Element},
+    protocol::{DriverError, Element, TruncationReason},
 };
 
 // The table is retained for Task 7's stale checks and native actions.
@@ -15,7 +17,10 @@ pub(crate) struct ElementTable {
     pub window_id: u32,
     pub window_frame: [f64; 4],
     pub geometry: CaptureGeometry,
-    pub entries: Vec<TableEntry>,
+    /// Stable element ids paired with their entries; ids are never reused.
+    pub entries: Vec<(u32, TableEntry)>,
+    /// Process launch time when this table was built; a restart invalidates it.
+    pub generation: u64,
 }
 #[allow(dead_code)]
 pub(crate) struct TableEntry {
@@ -258,17 +263,41 @@ struct WalkBudget {
     deadline: Instant,
     full_deadline: Instant,
     truncated: bool,
+    reason: Option<TruncationReason>,
+    subtrees: Vec<u32>,
 }
 impl WalkBudget {
+    fn mark(&mut self, reason: TruncationReason) {
+        self.truncated = true;
+        if self.reason.is_none() {
+            self.reason = Some(reason);
+        }
+    }
+    fn incomplete(&mut self, reason: TruncationReason, parent: Option<u32>) {
+        self.mark(reason);
+        if let Some(id) = parent
+            && !self.subtrees.contains(&id)
+        {
+            self.subtrees.push(id);
+        }
+    }
     fn expired(&mut self) -> bool {
         if Instant::now() >= self.deadline {
-            self.truncated = true;
+            self.mark(TruncationReason::Time);
             true
         } else {
             false
         }
     }
 }
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct WalkDetails {
+    pub truncated: bool,
+    pub reason: Option<TruncationReason>,
+    pub subtrees: Vec<u32>,
+}
+#[cfg(test)]
 fn walk<N: TreeNode>(
     element: N,
     depth: Depth,
@@ -277,13 +306,47 @@ fn walk<N: TreeNode>(
     elements: &mut Vec<Element>,
     entries: &mut Vec<N::Entry>,
 ) -> Result<bool, DriverError> {
+    let mut details = WalkDetails::default();
+    walk_details(
+        element,
+        depth,
+        geometry,
+        deadline,
+        elements,
+        entries,
+        &mut details,
+    )?;
+    Ok(details.truncated)
+}
+fn walk_details<N: TreeNode>(
+    element: N,
+    depth: Depth,
+    geometry: CaptureGeometry,
+    deadline: Instant,
+    elements: &mut Vec<Element>,
+    entries: &mut Vec<N::Entry>,
+    details: &mut WalkDetails,
+) -> Result<(), DriverError> {
     let mut budget = WalkBudget {
         deadline,
         full_deadline: Instant::now() + FULL_TREE_WALK_BUDGET,
         truncated: false,
+        reason: None,
+        subtrees: vec![],
     };
-    walk_until(element, depth, geometry, &mut budget, elements, entries)?;
-    Ok(budget.truncated)
+    walk_until(
+        element,
+        depth,
+        geometry,
+        &mut budget,
+        elements,
+        entries,
+        None,
+    )?;
+    details.truncated = budget.truncated;
+    details.reason = budget.reason;
+    details.subtrees = budget.subtrees;
+    Ok(())
 }
 fn walk_until<N: TreeNode>(
     element: N,
@@ -292,11 +355,17 @@ fn walk_until<N: TreeNode>(
     budget: &mut WalkBudget,
     elements: &mut Vec<Element>,
     entries: &mut Vec<N::Entry>,
+    parent_id: Option<u32>,
 ) -> Result<(), DriverError> {
-    if depth.ax >= 30 {
-        budget.truncated = true;
+    if depth.ax > 30 {
+        budget.incomplete(TruncationReason::Depth, parent_id);
+        return Ok(());
     }
-    if depth.ax > 30 || budget.expired() {
+    if depth.ax == 30 {
+        budget.mark(TruncationReason::Depth);
+    }
+    if budget.expired() {
+        budget.incomplete(TruncationReason::Time, parent_id);
         return Ok(());
     }
     let mut child_depth = Depth {
@@ -305,11 +374,12 @@ fn walk_until<N: TreeNode>(
     };
     let retained = match element.retained(geometry, budget.deadline) {
         Err(failure) if depth.ax > 0 && failure.kind == crate::protocol::ErrorKind::Stale => {
-            budget.truncated = true;
+            budget.incomplete(TruncationReason::Unreadable, parent_id);
             return Ok(());
         }
         result => result?,
     };
+    let mut node_id = None;
     if let Some((mut retained, entry)) = retained {
         // Once real content appears, complete this walk with its independent budget.
         if N::is_content(&entry) {
@@ -318,24 +388,36 @@ fn walk_until<N: TreeNode>(
         retained.id = elements.len() as u32 + 1;
         retained.depth = depth.retained;
         child_depth.retained += 1;
+        node_id = Some(retained.id);
         elements.push(retained);
         entries.push(entry);
     }
     if depth.ax < 30 && !budget.expired() {
         let children = match element.children_until(budget.deadline) {
             Err(failure) if depth.ax > 0 && failure.kind == crate::protocol::ErrorKind::Stale => {
-                budget.truncated = true;
+                budget.incomplete(TruncationReason::Unreadable, node_id.or(parent_id));
                 return Ok(());
             }
             result => result?,
         };
         for child in children {
             if budget.expired() {
+                budget.incomplete(TruncationReason::Time, node_id);
                 break;
             }
-            walk_until(child, child_depth, geometry, budget, elements, entries)?;
+            walk_until(
+                child,
+                child_depth,
+                geometry,
+                budget,
+                elements,
+                entries,
+                node_id,
+            )?;
         }
-        budget.expired();
+        if budget.expired() && node_id.is_some() {
+            budget.incomplete(TruncationReason::Time, node_id);
+        }
     }
     Ok(())
 }
@@ -386,6 +468,8 @@ pub(super) struct CollectedTree {
     pub omitted: u32,
     pub no_element_tree: bool,
     pub truncated: bool,
+    pub truncated_reason: Option<TruncationReason>,
+    pub truncated_subtrees: Vec<u32>,
 }
 
 pub(super) fn collect(
@@ -395,20 +479,27 @@ pub(super) fn collect(
     max_elements: u32,
 ) -> Result<CollectedTree, DriverError> {
     let deadline = Instant::now() + EMPTY_TREE_RETRY_BUDGET;
+    let recorded = RefCell::new(WalkDetails::default());
     let (mut elements, entries, truncated) = poll(
         deadline,
         |deadline, elements, entries| {
-            walk(
+            let mut details = WalkDetails::default();
+            walk_details(
                 window.clone(),
                 Depth::default(),
                 geometry,
                 deadline,
                 elements,
                 entries,
-            )
+                &mut details,
+            )?;
+            let truncated = details.truncated;
+            *recorded.borrow_mut() = details;
+            Ok(truncated)
         },
         has_element_tree,
     )?;
+    let details = recorded.into_inner();
     let no_element_tree = !has_element_tree(&entries);
     if let Some(query) = query {
         elements = filter_elements(&elements, query);
@@ -433,6 +524,8 @@ pub(super) fn collect(
         omitted,
         no_element_tree,
         truncated,
+        truncated_reason: details.reason,
+        truncated_subtrees: details.subtrees,
     })
 }
 
@@ -736,6 +829,31 @@ mod regression_tests {
     }
 
     #[test]
+    fn a_depth_limited_walk_records_the_depth_reason() {
+        let mut tree = Node::control("Password");
+        for _ in 0..31 {
+            tree = Node::group(vec![tree]);
+        }
+        let mut elements = vec![];
+        let mut details = WalkDetails::default();
+        walk_details(
+            tree,
+            Depth::default(),
+            geometry(),
+            Instant::now() + Duration::from_secs(1),
+            &mut elements,
+            &mut vec![],
+            &mut details,
+        )
+        .unwrap();
+        assert!(details.truncated);
+        assert_eq!(
+            details.reason,
+            Some(crate::protocol::TruncationReason::Depth)
+        );
+    }
+
+    #[test]
     fn omitted_branches_do_not_invent_query_ancestors() {
         let tree = Node::group(vec![
             Node::group(vec![Node::control("Unrelated button")]),
@@ -874,6 +992,8 @@ mod regression_tests {
                 deadline: start + Duration::from_millis(5),
                 full_deadline: start + Duration::from_millis(budget_ms),
                 truncated: false,
+                reason: None,
+                subtrees: vec![],
             };
             let mut elements = vec![];
             walk_until(
@@ -883,6 +1003,7 @@ mod regression_tests {
                 &mut budget,
                 &mut elements,
                 &mut vec![],
+                None,
             )
             .unwrap();
             assert_eq!(budget.truncated, expected_cutoff);

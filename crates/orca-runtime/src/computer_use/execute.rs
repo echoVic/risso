@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use orca_computer_use::call::ComputerCall;
 use orca_computer_use::client::CallError;
-use orca_computer_use::observation::render_observation;
+use orca_computer_use::observation::{render_observation, render_observation_diff};
 use orca_computer_use::protocol::{
-    ActParams, Action, AppInfo, ErrorKind, Observation, ObserveParams, Reply, Request, Target,
+    ActOutcome, ActParams, Action, AppInfo, Disposition, ErrorKind, Observation, ObserveParams,
+    Reply, Request, Target,
 };
 use orca_core::approval_types::ApprovalMode;
 use orca_core::cancel::CancelToken;
@@ -144,34 +145,51 @@ fn run_call(
     };
     // An act without a window inherits the latest observed one.
     let inherited = match &call {
-        ComputerCall::Act { window: None, .. } => service.latest_window(app),
+        ComputerCall::Act { window: None, .. } | ComputerCall::Batch { window: None, .. } => {
+            service.latest_window(app)
+        }
+        _ => None,
+    };
+    let batch = match &call {
+        ComputerCall::Batch {
+            actions,
+            window,
+            observe_after,
+            wait_for,
+            ..
+        } => Some((
+            actions.clone(),
+            window.or(inherited),
+            *observe_after,
+            wait_for.clone(),
+        )),
         _ => None,
     };
     let driver_request = match &call {
-        ComputerCall::ListApps => Request::ListApps,
-        ComputerCall::LaunchApp { open, .. } => Request::LaunchApp {
+        ComputerCall::ListApps => Some(Request::ListApps),
+        ComputerCall::LaunchApp { open, .. } => Some(Request::LaunchApp {
             app: app.into(),
             open: open.clone(),
-        },
+        }),
         ComputerCall::Observe {
             window,
             query,
             max_elements,
             ..
-        } => Request::Observe(ObserveParams {
+        } => Some(Request::Observe(ObserveParams {
             app: app.into(),
             window: *window,
             query: query.clone(),
             max_elements: *max_elements,
             include_screenshot,
-            user_windows,
-        }),
+            user_windows: user_windows.clone(),
+        })),
         ComputerCall::Act {
             window,
             action,
             observe_after,
             ..
-        } => Request::Act(ActParams {
+        } => Some(Request::Act(ActParams {
             app: app.into(),
             window: window.or(inherited),
             action: action.clone(),
@@ -179,33 +197,18 @@ fn run_call(
             observe_after: *observe_after,
             include_screenshot,
             secure_approved,
-            user_windows,
-        }),
+            user_windows: user_windows.clone(),
+        })),
+        ComputerCall::Batch { .. } => None,
     };
     begin_turn(&service, stores.turn_store(), cancel);
     if cancel.is_cancelled() {
         return ToolResult::cancelled_before_start(request, "the turn was cancelled");
     }
-    let retry = inherited.map(|_| match &driver_request {
-        Request::Act(params) => Request::Act(ActParams {
-            window: None,
-            ..params.clone()
-        }),
-        other => other.clone(),
-    });
     // A call that reaches the driver was approved (or runs in full-auto): its
     // app's window titles may be listed from now on.
     if !matches!(call, ComputerCall::ListApps) {
         service.note_used_app(app);
-    }
-    let mut reply = service.call(driver_request, timeout);
-    // The inherited window is gone (the app's last window closed): forget it
-    // and let the driver choose, which also reaches app-level shortcuts.
-    if let (Some(retry), Err(CallError::Driver(error))) = (retry, &reply)
-        && error.kind == ErrorKind::WindowNotFound
-    {
-        service.forget_window(app);
-        reply = service.call(retry, timeout);
     }
     // An app's first result this session carries its risk warning, whatever
     // the outcome, so calls approved without a panel (full-auto, rules,
@@ -224,6 +227,41 @@ fn run_call(
             start..text.len(),
         )
     };
+    if let Some((actions, window, observe_after, wait_for)) = batch {
+        return run_batch_call(
+            request,
+            config,
+            &service,
+            app,
+            &actions,
+            window,
+            observe_after,
+            wait_for.as_deref(),
+            include_screenshot,
+            secure_approved,
+            &user_windows,
+            timeout,
+            cancel,
+            warning,
+        );
+    }
+    let driver_request = driver_request.expect("non-batch requests build a driver request");
+    let retry = inherited.map(|_| match &driver_request {
+        Request::Act(params) => Request::Act(ActParams {
+            window: None,
+            ..params.clone()
+        }),
+        other => other.clone(),
+    });
+    let mut reply = service.call(driver_request, timeout);
+    // The inherited window is gone (the app's last window closed): forget it
+    // and let the driver choose, which also reaches app-level shortcuts.
+    if let (Some(retry), Err(CallError::Driver(error))) = (retry, &reply)
+        && error.kind == ErrorKind::WindowNotFound
+    {
+        service.forget_window(app);
+        reply = service.call(retry, timeout);
+    }
     let reply = match reply {
         Ok(reply) => reply,
         Err(error) if cancel.is_cancelled() => {
@@ -246,8 +284,9 @@ fn run_call(
             return ToolResult::failed(
                 request,
                 noted(format!(
-                    "the computer-use driver did not answer in {} s and {stopped}; observe again before acting",
-                    timeout.as_secs()
+                    "the computer-use driver did not answer in {} s and {stopped}; observe again before acting\n{}",
+                    timeout.as_secs(),
+                    Disposition::uncertain().line()
                 )),
                 None,
             );
@@ -256,11 +295,14 @@ fn run_call(
             if error.kind == ErrorKind::NeedsSecureApproval {
                 return ToolResult::failed(
                     request,
-                    noted("The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so Risso can ask for separate approval; no text was entered.".into()),
+                    noted(format!(
+                        "The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so Risso can ask for separate approval; no text was entered.\n{}",
+                        error.disposition.line()
+                    )),
                     None,
                 );
             }
-            let mut message = error.message;
+            let mut message = format!("{}\n{}", error.message, error.disposition.line());
             let lists_apps = matches!(error.kind, ErrorKind::AppAmbiguous | ErrorKind::AppNotFound)
                 && !error.candidates.is_empty();
             if lists_apps {
@@ -322,7 +364,9 @@ fn run_call(
             }
             text
         }
-        Reply::Observed { observation } => observation_text(&service, observation, &mut images),
+        Reply::Observed { observation } => {
+            observation_text(&service, observation, &mut images, false)
+        }
         Reply::Acted { outcome } => {
             let ComputerCall::Act { action, .. } = &call else {
                 return ToolResult::failed(
@@ -342,9 +386,11 @@ fn run_call(
             if let Some(position) = outcome.scroll_position {
                 text.push_str(&format!("; scrolled to {:.0}%", position * 100.0));
             }
+            text.push('\n');
+            text.push_str(&outcome.disposition.line());
             if let Some(observation) = outcome.observation {
                 text.push_str("\n\n");
-                text.push_str(&observation_text(&service, observation, &mut images));
+                text.push_str(&observation_text(&service, observation, &mut images, true));
             }
             text
         }
@@ -361,6 +407,184 @@ fn run_call(
         ToolResult::completed(request, output.clone(), false).with_images(images),
         &output,
     )
+}
+
+fn observation_matches(observation: &Observation, needle: &str) -> bool {
+    let needle = needle.to_lowercase();
+    observation.elements.iter().any(|element| {
+        element.role.to_lowercase().contains(&needle)
+            || element
+                .label
+                .as_ref()
+                .is_some_and(|label| label.to_lowercase().contains(&needle))
+            || (!element.secure
+                && element
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| value.to_lowercase().contains(&needle)))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_call(
+    request: &ToolRequest,
+    config: &RunConfig,
+    service: &ComputerUseService,
+    app: &str,
+    actions: &[Action],
+    window: Option<u32>,
+    observe_after: bool,
+    wait_for: Option<&str>,
+    include_screenshot: bool,
+    secure_approved: bool,
+    user_windows: &[u32],
+    timeout: Duration,
+    cancel: &CancelToken,
+    warning: Option<String>,
+) -> ToolResult {
+    let noted = |text: String| match &warning {
+        Some(warning) => format!("{warning}\n{text}"),
+        None => text,
+    };
+    let mut outcome: Option<ActOutcome> = None;
+    let total = actions.len();
+    for (index, action) in actions.iter().enumerate() {
+        if cancel.is_cancelled() {
+            service.reset();
+            return ToolResult::cancelled(request, noted("the turn was cancelled".into()), None);
+        }
+        let observe_this = observe_after && index + 1 == total;
+        let reply = service.call(
+            Request::Act(ActParams {
+                app: app.into(),
+                window,
+                action: action.clone(),
+                foreground_fallback: config.computer_use.foreground_fallback,
+                observe_after: observe_this,
+                include_screenshot: observe_this && include_screenshot,
+                secure_approved,
+                user_windows: user_windows.to_vec(),
+            }),
+            timeout,
+        );
+        match reply {
+            Ok(Reply::Acted { outcome: next }) => outcome = Some(next),
+            Ok(_) => {
+                return ToolResult::failed(
+                    request,
+                    noted("computer-use driver returned an unexpected batch result".into()),
+                    None,
+                );
+            }
+            Err(_) if cancel.is_cancelled() => {
+                service.reset();
+                return ToolResult::cancelled(
+                    request,
+                    noted(format!(
+                        "batch step {} of {total} was stopped by the user",
+                        index + 1
+                    )),
+                    None,
+                );
+            }
+            Err(CallError::Driver(error)) => {
+                let disposition = if index > 0 {
+                    Disposition::uncertain()
+                } else {
+                    error.disposition
+                };
+                return ToolResult::failed(
+                    request,
+                    noted(format!(
+                        "batch step {} of {total} failed: {}\n{}",
+                        index + 1,
+                        error.message,
+                        disposition.line()
+                    )),
+                    None,
+                );
+            }
+            Err(_) => {
+                service.reset();
+                return ToolResult::failed(
+                    request,
+                    noted(format!(
+                        "batch step {} of {total}: the computer-use driver did not answer; observe again before acting\n{}",
+                        index + 1,
+                        Disposition::uncertain().line()
+                    )),
+                    None,
+                );
+            }
+        }
+    }
+    let mut outcome = outcome.expect("batch has at least one step");
+    let mut wait_note = None;
+    if let Some(needle) = wait_for {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut observation = outcome.observation.take();
+        let mut matched = observation
+            .as_ref()
+            .is_some_and(|obs| observation_matches(obs, needle));
+        while !matched {
+            if std::time::Instant::now() >= deadline {
+                wait_note = Some(format!("wait_for {needle:?} was not observed within 5 s"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            match service.call(
+                Request::Observe(ObserveParams {
+                    app: app.into(),
+                    window,
+                    query: None,
+                    max_elements: 300,
+                    include_screenshot,
+                    user_windows: user_windows.to_vec(),
+                }),
+                timeout,
+            ) {
+                Ok(Reply::Observed { observation: next }) => {
+                    matched = observation_matches(&next, needle);
+                    observation = Some(next);
+                }
+                _ => {
+                    wait_note = Some(format!("wait_for {needle:?} could not be observed"));
+                    break;
+                }
+            }
+        }
+        outcome.observation = observation;
+    }
+    let mut images = Vec::new();
+    let mut text = format!("batch ({total} steps): done");
+    if outcome.foreground_used {
+        text.push_str("; used the foreground");
+    }
+    if let Some(note) = outcome.note.take() {
+        text.push_str("; ");
+        text.push_str(&note);
+    }
+    if let Some(position) = outcome.scroll_position {
+        text.push_str(&format!("; scrolled to {:.0}%", position * 100.0));
+    }
+    text.push('\n');
+    text.push_str(&outcome.disposition.line());
+    if let Some(note) = wait_note {
+        text.push('\n');
+        text.push_str(&note);
+    }
+    if let Some(observation) = outcome.observation {
+        text.push_str("\n\n");
+        text.push_str(&observation_text(service, observation, &mut images, true));
+    }
+    let output = noted(text);
+    let start = warning.as_ref().map_or(0, |warning| warning.len() + 1);
+    ToolResult::completed(request, output.clone(), false)
+        .with_images(images)
+        .with_external_span(
+            orca_core::external_content::ExternalSource::new("computer", Some(app)),
+            start..output.len(),
+        )
 }
 
 fn app_line(app: &AppInfo) -> String {
@@ -409,9 +633,16 @@ fn observation_text(
     service: &ComputerUseService,
     observation: Observation,
     images: &mut Vec<ImageInput>,
+    diff: bool,
 ) -> String {
+    let previous = diff
+        .then(|| service.previous_observation(&observation.bundle_id, observation.window.id))
+        .flatten();
+    let mut text = match previous {
+        Some(previous) => render_observation_diff(&previous, &observation),
+        None => render_observation(&observation),
+    };
     service.record_observation(&observation);
-    let mut text = render_observation(&observation);
     if let Some(screenshot) = observation.screenshot {
         match tool_image("image/png", screenshot.png_base64) {
             Ok(image) => {
@@ -433,9 +664,9 @@ fn action_target(action: &Action) -> String {
         Action::Type { target, .. } | Action::Key { target, .. } => *target,
     };
     match target {
-        Some(Target::Element { element }) => format!("[{element}]"),
-        Some(Target::Point { point: [x, y] }) => format!("({x},{y})"),
-        None => "focused element".into(),
+        Some(Target::Element { element }) => format!("[{element}] (semantic)"),
+        Some(Target::Point { point: [x, y] }) => format!("({x},{y}) (visual)"),
+        None => "focused element (keyboard)".into(),
     }
 }
 
@@ -476,6 +707,42 @@ mod tests {
 
     fn observe_request(app: &str) -> ToolRequest {
         request(json!({"action":"observe", "app":"TextEdit"}), Some(app))
+    }
+
+    #[test]
+    fn batch_runs_steps_waits_for_text_and_reports_disposition() {
+        let desktop = FakeDesktop::with_textedit();
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &FakeLauncher::new(desktop));
+        let config = flash_config();
+        let call = request(
+            json!({
+                "action":"batch",
+                "app":"TextEdit",
+                "steps":[
+                    {"action":"click", "target":{"element":1}},
+                    {"action":"type", "text":"hello", "target":{"element":2}}
+                ],
+                "wait_for":"hello"
+            }),
+            Some("com.apple.TextEdit"),
+        );
+        let result = execute(
+            &call,
+            &config,
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        let output = result.output.as_deref().unwrap();
+        assert!(output.contains("batch (2 steps): done"), "{output}");
+        assert!(
+            output.contains("disposition: delivery=delivered_unverified retry=unsafe"),
+            "{output}"
+        );
+        assert!(output.contains("hello"), "{output}");
     }
 
     fn wait_until(check: impl Fn() -> bool) {
@@ -2038,12 +2305,12 @@ mod tests {
             (
                 json!({"action":"scroll", "app":"TextEdit", "target":{"point":[312,190]}, "direction":"down", "amount":3, "observe":false}),
                 Some("com.apple.TextEdit"),
-                "scroll (312,190): done; scrolled to 30%",
+                "scroll (312,190) (visual): done; scrolled to 30%\ndisposition: delivery=delivered_unverified retry=unsafe",
             ),
             (
                 json!({"action":"key", "app":"TextEdit", "keys":["cmd", "s"], "observe":false}),
                 Some("com.apple.TextEdit"),
-                "key focused element: done",
+                "key focused element (keyboard): done\ndisposition: delivery=delivered_unverified retry=unsafe",
             ),
         ] {
             let result = execute(
@@ -2067,14 +2334,18 @@ mod tests {
         let result = execute(&click, &config, 0, stores, Path::new("/"), &cancel);
         assert_eq!(
             result.error.as_deref(),
-            Some("Background delivery failed; foreground fallback is disabled")
+            Some(
+                "Background delivery failed; foreground fallback is disabled\ndisposition: delivery=not_delivered retry=safe"
+            )
         );
         config.computer_use.foreground_fallback = true;
         launcher.desktop(|d| d.user_active = true);
         let result = execute(&click, &config, 0, stores, Path::new("/"), &cancel);
         assert_eq!(
             result.error.as_deref(),
-            Some("The user is active; foreground fallback was abandoned")
+            Some(
+                "The user is active; foreground fallback was abandoned\ndisposition: delivery=not_delivered retry=safe"
+            )
         );
         let secure = request(
             json!({"action":"type", "app":"TextEdit", "target":{"element":14}, "text":"secret"}),
@@ -2087,7 +2358,7 @@ mod tests {
         assert_eq!(
             result.error.as_deref(),
             Some(
-                "The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so Risso can ask for separate approval; no text was entered."
+                "The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so Risso can ask for separate approval; no text was entered.\ndisposition: delivery=not_delivered retry=safe"
             )
         );
     }
@@ -2267,6 +2538,8 @@ mod tests {
                             note: Some("The window closed after the action; observe again.".into()),
                             scroll_position: None,
                             observation: None,
+                            disposition:
+                                orca_computer_use::protocol::Disposition::delivered_unverified(),
                         },
                     });
                 }
@@ -2358,7 +2631,7 @@ mod tests {
         observation.truncated = true;
         observation.no_element_tree = true;
         let mut images = vec![];
-        let text = observation_text(&service, observation, &mut images);
+        let text = observation_text(&service, observation, &mut images, false);
         assert!(text.contains("[window 1]"));
         assert!(text.contains("cut off after"));
         assert!(text.contains("time limit"));
@@ -2378,12 +2651,10 @@ mod tests {
             ) -> Result<Reply, orca_computer_use::protocol::DriverError> {
                 if matches!(request, Request::Act(_)) {
                     self.cancel.cancel();
-                    return Err(orca_computer_use::protocol::DriverError {
-                        kind: ErrorKind::Failed,
-                        message: "The driver stopped the action; could not restore the pointer"
-                            .into(),
-                        candidates: vec![],
-                    });
+                    return Err(orca_computer_use::protocol::DriverError::new(
+                        ErrorKind::Failed,
+                        "The driver stopped the action; could not restore the pointer",
+                    ));
                 }
                 self.desktop.handle(request, events)
             }

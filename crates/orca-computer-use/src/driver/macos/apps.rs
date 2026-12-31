@@ -17,6 +17,17 @@ use super::windows::{AxWindowFacts, CaptureWindowFacts, usable_windows};
 use super::{ax::AxElement, error};
 use crate::protocol::{AppInfo, DriverError, ErrorKind, WindowInfo};
 
+/// A token for this process instance: its launch time in microseconds. A
+/// restarted app gets a new token, so a window id reused within the same pid
+/// cannot inherit an older observation.
+pub(super) fn process_generation(pid: i32) -> u64 {
+    use objc2_app_kit::NSRunningApplication;
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.launchDate())
+        .map(|date| (date.timeIntervalSinceReferenceDate() * 1_000_000.0) as u64)
+        .unwrap_or(0)
+}
+
 fn info_string(bundle: &NSBundle, key: &str) -> Option<String> {
     bundle
         .objectForInfoDictionaryKey(&NSString::from_str(key))?
@@ -476,6 +487,7 @@ fn select_instance<'a>(
             kind: ErrorKind::AppAmbiguous,
             message: format!("More than one app matches {name}; use its exact bundle ID"),
             candidates: candidates.into_iter().cloned().collect(),
+            disposition: crate::protocol::Disposition::not_delivered(),
         });
     }
     Ok(Some(
@@ -538,6 +550,7 @@ fn find_installed_bundle(
             kind: ErrorKind::AppAmbiguous,
             message: format!("More than one app is named {name}; use a bundle ID"),
             candidates: candidates.into_iter().map(|(info, _)| info).collect(),
+            disposition: crate::protocol::Disposition::not_delivered(),
         });
     }
     Ok(candidates.pop().map(|(_, bundle)| bundle))

@@ -7,16 +7,14 @@ use crate::protocol::{DriverError, ErrorKind};
 
 pub fn acquire(path: &Path) -> Result<ExclusiveFileLock, DriverError> {
     ExclusiveFileLock::try_acquire(path).map_err(|error| match error {
-        PlatformError::LockContended { .. } => DriverError {
-            kind: ErrorKind::LockHeld,
-            message: "another Risso session is using the computer".into(),
-            candidates: vec![],
-        },
-        error => DriverError {
-            kind: ErrorKind::Failed,
-            message: format!("Could not acquire computer-use session lock: {error}"),
-            candidates: vec![],
-        },
+        PlatformError::LockContended { .. } => DriverError::new(
+            ErrorKind::LockHeld,
+            "another Risso session is using the computer",
+        ),
+        error => DriverError::new(
+            ErrorKind::Failed,
+            format!("Could not acquire computer-use session lock: {error}"),
+        ),
     })
 }
 

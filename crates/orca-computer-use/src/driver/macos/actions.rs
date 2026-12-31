@@ -7,8 +7,8 @@ use super::{
 use crate::{
     keys::{KeyStroke, parse_combo},
     protocol::{
-        ActOutcome, ActParams, Action, Button, Direction, DriverError, ErrorKind, ObserveParams,
-        Target,
+        ActOutcome, ActParams, Action, Button, Direction, Disposition, DriverError, ErrorKind,
+        ObserveParams, Target,
     },
 };
 
@@ -467,6 +467,12 @@ impl MacDriver {
         {
             return Err(stale());
         }
+        // Identity sandwich before dispatch: the table was built from this
+        // process instance, not a restarted app that reused its pid.
+        let generation = apps::process_generation(pid);
+        if table.generation != generation {
+            return Err(stale());
+        }
         // Keep original focus for fallback unless a fresh recipient check
         // proves the target lost it before the background attempt.
         let mut type_target_was_focused = if let Action::Type {
@@ -486,7 +492,9 @@ impl MacDriver {
             note: None,
             scroll_position: None,
             observation: None,
+            disposition: Disposition::delivered_unverified(),
         };
+        let mut type_verified = false;
         let boundary = RecipientBoundary {
             selected: &ax_window,
             foreground_fallback: params.foreground_fallback,
@@ -601,9 +609,40 @@ impl MacDriver {
                         .ok_or_else(|| foreground("The app has no focused element"))?;
                     boundary.check(&recipient, "focus")?;
                     check_type_recipient(&recipient, text)?;
+                    let secure = recipient.is_secure().unwrap_or(false);
+                    let before = if secure {
+                        None
+                    } else {
+                        recipient
+                            .optional_attribute_string("AXValue")
+                            .ok()
+                            .flatten()
+                    };
                     events::post_unicode_text(pid, text, || {
                         verify_type_recipient(&application, &recipient, false)
                     })?;
+                    if !secure {
+                        let mut progress = wait_for_typed_text(&recipient, before.as_deref(), text);
+                        if let crate::type_text::TypeProgress::Partial(confirmed) = progress {
+                            let suffix: String = text.chars().skip(confirmed).collect();
+                            if !suffix.is_empty() {
+                                events::post_unicode_text(pid, &suffix, || {
+                                    verify_type_recipient(&application, &recipient, false)
+                                })?;
+                            }
+                            progress = wait_for_typed_text(&recipient, before.as_deref(), text);
+                        }
+                        match progress {
+                            crate::type_text::TypeProgress::Verified => type_verified = true,
+                            crate::type_text::TypeProgress::Unverified => {}
+                            crate::type_text::TypeProgress::Partial(confirmed) => {
+                                let total = text.chars().count();
+                                let (kind, message, disposition) =
+                                    crate::type_text::text_dropped(confirmed, total);
+                                return Err(error(kind, message).with_disposition(disposition));
+                            }
+                        }
+                    }
                 }
                 Action::Key { keys, target } => {
                     let stroke =
@@ -661,6 +700,20 @@ impl MacDriver {
             )?);
             outcome.foreground_used = true;
         }
+        if type_verified {
+            outcome.disposition = Disposition::delivered_verified();
+        }
+        // Identity sandwich after dispatch: a process restart means the
+        // receipt cannot be trusted as verified for the same app instance.
+        if apps::process_generation(pid) != generation {
+            let note = outcome.note.get_or_insert_with(String::new);
+            if !note.is_empty() {
+                note.push_str("; ");
+            }
+            note.push_str("The app restarted during the action; observe again.");
+            outcome.disposition = Disposition::uncertain();
+            return Ok(outcome);
+        }
         if params.observe_after {
             let observation = self.observe(ObserveParams {
                 app: params.app,
@@ -700,7 +753,17 @@ impl MacDriver {
                     }
                     note.push_str(crate::messages::WINDOW_UNUSABLE_AFTER_ACTION);
                 }
-                Err(failure) => return Err(failure),
+                Err(failure) => {
+                    let note = outcome.note.get_or_insert_with(String::new);
+                    if !note.is_empty() {
+                        note.push_str("; ");
+                    }
+                    note.push_str(&format!(
+                        "The action was delivered, but observing afterwards failed: {}",
+                        failure.message
+                    ));
+                    outcome.disposition = Disposition::uncertain();
+                }
             }
         }
         Ok(outcome)
@@ -749,6 +812,7 @@ impl MacDriver {
             note: Some(note),
             scroll_position: None,
             observation: None,
+            disposition: Disposition::delivered_unverified(),
         };
         if params.observe_after {
             // Show a new window, or warn that Cmd+N may have acted in a user window.
@@ -929,6 +993,23 @@ fn click_target_element(
     target_element(table, application, target)
 }
 
+fn wait_for_typed_text(
+    element: &AxElement,
+    before: Option<&str>,
+    text: &str,
+) -> crate::type_text::TypeProgress {
+    let mut progress = crate::type_text::TypeProgress::Unverified;
+    for attempt in 0..5 {
+        let after = element.optional_attribute_string("AXValue").ok().flatten();
+        progress = crate::type_text::typed_text_progress(before, after.as_deref(), text);
+        if matches!(progress, crate::type_text::TypeProgress::Verified) || attempt == 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    progress
+}
+
 pub(super) fn target_element(
     table: &ElementTable,
     application: &AxElement,
@@ -936,9 +1017,11 @@ pub(super) fn target_element(
 ) -> Result<AxElement, DriverError> {
     match target {
         Target::Element { element } => {
-            let entry = element
-                .checked_sub(1)
-                .and_then(|id| table.entries.get(id as usize))
+            let entry = table
+                .entries
+                .iter()
+                .find(|(id, _)| *id == element)
+                .map(|(_, entry)| entry)
                 .ok_or_else(stale)?;
             if entry.element.attribute_string("AXRole")?.as_deref() != Some(entry.role.as_str()) {
                 return Err(stale());
@@ -1131,7 +1214,7 @@ fn scroll(
     let area = element.position_size()?;
     let axis = if vertical { 1 } else { 0 };
     let target = nearest_offscreen_scroll_target(
-        table.entries.iter().map(|entry| entry.element.clone()),
+        table.entries.iter().map(|(_, entry)| entry.element.clone()),
         &element,
         deadline,
         |entry| {
@@ -1933,6 +2016,7 @@ mod tests {
                 image_size: (200, 200),
             },
             entries: vec![],
+            generation: 0,
         };
         let control = click_target_element(
             &table,

@@ -5,6 +5,7 @@ use crate::protocol::{Action, Button, Direction, Target};
 
 pub const DEFAULT_MAX_ELEMENTS: u32 = 300;
 pub const MAX_MAX_ELEMENTS: u32 = 1000;
+pub const MAX_BATCH_STEPS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ComputerCall {
@@ -24,6 +25,14 @@ pub enum ComputerCall {
         window: Option<u32>,
         action: Action,
         observe_after: bool,
+        wait_for: Option<String>,
+    },
+    Batch {
+        app: String,
+        window: Option<u32>,
+        actions: Vec<Action>,
+        observe_after: bool,
+        wait_for: Option<String>,
     },
 }
 
@@ -65,7 +74,77 @@ impl ComputerCall {
                 .as_bool()
                 .ok_or_else(|| "\"observe\" must be a boolean".to_owned())?,
         };
-        let action = match name {
+        let wait_for = Self::wait_for_argument(arguments)?;
+        if name == "batch" {
+            let steps = arguments
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "batch needs \"steps\" as an array of actions".to_owned())?;
+            if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
+                return Err(format!("batch needs between 1 and {MAX_BATCH_STEPS} steps"));
+            }
+            let mut actions = Vec::with_capacity(steps.len());
+            for (index, step) in steps.iter().enumerate() {
+                let step_object = step
+                    .as_object()
+                    .ok_or_else(|| format!("batch step {} must be an object", index + 1))?;
+                for forbidden in ["app", "window", "observe", "wait_for"] {
+                    if step_object.contains_key(forbidden) {
+                        return Err(format!(
+                            "batch step {} cannot set {forbidden:?}; set it on the batch call instead",
+                            index + 1
+                        ));
+                    }
+                }
+                let step_name = required_string(step, "action", "batch step")?;
+                validate_action_fields(step, step_name)?;
+                actions.push(
+                    Self::parse_action(step, step_name)
+                        .map_err(|message| format!("batch step {}: {message}", index + 1))?,
+                );
+            }
+            return Ok(Self::Batch {
+                app,
+                window,
+                actions,
+                observe_after,
+                wait_for,
+            });
+        }
+        let action = Self::parse_action(arguments, name)?;
+        Ok(Self::Act {
+            app,
+            window,
+            action,
+            observe_after,
+            wait_for,
+        })
+    }
+
+    pub fn actions(&self) -> Vec<&Action> {
+        match self {
+            Self::Act { action, .. } => vec![action],
+            Self::Batch { actions, .. } => actions.iter().collect(),
+            _ => vec![],
+        }
+    }
+
+    pub fn observe_after(&self) -> bool {
+        match self {
+            Self::Act { observe_after, .. } | Self::Batch { observe_after, .. } => *observe_after,
+            _ => false,
+        }
+    }
+
+    pub fn wait_for(&self) -> Option<&str> {
+        match self {
+            Self::Act { wait_for, .. } | Self::Batch { wait_for, .. } => wait_for.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn parse_action(arguments: &Value, name: &str) -> Result<Action, String> {
+        Ok(match name {
             "click" => {
                 let target = required_target(arguments, name)?;
                 let button = match arguments.get("button") {
@@ -132,22 +211,25 @@ impl ComputerCall {
                     amount,
                 }
             }
-            _ => unreachable!("action name was validated"),
-        };
-        Ok(Self::Act {
-            app,
-            window,
-            action,
-            observe_after,
+            _ => return Err(format!("unknown computer action {name:?}")),
         })
+    }
+
+    fn wait_for_argument(arguments: &Value) -> Result<Option<String>, String> {
+        let wait = optional_string(arguments, "wait_for")?;
+        if wait.as_deref().is_some_and(|wait| wait.trim().is_empty()) {
+            return Err("\"wait_for\" must be non-empty text".into());
+        }
+        Ok(wait)
     }
 
     pub fn app(&self) -> Option<&str> {
         match self {
             Self::ListApps => None,
-            Self::LaunchApp { app, .. } | Self::Observe { app, .. } | Self::Act { app, .. } => {
-                Some(app)
-            }
+            Self::LaunchApp { app, .. }
+            | Self::Observe { app, .. }
+            | Self::Act { app, .. }
+            | Self::Batch { app, .. } => Some(app),
         }
     }
 
@@ -156,6 +238,7 @@ impl ComputerCall {
             Self::ListApps => "list_apps",
             Self::LaunchApp { .. } => "launch_app",
             Self::Observe { .. } => "observe",
+            Self::Batch { .. } => "batch",
             Self::Act { action, .. } => match action {
                 Action::Click { .. } => "click",
                 Action::Type { .. } => "type",
@@ -180,8 +263,11 @@ fn action_fields(action: &str) -> Result<&'static [&'static str], String> {
             "count",
             "modifiers",
             "observe",
+            "wait_for",
         ],
-        "type" => &["action", "app", "window", "target", "text", "observe"],
+        "type" => &[
+            "action", "app", "window", "target", "text", "observe", "wait_for",
+        ],
         "key" => &[
             "action",
             "app",
@@ -190,6 +276,7 @@ fn action_fields(action: &str) -> Result<&'static [&'static str], String> {
             "keys",
             "modifiers",
             "observe",
+            "wait_for",
         ],
         "scroll" => &[
             "action",
@@ -199,7 +286,9 @@ fn action_fields(action: &str) -> Result<&'static [&'static str], String> {
             "direction",
             "amount",
             "observe",
+            "wait_for",
         ],
+        "batch" => &["action", "app", "window", "steps", "observe", "wait_for"],
         _ => return Err(format!("unknown computer action {action:?}")),
     };
     Ok(allowed)
@@ -493,6 +582,7 @@ mod tests {
                     app: "TextEdit".into(),
                     window: None,
                     observe_after: true,
+                    wait_for: None,
                     action: Action::Key {
                         keys: expected.iter().map(|key| (*key).to_owned()).collect(),
                         target: None,
@@ -516,6 +606,7 @@ mod tests {
                 app: "TextEdit".into(),
                 window: None,
                 observe_after: true,
+                wait_for: None,
                 action: Action::Key {
                     keys: vec!["option".into(), "shift".into(), "cmd".into(), "t".into()],
                     target: None,
@@ -578,7 +669,7 @@ mod tests {
             let arguments: Value = serde_json::from_str(raw).unwrap();
             assert_eq!(
                 ComputerCall::parse(&arguments).unwrap_err(),
-                "key does not accept \"button\"; remove it. Allowed fields: action, app, window, target, keys, modifiers, observe"
+                "key does not accept \"button\"; remove it. Allowed fields: action, app, window, target, keys, modifiers, observe, wait_for"
             );
         }
     }
@@ -595,6 +686,7 @@ mod tests {
                 app: "com.apple.TextEdit".into(),
                 window: None,
                 observe_after: true,
+                wait_for: None,
                 action: Action::Click {
                     target: Target::Element { element: 12 },
                     button: Button::Left,
@@ -732,7 +824,8 @@ mod tests {
                     app: "x".into(),
                     window: Some(7),
                     action,
-                    observe_after: false
+                    observe_after: false,
+                    wait_for: None
                 }
             );
             assert_eq!(call.app(), Some("x"));
@@ -829,5 +922,42 @@ mod tests {
                 assert!(error.contains("target"), "{error}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn batch_parses_steps_and_wait_for() {
+        let call = ComputerCall::parse(&json!({
+            "action":"batch", "app":"x",
+            "steps":[{"action":"click","target":{"element":1}},{"action":"key","keys":["cmd","s"]}],
+            "wait_for":"Saved"
+        }))
+        .unwrap();
+        assert_eq!(call.action_name(), "batch");
+        assert_eq!(call.actions().len(), 2);
+        assert_eq!(call.wait_for(), Some("Saved"));
+        assert!(call.observe_after());
+    }
+
+    #[test]
+    fn batch_rejects_empty_oversized_forbidden_and_invalid_steps() {
+        for args in [
+            json!({"action":"batch","app":"x","steps":[]}),
+            json!({"action":"batch","app":"x","steps":[{"action":"click","target":{"element":1},"observe":false}]}),
+            json!({"action":"batch","app":"x","steps":[{"action":"observe","app":"x"}]}),
+            json!({"action":"batch","app":"x","steps":[{"action":"click"}]}),
+            json!({"action":"batch","app":"x","steps":[{"action":"key","keys":["tab"]}],"wait_for":" "}),
+        ] {
+            assert!(ComputerCall::parse(&args).is_err(), "{args}");
+        }
+        let steps: Vec<_> = (0..17)
+            .map(|_| json!({"action":"key","keys":["tab"]}))
+            .collect();
+        assert!(ComputerCall::parse(&json!({"action":"batch","app":"x","steps":steps})).is_err());
     }
 }

@@ -38,6 +38,7 @@ struct ServiceState {
     generation: u64,
     version_mismatch: Option<DriverError>,
     observations: HashMap<(String, u32), SecureObservation>,
+    last_observations: HashMap<(String, u32), Observation>,
     latest_window: HashMap<String, u32>,
     turn_cancel: Option<CancelToken>,
     turn_generation: Option<u64>,
@@ -96,6 +97,7 @@ impl ServiceState {
         self.driver = None;
         self.turn_generation = None;
         self.observations.clear();
+        self.last_observations.clear();
         self.latest_window.clear();
     }
 
@@ -294,8 +296,9 @@ impl ComputerUseService {
         state
             .latest_window
             .insert(observation.bundle_id.clone(), observation.window.id);
+        let key = (observation.bundle_id.clone(), observation.window.id);
         state.observations.insert(
-            (observation.bundle_id.clone(), observation.window.id),
+            key.clone(),
             SecureObservation {
                 elements: observation
                     .elements
@@ -306,6 +309,21 @@ impl ComputerUseService {
                 focused: observation.focused_secure,
             },
         );
+        // Keep the shape of the last observation for diff rendering; the
+        // screenshot is the expensive field and diffs never repeat it.
+        let mut shape = observation.clone();
+        shape.screenshot = None;
+        state.last_observations.insert(key, shape);
+    }
+
+    /// The previous observation of the same window, for rendering a diff.
+    pub(crate) fn previous_observation(&self, bundle_id: &str, window: u32) -> Option<Observation> {
+        self.state
+            .lock()
+            .expect("computer-use service lock poisoned")
+            .last_observations
+            .get(&(bundle_id.to_owned(), window))
+            .cloned()
     }
 
     /// Remembers an app's risk warning for its first result this session.
