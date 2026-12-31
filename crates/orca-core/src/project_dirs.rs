@@ -27,6 +27,24 @@ pub fn project_state_dirs_for_read(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `dot_git` is an empty folder, not a repository's git folder or
+/// `.git` file. git passes over an empty `.git` folder when it looks for
+/// the repository a folder is in, and Risso does the same: on Linux and
+/// Windows the sandbox keeps an empty, read-only `.git` (and `.agents` and
+/// `.codex`) in a workspace that has none, and a workspace inside a
+/// repository still belongs to that repository.
+pub fn is_empty_git_folder(dot_git: &Path) -> bool {
+    std::fs::symlink_metadata(dot_git).is_ok_and(|metadata| metadata.is_dir())
+        && std::fs::read_dir(dot_git).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Whether `folder` holds a `.git` that marks a repository: one that
+/// exists, other than an empty folder ([`is_empty_git_folder`]).
+pub fn has_git_marker(folder: &Path) -> bool {
+    let dot_git = folder.join(".git");
+    dot_git.exists() && !is_empty_git_folder(&dot_git)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,6 +57,31 @@ mod tests {
         assert_eq!(project_state_dir(root.path()), root.path().join(".orca"));
         std::fs::create_dir(root.path().join(".risso")).unwrap();
         assert_eq!(project_state_dir(root.path()), root.path().join(".risso"));
+    }
+
+    #[test]
+    fn an_empty_git_folder_marks_no_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let dot_git = root.path().join(".git");
+        assert!(!has_git_marker(root.path()));
+        assert!(!is_empty_git_folder(&dot_git));
+
+        std::fs::create_dir(&dot_git).unwrap();
+        assert!(is_empty_git_folder(&dot_git));
+        assert!(!has_git_marker(root.path()));
+
+        std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(!is_empty_git_folder(&dot_git));
+        assert!(has_git_marker(root.path()));
+    }
+
+    #[test]
+    fn a_git_file_marks_a_repository() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+
+        assert!(!is_empty_git_folder(&root.path().join(".git")));
+        assert!(has_git_marker(root.path()));
     }
 
     #[test]

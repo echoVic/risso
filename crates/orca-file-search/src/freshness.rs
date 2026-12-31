@@ -39,7 +39,10 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 fn find_git_index(root: &Path) -> Option<PathBuf> {
     for directory in root.ancestors() {
         let dot_git = directory.join(".git");
-        if dot_git.is_dir() {
+        // An empty `.git` folder marks no repository: git passes over it.
+        if dot_git.is_dir()
+            && !fs::read_dir(&dot_git).is_ok_and(|mut entries| entries.next().is_none())
+        {
             return Some(dot_git.join("index"));
         }
         if dot_git.is_file() {

@@ -589,7 +589,7 @@ mod tests {
     fn glob_both_modes_inherit_ignore_rules_and_prune_ignored_directories() {
         let workspace = tempdir().unwrap();
         let root = workspace.path();
-        fs::create_dir(root.join(".git")).unwrap();
+        crate::mark_repository(root);
         fs::create_dir_all(root.join("src/build")).unwrap();
         fs::write(root.join(".gitignore"), "build/\n*.rs\n").unwrap();
         fs::write(root.join("src/.ignore"), "!.keep.rs\n").unwrap();

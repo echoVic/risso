@@ -586,7 +586,7 @@ pub fn project_skill_root(cwd: &Path) -> PathBuf {
     let workspace = canonical_or_self(cwd);
     workspace
         .ancestors()
-        .find(|candidate| candidate.join(".git").exists())
+        .find(|candidate| orca_core::project_dirs::has_git_marker(candidate))
         .unwrap_or(&workspace)
         .to_path_buf()
 }
@@ -608,6 +608,18 @@ fn escape_skill_text(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn project_skill_root_passes_over_an_empty_git_folder() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().canonicalize().unwrap().join("repo");
+        let workspace = repo.join("packages").join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+
+        assert_eq!(super::project_skill_root(&workspace), repo);
+    }
+
     #[cfg(unix)]
     #[test]
     fn preview_stays_with_the_skills_directory_it_discovered() {

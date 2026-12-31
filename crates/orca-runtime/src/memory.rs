@@ -735,7 +735,7 @@ fn find_repository(cwd: &Path) -> Option<RepositoryIdentity> {
     let mut current = cwd;
     loop {
         let dot_git = current.join(".git");
-        if dot_git.is_dir() {
+        if dot_git.is_dir() && !orca_core::project_dirs::is_empty_git_folder(&dot_git) {
             return Some(RepositoryIdentity {
                 root: current.to_path_buf(),
                 git_dir: Some(dot_git),
@@ -1045,6 +1045,22 @@ mod tests {
     use orca_core::subagent_config::SubagentConfig;
     use orca_platform::fs::ExclusiveFileLock;
     use tempfile::TempDir;
+
+    #[test]
+    fn an_empty_git_folder_leaves_the_project_in_the_repository_above() {
+        let fixture = TempDir::new().unwrap();
+        let repo = fixture.path().canonicalize().unwrap().join("repo");
+        let workspace = repo.join("packages").join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let before = project_identity(&workspace);
+
+        fs::create_dir(workspace.join(".git")).unwrap();
+
+        assert_eq!(project_identity(&workspace), before);
+        assert_eq!(before, format!("git-root:{}", repo.display()));
+    }
 
     fn config() -> RunConfig {
         RunConfig {

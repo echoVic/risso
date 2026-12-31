@@ -844,6 +844,15 @@ pub(crate) fn workspace_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
 }
 
+/// Makes `folder` the top folder of a repository as the search tools find
+/// one: a `.git` folder with a `HEAD` in it. An empty `.git` folder marks
+/// none, as for git.
+#[cfg(test)]
+pub(crate) fn mark_repository(folder: &Path) {
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    std::fs::write(folder.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
 /// Makes `link` a junction to the folder `target`, a link to a folder that
 /// any Windows user can make.
 #[cfg(all(test, windows))]

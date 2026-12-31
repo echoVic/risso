@@ -197,10 +197,11 @@ fn launch(
 /// holds its `.git`, which can be above `root`, and the git folders a `.git`
 /// file leads to (the worktree's own and the one it shares).
 fn repository_read_roots(root: &Path) -> Vec<PathBuf> {
-    let Some(top) = root
-        .ancestors()
-        .find(|folder| std::fs::symlink_metadata(folder.join(".git")).is_ok())
-    else {
+    let Some(top) = root.ancestors().find(|folder| {
+        let dot_git = folder.join(".git");
+        std::fs::symlink_metadata(&dot_git).is_ok()
+            && !orca_core::project_dirs::is_empty_git_folder(&dot_git)
+    }) else {
         return Vec::new();
     };
     let mut roots = vec![top.to_path_buf()];
@@ -423,6 +424,20 @@ mod tests {
             target: None,
             raw_arguments: None,
         }
+    }
+
+    #[test]
+    fn the_read_roots_pass_over_an_empty_git_folder_to_the_repository_above() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().canonicalize().unwrap().join("repo");
+        let workspace = repo.join("sub");
+        std::fs::create_dir_all(&workspace).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::create_dir(workspace.join(".git")).unwrap();
+
+        let roots = super::repository_read_roots(&workspace);
+
+        assert_eq!(roots.first(), Some(&repo), "{roots:?}");
     }
 
     fn git(cwd: &Path, args: &[&str]) {

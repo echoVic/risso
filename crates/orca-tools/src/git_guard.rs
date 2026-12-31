@@ -563,9 +563,14 @@ fn has_one_name(file: &Path) -> Result<bool, String> {
 /// The folder `root`'s own `.git` resolves to, as git finds it: the `.git`
 /// folder, or the folder a `.git` file names on its `gitdir:` line, also
 /// when `.git` is a link to such a file (git follows it, and takes a
-/// relative `gitdir:` from `root`). `None` when there is none.
+/// relative `gitdir:` from `root`). `None` when there is none, and for an
+/// empty `.git` folder, which git passes over
+/// ([`orca_core::project_dirs::is_empty_git_folder`]).
 pub fn own_git_dir(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
+    if orca_core::project_dirs::is_empty_git_folder(&dot_git) {
+        return None;
+    }
     let metadata = std::fs::metadata(&dot_git).ok()?;
     if metadata.is_file() {
         let named = read_git_file(&dot_git)?;
@@ -783,6 +788,27 @@ mod tests {
 
         assert_eq!(found.git_dir.canonicalize().unwrap(), repo.join(".git"));
         assert_eq!(found.work_tree.canonicalize().unwrap(), repo);
+    }
+
+    /// The sandbox keeps an empty `.git` folder in a workspace that has
+    /// none; git passes over it, and so does the trust: a workspace inside
+    /// a repository is in that repository as before.
+    #[test]
+    fn an_empty_git_folder_in_the_workspace_leaves_the_repository_above() {
+        let (_fixture, repo) = repository();
+        let workspace = repo.join("sub");
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+
+        assert_eq!(own_git_dir(&workspace), None);
+        let found = confined(own_git_dir(&workspace), &[&workspace])
+            .repository(&workspace)
+            .unwrap();
+
+        assert_eq!(found.git_dir.canonicalize().unwrap(), repo.join(".git"));
+        assert_eq!(found.work_tree.canonicalize().unwrap(), repo);
+        // A repository the commands can write is still refused when an
+        // empty `.git` was all the workspace had when it was accepted.
+        assert_refused(confined(own_git_dir(&workspace), &[&repo]).repository(&workspace));
     }
 
     /// A repository in a folder the commands can write is used only when
