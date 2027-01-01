@@ -120,12 +120,24 @@ pub(crate) fn git_dir_writable_in_overlay(
 /// The parts of a granted `.git` that stay read-only. Everything that can make
 /// code run outside the sandbox later lives here (hooks, and config's
 /// fsmonitor, hooksPath, pager, aliases, and filters; `modules` holds each
-/// submodule's own), and a commit or merge never writes them.
+/// submodule's own; `commondir` and `worktrees` decide where git reads
+/// config and hooks from; `objects/info` names other object stores), and a
+/// commit or merge never writes them. Names missing at launch stay missing:
+/// macOS's sandbox refuses to create them, and on Linux Risso removes any the
+/// command made once it has ended.
 pub(crate) fn read_only_git_metadata(git_dir: &Path) -> Vec<PathBuf> {
-    ["config", "config.worktree", "hooks", "modules"]
-        .iter()
-        .map(|name| git_dir.join(name))
-        .collect()
+    [
+        "config",
+        "config.worktree",
+        "hooks",
+        "modules",
+        "commondir",
+        "worktrees",
+        "objects/info",
+    ]
+    .iter()
+    .map(|name| git_dir.join(name))
+    .collect()
 }
 
 /// What the auto-edit permission prompt says.

@@ -2156,6 +2156,9 @@ mod tests {
                 git_dir.join("config.worktree"),
                 git_dir.join("hooks"),
                 git_dir.join("modules"),
+                git_dir.join("commondir"),
+                git_dir.join("worktrees"),
+                git_dir.join("objects/info"),
             ]
         );
         assert!(
