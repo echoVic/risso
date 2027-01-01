@@ -409,6 +409,7 @@ fn run_call(
                     include_screenshot,
                     &user_windows,
                     cancel,
+                    timeout,
                     observation,
                 ) {
                     Waited::Cancelled => {
@@ -496,10 +497,10 @@ fn wait_for_text(
     include_screenshot: bool,
     user_windows: &[u32],
     cancel: &CancelToken,
+    timeout: Duration,
     observation: Option<Observation>,
 ) -> Waited {
     let deadline = Instant::now() + WAIT_FOR_LIMIT;
-    let mut observation = observation;
     if observation
         .as_ref()
         .is_some_and(|seen| observation_matches(seen, needle))
@@ -528,13 +529,15 @@ fn wait_for_text(
         let Some(left) = remaining() else {
             break;
         };
+        // The driver filters before it applies the element limit, so a
+        // filtered probe finds the text wherever it is in the window.
         let reply = service.call(
             Request::Observe(ObserveParams {
                 app: app.into(),
                 window,
-                query: None,
+                query: Some(needle.to_owned()),
                 max_elements: 300,
-                include_screenshot,
+                include_screenshot: false,
                 user_windows: user_windows.to_vec(),
             }),
             left,
@@ -543,14 +546,18 @@ fn wait_for_text(
             return Waited::Cancelled;
         }
         match reply {
-            Ok(Reply::Observed { observation: next }) if remaining().is_some() => {
-                let matched = observation_matches(&next, needle);
-                observation = Some(next);
-                if matched {
-                    return Waited::Done {
-                        observation,
-                        note: None,
-                    };
+            Ok(Reply::Observed { observation: probe }) if remaining().is_some() => {
+                if observation_matches(&probe, needle) {
+                    return seen_window(
+                        service,
+                        app,
+                        window,
+                        needle,
+                        include_screenshot,
+                        user_windows,
+                        cancel,
+                        timeout,
+                    );
                 }
             }
             // Too late to count; the driver session is still the same.
@@ -587,6 +594,50 @@ fn wait_for_text(
             "wait_for {needle:?} was not observed within {} s",
             WAIT_FOR_LIMIT.as_secs()
         )),
+    }
+}
+
+/// After the text was seen: shows the window as a normal observation would.
+#[allow(clippy::too_many_arguments)]
+fn seen_window(
+    service: &ComputerUseService,
+    app: &str,
+    window: Option<u32>,
+    needle: &str,
+    include_screenshot: bool,
+    user_windows: &[u32],
+    cancel: &CancelToken,
+    timeout: Duration,
+) -> Waited {
+    let reply = service.call(
+        Request::Observe(ObserveParams {
+            app: app.into(),
+            window,
+            query: None,
+            max_elements: 300,
+            include_screenshot,
+            user_windows: user_windows.to_vec(),
+        }),
+        timeout,
+    );
+    if cancel.is_cancelled() {
+        return Waited::Cancelled;
+    }
+    let note = match reply {
+        Ok(Reply::Observed { observation }) => {
+            return Waited::Done {
+                observation: Some(observation),
+                note: None,
+            };
+        }
+        Err(CallError::TimedOut | CallError::Disconnected) => format!(
+            "{needle:?} appeared, but the computer-use driver was restarted before the window could be shown; observe again before acting"
+        ),
+        _ => format!("{needle:?} appeared; observe again to see the window"),
+    };
+    Waited::Done {
+        observation: None,
+        note: Some(note),
     }
 }
 
@@ -747,6 +798,7 @@ fn run_batch_call(
             include_screenshot,
             user_windows,
             cancel,
+            timeout,
             observation,
         ) {
             Waited::Cancelled => {
@@ -1140,6 +1192,28 @@ mod tests {
         );
         assert!(!text.contains("[1] button"), "{text}");
         assert!(text.contains("retry=unsafe"), "{text}");
+    }
+
+    #[test]
+    fn waiting_probes_with_the_text_so_the_element_limit_cannot_hide_it() {
+        let probes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&probes);
+        let result = run_with_driver(waiting_batch(), &CancelToken::new(), move |request| {
+            if let Request::Observe(params) = request {
+                seen.lock().unwrap().push(params.query.clone());
+            }
+            None
+        });
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        let text = result.output.unwrap();
+        assert!(!text.contains("not observed"), "{text}");
+        let probes = probes.lock().unwrap();
+        assert_eq!(
+            probes.first(),
+            Some(&Some("Bold".to_string())),
+            "{probes:?}"
+        );
+        assert_eq!(probes.last(), Some(&None), "{probes:?}");
     }
 
     #[test]

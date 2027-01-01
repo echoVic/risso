@@ -313,6 +313,19 @@ impl ComputerUseService {
         // screenshot is the expensive field and diffs never repeat it.
         let mut shape = observation.clone();
         shape.screenshot = None;
+        // A partial observation did not reach every element: keep the ones it
+        // missed, so a later complete observation can still report them gone.
+        if (shape.omitted > 0 || shape.truncated)
+            && let Some(previous) = state.last_observations.get(&key)
+        {
+            let unreached: Vec<_> = previous
+                .elements
+                .iter()
+                .filter(|old| !shape.elements.iter().any(|now| now.id == old.id))
+                .cloned()
+                .collect();
+            shape.elements.extend(unreached);
+        }
         state.last_observations.insert(key, shape);
     }
 
@@ -854,6 +867,60 @@ mod tests {
         service.reset();
         assert!(!service.is_secure("com.apple.TextEdit", None, 14));
         assert!(!service.focused_secure("com.apple.TextEdit", Some(1)));
+    }
+
+    #[test]
+    fn a_partial_observation_keeps_unreached_elements_in_the_diff_baseline() {
+        let service =
+            ComputerUseService::new(Arc::new(FakeLauncher::new(FakeDesktop::with_textedit())));
+        let Reply::Observed { mut observation } = service
+            .call(
+                Request::Observe(ObserveParams {
+                    app: "com.apple.TextEdit".into(),
+                    window: None,
+                    query: None,
+                    max_elements: 300,
+                    include_screenshot: false,
+                    user_windows: vec![],
+                }),
+                Duration::from_secs(30),
+            )
+            .unwrap()
+        else {
+            panic!("observation")
+        };
+        observation.snapshot = 1;
+        service.record_observation(&observation);
+        let unreached = observation.elements.last().unwrap().id;
+        let mut partial = observation.clone();
+        partial.snapshot = 2;
+        partial.elements.pop();
+        partial.omitted = 1;
+        service.record_observation(&partial);
+        let baseline = service
+            .previous_observation("com.apple.TextEdit", observation.window.id)
+            .unwrap();
+        assert!(
+            baseline
+                .elements
+                .iter()
+                .any(|element| element.id == unreached),
+            "{baseline:?}"
+        );
+        let mut complete = partial.clone();
+        complete.snapshot = 3;
+        complete.omitted = 0;
+        service.record_observation(&complete);
+        let baseline = service
+            .previous_observation("com.apple.TextEdit", observation.window.id)
+            .unwrap();
+        assert!(
+            !baseline
+                .elements
+                .iter()
+                .any(|element| element.id == unreached),
+            "{baseline:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]
