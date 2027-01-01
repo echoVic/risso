@@ -416,6 +416,7 @@ impl MacDriver {
         let pid = app
             .pid
             .ok_or_else(|| error(ErrorKind::AppNotFound, "The app is not running"))?;
+        let generation = apps::process_generation(pid)?;
         let application = AxElement::application(pid)?;
         let windows = capture::windows()?;
         // General shortcuts require proven AX emptiness and no real user windows.
@@ -452,7 +453,10 @@ impl MacDriver {
             }
         };
         let Some((ax_window, window)) = resolved else {
-            return self.app_shortcut(params, &application, &app.name, windowless, action_deadline);
+            let mut outcome =
+                self.app_shortcut(params, &application, &app.name, windowless, action_deadline)?;
+            verify_generation(&mut outcome, pid, generation);
+            return Ok(outcome);
         };
         let id = window.id;
         let table = self
@@ -469,7 +473,6 @@ impl MacDriver {
         }
         // Identity sandwich before dispatch: the table was built from this
         // process instance, not a restarted app that reused its pid.
-        let generation = apps::process_generation(pid);
         if table.generation != generation {
             return Err(stale());
         }
@@ -703,15 +706,7 @@ impl MacDriver {
         if type_verified {
             outcome.disposition = Disposition::delivered_verified();
         }
-        // Identity sandwich after dispatch: a process restart means the
-        // receipt cannot be trusted as verified for the same app instance.
-        if apps::process_generation(pid) != generation {
-            let note = outcome.note.get_or_insert_with(String::new);
-            if !note.is_empty() {
-                note.push_str("; ");
-            }
-            note.push_str("The app restarted during the action; observe again.");
-            outcome.disposition = Disposition::uncertain();
+        if !verify_generation(&mut outcome, pid, generation) {
             return Ok(outcome);
         }
         if params.observe_after {
@@ -842,6 +837,33 @@ impl MacDriver {
         }
         Ok(outcome)
     }
+}
+
+fn verify_generation(outcome: &mut ActOutcome, pid: i32, generation: u64) -> bool {
+    if apps::process_generation(pid) == Ok(generation) {
+        return true;
+    }
+    let note = outcome.note.get_or_insert_with(String::new);
+    if !note.is_empty() {
+        note.push_str("; ");
+    }
+    note.push_str("The app restarted or its identity could not be verified; observe again.");
+    outcome.disposition = Disposition::uncertain();
+    outcome.observation = None;
+    false
+}
+
+#[test]
+fn missing_identity_after_dispatch_is_unsafe() {
+    let mut outcome = ActOutcome {
+        foreground_used: true,
+        note: None,
+        observation: None,
+        scroll_position: None,
+        disposition: Disposition::delivered_verified(),
+    };
+    assert!(!verify_generation(&mut outcome, i32::MAX, 0));
+    assert_eq!(outcome.disposition, Disposition::uncertain());
 }
 
 fn app_shortcut_allowed(stroke: KeyStroke, windowless: bool) -> bool {

@@ -99,6 +99,7 @@ impl MacDriver {
         let pid = app
             .pid
             .ok_or_else(|| error(ErrorKind::AppNotFound, "The app is not running"))?;
+        let generation = apps::process_generation(pid)?;
         let application = AxElement::application(pid)?;
         if self.accessibility_enabled.insert(pid) {
             let _ = application.set_bool("AXManualAccessibility", true);
@@ -112,9 +113,6 @@ impl MacDriver {
             params.window,
             &params.user_windows,
         )?;
-        // Identity sandwich: remember the process instance before reading the
-        // tree and check it again before publishing the observation.
-        let generation = apps::process_generation(pid);
         let window_frame = ax_window.position_size()?;
         if window_frame.iter().any(|v| !v.is_finite())
             || window_frame[2] <= 0.0
@@ -161,7 +159,7 @@ impl MacDriver {
             },
             None => false,
         };
-        if apps::process_generation(pid) != generation {
+        if apps::process_generation(pid)? != generation {
             return Err(error(
                 ErrorKind::Stale,
                 "The app restarted while it was being observed; observe again",
@@ -177,6 +175,7 @@ impl MacDriver {
             let previous = self
                 .element_tables
                 .get(&(pid, window.id))
+                .filter(|table| table.generation == generation)
                 .and_then(|table| {
                     table
                         .entries
