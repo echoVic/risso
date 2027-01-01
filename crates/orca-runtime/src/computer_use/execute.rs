@@ -1,12 +1,12 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use orca_computer_use::call::ComputerCall;
 use orca_computer_use::client::CallError;
 use orca_computer_use::observation::{render_observation, render_observation_diff};
 use orca_computer_use::protocol::{
-    ActOutcome, ActParams, Action, AppInfo, Disposition, ErrorKind, Observation, ObserveParams,
-    Reply, Request, Target,
+    ActParams, Action, AppInfo, Delivery, Disposition, ErrorKind, Observation, ObserveParams,
+    Reply, Request, Retry, Target,
 };
 use orca_core::approval_types::ApprovalMode;
 use orca_core::cancel::CancelToken;
@@ -160,9 +160,14 @@ fn run_call(
         } => Some((
             actions.clone(),
             window.or(inherited),
+            window.is_none() && inherited.is_some(),
             *observe_after,
             wait_for.clone(),
         )),
+        _ => None,
+    };
+    let act_wait_for = match &call {
+        ComputerCall::Act { wait_for, .. } => wait_for.clone(),
         _ => None,
     };
     let driver_request = match &call {
@@ -227,7 +232,7 @@ fn run_call(
             start..text.len(),
         )
     };
-    if let Some((actions, window, observe_after, wait_for)) = batch {
+    if let Some((actions, window, window_inherited, observe_after, wait_for)) = batch {
         return run_batch_call(
             request,
             config,
@@ -235,6 +240,7 @@ fn run_call(
             app,
             &actions,
             window,
+            window_inherited,
             observe_after,
             wait_for.as_deref(),
             include_screenshot,
@@ -246,6 +252,10 @@ fn run_call(
         );
     }
     let driver_request = driver_request.expect("non-batch requests build a driver request");
+    let mut act_window = match &driver_request {
+        Request::Act(params) => params.window,
+        _ => None,
+    };
     let retry = inherited.map(|_| match &driver_request {
         Request::Act(params) => Request::Act(ActParams {
             window: None,
@@ -260,6 +270,7 @@ fn run_call(
         && error.kind == ErrorKind::WindowNotFound
     {
         service.forget_window(app);
+        act_window = None;
         reply = service.call(retry, timeout);
     }
     let reply = match reply {
@@ -388,7 +399,41 @@ fn run_call(
             }
             text.push('\n');
             text.push_str(&outcome.disposition.line());
-            if let Some(observation) = outcome.observation {
+            let mut observation = outcome.observation;
+            if let Some(needle) = act_wait_for.as_deref() {
+                match wait_for_text(
+                    &service,
+                    app,
+                    act_window,
+                    needle,
+                    include_screenshot,
+                    &user_windows,
+                    cancel,
+                    observation,
+                ) {
+                    Waited::Cancelled => {
+                        service.reset();
+                        return ToolResult::cancelled(
+                            request,
+                            noted(format!(
+                                "computer use was stopped by the user (Esc) while waiting for {needle:?}"
+                            )),
+                            None,
+                        );
+                    }
+                    Waited::Done {
+                        observation: seen,
+                        note,
+                    } => {
+                        observation = seen;
+                        if let Some(note) = note {
+                            text.push('\n');
+                            text.push_str(&note);
+                        }
+                    }
+                }
+            }
+            if let Some(observation) = observation {
                 text.push_str("\n\n");
                 text.push_str(&observation_text(&service, observation, &mut images, true));
             }
@@ -425,6 +470,131 @@ fn observation_matches(observation: &Observation, needle: &str) -> bool {
     })
 }
 
+/// How long `wait_for` polls after the action, in all.
+const WAIT_FOR_LIMIT: Duration = Duration::from_secs(5);
+
+/// How `wait_for` ended.
+enum Waited {
+    /// The user stopped the turn while it waited.
+    Cancelled,
+    /// The latest observation to show, and a note when the text was not seen.
+    Done {
+        observation: Option<Observation>,
+        note: Option<String>,
+    },
+}
+
+/// Polls the app until an element shows `needle` or [`WAIT_FOR_LIMIT`] has
+/// passed. The action itself is never repeated; every poll is bounded by the
+/// time left, and a reply that arrives after the limit does not count.
+#[allow(clippy::too_many_arguments)]
+fn wait_for_text(
+    service: &ComputerUseService,
+    app: &str,
+    window: Option<u32>,
+    needle: &str,
+    include_screenshot: bool,
+    user_windows: &[u32],
+    cancel: &CancelToken,
+    observation: Option<Observation>,
+) -> Waited {
+    let deadline = Instant::now() + WAIT_FOR_LIMIT;
+    let mut observation = observation;
+    if observation
+        .as_ref()
+        .is_some_and(|seen| observation_matches(seen, needle))
+    {
+        return Waited::Done {
+            observation,
+            note: None,
+        };
+    }
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    };
+    loop {
+        if cancel.is_cancelled() {
+            return Waited::Cancelled;
+        }
+        let Some(left) = remaining() else {
+            break;
+        };
+        std::thread::sleep(left.min(Duration::from_millis(250)));
+        if cancel.is_cancelled() {
+            return Waited::Cancelled;
+        }
+        let Some(left) = remaining() else {
+            break;
+        };
+        let reply = service.call(
+            Request::Observe(ObserveParams {
+                app: app.into(),
+                window,
+                query: None,
+                max_elements: 300,
+                include_screenshot,
+                user_windows: user_windows.to_vec(),
+            }),
+            left,
+        );
+        if cancel.is_cancelled() {
+            return Waited::Cancelled;
+        }
+        match reply {
+            Ok(Reply::Observed { observation: next }) if remaining().is_some() => {
+                let matched = observation_matches(&next, needle);
+                observation = Some(next);
+                if matched {
+                    return Waited::Done {
+                        observation,
+                        note: None,
+                    };
+                }
+            }
+            // Too late to count, or the poll itself ran out of time.
+            Ok(Reply::Observed { .. }) | Err(CallError::TimedOut) => break,
+            _ => {
+                return Waited::Done {
+                    observation,
+                    note: Some(format!("wait_for {needle:?} could not be observed")),
+                };
+            }
+        }
+    }
+    Waited::Done {
+        observation,
+        note: Some(format!(
+            "wait_for {needle:?} was not observed within {} s",
+            WAIT_FOR_LIMIT.as_secs()
+        )),
+    }
+}
+
+/// A batch is only as certain as its least certain step.
+fn least_certain(first: Disposition, second: Disposition) -> Disposition {
+    fn doubt(delivery: Delivery) -> u8 {
+        match delivery {
+            Delivery::DeliveredVerified => 0,
+            Delivery::NotDelivered => 1,
+            Delivery::DeliveredUnverified => 2,
+            Delivery::DeliveryUncertain => 3,
+        }
+    }
+    let delivery = if doubt(second.delivery) > doubt(first.delivery) {
+        second.delivery
+    } else {
+        first.delivery
+    };
+    let retry = if first.retry == Retry::Unsafe || second.retry == Retry::Unsafe {
+        Retry::Unsafe
+    } else {
+        Retry::Safe
+    };
+    Disposition { delivery, retry }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_batch_call(
     request: &ToolRequest,
@@ -433,6 +603,7 @@ fn run_batch_call(
     app: &str,
     actions: &[Action],
     window: Option<u32>,
+    window_inherited: bool,
     observe_after: bool,
     wait_for: Option<&str>,
     include_screenshot: bool,
@@ -446,7 +617,14 @@ fn run_batch_call(
         Some(warning) => format!("{warning}\n{text}"),
         None => text,
     };
-    let mut outcome: Option<ActOutcome> = None;
+    let mut window = window;
+    // What every completed step reported: notes and foreground use add up,
+    // the delivery is the least certain one, the rest is the last step's.
+    let mut notes: Vec<String> = Vec::new();
+    let mut foreground_used = false;
+    let mut disposition: Option<Disposition> = None;
+    let mut scroll_position = None;
+    let mut observation = None;
     let total = actions.len();
     for (index, action) in actions.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -454,21 +632,43 @@ fn run_batch_call(
             return ToolResult::cancelled(request, noted("the turn was cancelled".into()), None);
         }
         let observe_this = observe_after && index + 1 == total;
-        let reply = service.call(
-            Request::Act(ActParams {
-                app: app.into(),
-                window,
-                action: action.clone(),
-                foreground_fallback: config.computer_use.foreground_fallback,
-                observe_after: observe_this,
-                include_screenshot: observe_this && include_screenshot,
-                secure_approved,
-                user_windows: user_windows.to_vec(),
-            }),
-            timeout,
-        );
+        let step = |window: Option<u32>| {
+            service.call(
+                Request::Act(ActParams {
+                    app: app.into(),
+                    window,
+                    action: action.clone(),
+                    foreground_fallback: config.computer_use.foreground_fallback,
+                    observe_after: observe_this,
+                    include_screenshot: observe_this && include_screenshot,
+                    secure_approved,
+                    user_windows: user_windows.to_vec(),
+                }),
+                timeout,
+            )
+        };
+        let mut reply = step(window);
+        // As for a single action: an inherited window that is gone is
+        // forgotten before anything ran, and the driver chooses instead.
+        if index == 0
+            && window_inherited
+            && matches!(&reply, Err(CallError::Driver(error)) if error.kind == ErrorKind::WindowNotFound)
+        {
+            service.forget_window(app);
+            window = None;
+            reply = step(window);
+        }
         match reply {
-            Ok(Reply::Acted { outcome: next }) => outcome = Some(next),
+            Ok(Reply::Acted { outcome }) => {
+                foreground_used |= outcome.foreground_used;
+                notes.extend(outcome.note);
+                disposition = Some(match disposition {
+                    Some(before) => least_certain(before, outcome.disposition),
+                    None => outcome.disposition,
+                });
+                scroll_position = outcome.scroll_position;
+                observation = outcome.observation;
+            }
             Ok(_) => {
                 return ToolResult::failed(
                     request,
@@ -518,62 +718,57 @@ fn run_batch_call(
             }
         }
     }
-    let mut outcome = outcome.expect("batch has at least one step");
+    let disposition = disposition.expect("batch has at least one step");
     let mut wait_note = None;
     if let Some(needle) = wait_for {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut observation = outcome.observation.take();
-        let mut matched = observation
-            .as_ref()
-            .is_some_and(|obs| observation_matches(obs, needle));
-        while !matched {
-            if std::time::Instant::now() >= deadline {
-                wait_note = Some(format!("wait_for {needle:?} was not observed within 5 s"));
-                break;
+        match wait_for_text(
+            service,
+            app,
+            window,
+            needle,
+            include_screenshot,
+            user_windows,
+            cancel,
+            observation,
+        ) {
+            Waited::Cancelled => {
+                service.reset();
+                return ToolResult::cancelled(
+                    request,
+                    noted(format!(
+                        "computer use was stopped by the user (Esc) while waiting for {needle:?}"
+                    )),
+                    None,
+                );
             }
-            std::thread::sleep(Duration::from_millis(250));
-            match service.call(
-                Request::Observe(ObserveParams {
-                    app: app.into(),
-                    window,
-                    query: None,
-                    max_elements: 300,
-                    include_screenshot,
-                    user_windows: user_windows.to_vec(),
-                }),
-                timeout,
-            ) {
-                Ok(Reply::Observed { observation: next }) => {
-                    matched = observation_matches(&next, needle);
-                    observation = Some(next);
-                }
-                _ => {
-                    wait_note = Some(format!("wait_for {needle:?} could not be observed"));
-                    break;
-                }
+            Waited::Done {
+                observation: seen,
+                note,
+            } => {
+                observation = seen;
+                wait_note = note;
             }
         }
-        outcome.observation = observation;
     }
     let mut images = Vec::new();
     let mut text = format!("batch ({total} steps): done");
-    if outcome.foreground_used {
+    if foreground_used {
         text.push_str("; used the foreground");
     }
-    if let Some(note) = outcome.note.take() {
+    for note in notes {
         text.push_str("; ");
         text.push_str(&note);
     }
-    if let Some(position) = outcome.scroll_position {
+    if let Some(position) = scroll_position {
         text.push_str(&format!("; scrolled to {:.0}%", position * 100.0));
     }
     text.push('\n');
-    text.push_str(&outcome.disposition.line());
+    text.push_str(&disposition.line());
     if let Some(note) = wait_note {
         text.push('\n');
         text.push_str(&note);
     }
-    if let Some(observation) = outcome.observation {
+    if let Some(observation) = observation {
         text.push_str("\n\n");
         text.push_str(&observation_text(service, observation, &mut images, true));
     }
@@ -676,6 +871,7 @@ mod tests {
     use crate::computer_use::ComputerUseService;
     use crate::extension::ExtensionData;
     use orca_computer_use::fake::{FakeDesktop, FakeLauncher};
+    use orca_computer_use::protocol::ActOutcome;
     use orca_core::approval_types::ActionKind;
     use orca_core::model::ModelSelection;
     use orca_core::tool_types::{ToolName, ToolStatus};
@@ -707,6 +903,205 @@ mod tests {
 
     fn observe_request(app: &str) -> ToolRequest {
         request(json!({"action":"observe", "app":"TextEdit"}), Some(app))
+    }
+
+    #[test]
+    fn single_wait_polls_without_repeating_the_action() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let call = request(
+            json!({"action":"click","target":{"element":1},"app":"TextEdit",
+            "observe":false,"wait_for":"BOLD"}),
+            Some("com.apple.TextEdit"),
+        );
+        let result = execute(
+            &call,
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            &CancelToken::new(),
+        );
+        let text = result.output.unwrap();
+        assert!(
+            text.contains("click [1] (semantic): done") && text.contains("Bold"),
+            "{text}"
+        );
+        assert_eq!(launcher.desktop(|d| d.actions_on("com.apple.TextEdit")), 1);
+    }
+
+    #[test]
+    fn batch_recovers_only_an_inherited_first_window() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let stores = RuntimeExtensionStores::new(&thread_store, &turn_store);
+        let run = |call| {
+            execute(
+                &call,
+                &flash_config(),
+                0,
+                stores,
+                Path::new("/"),
+                &CancelToken::new(),
+            )
+        };
+        let app = "com.apple.TextEdit";
+        assert_eq!(run(observe_request(app)).status, ToolStatus::Completed);
+        launcher.desktop(|desktop| desktop.close_windows(app));
+        let batch = json!({"action":"batch","app":"TextEdit","steps":[{"action":"key","keys":["cmd","n"]}]});
+        let mut explicit = batch.clone();
+        explicit["window"] = json!(1);
+        assert_eq!(run(request(explicit, Some(app))).status, ToolStatus::Failed);
+        let result = run(request(batch, Some(app)));
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        assert_eq!(launcher.desktop(|d| d.actions_on(app)), 1);
+    }
+
+    struct ActionDriver<F> {
+        desktop: FakeDesktop,
+        intercept: F,
+    }
+
+    impl<F> orca_computer_use::serve::DriverHandler for ActionDriver<F>
+    where
+        F: FnMut(&Request) -> Option<Result<Reply, orca_computer_use::protocol::DriverError>>,
+    {
+        fn handle(
+            &mut self,
+            request: Request,
+            events: &orca_computer_use::serve::LineWriter,
+        ) -> Result<Reply, orca_computer_use::protocol::DriverError> {
+            (self.intercept)(&request).unwrap_or_else(|| self.desktop.handle(request, events))
+        }
+
+        fn shutdown(&mut self) {
+            self.desktop.shutdown();
+        }
+    }
+
+    fn run_with_driver(
+        args: Value,
+        cancel: &CancelToken,
+        intercept: impl FnMut(
+            &Request,
+        )
+            -> Option<Result<Reply, orca_computer_use::protocol::DriverError>>
+        + Send
+        + 'static,
+    ) -> ToolResult {
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        let driver = ActionDriver {
+            desktop: FakeDesktop::with_textedit(),
+            intercept,
+        };
+        thread_store.insert(ComputerUseService::new_for_test(Arc::new(
+            orca_computer_use::inprocess::InProcessLauncher::new(driver),
+        )));
+        execute(
+            &request(args, Some("com.apple.TextEdit")),
+            &flash_config(),
+            0,
+            RuntimeExtensionStores::new(&thread_store, &turn_store),
+            Path::new("/"),
+            cancel,
+        )
+    }
+
+    #[test]
+    fn batch_preserves_early_warnings_and_the_least_certain_delivery() {
+        for first in [
+            Disposition::delivered_unverified(),
+            Disposition::uncertain(),
+        ] {
+            let mut step = 0;
+            let result = run_with_driver(
+                json!({"action":"batch","app":"TextEdit","steps":[
+                {"action":"key","keys":["tab"]},{"action":"type","text":"ok"}]}),
+                &CancelToken::new(),
+                move |request| {
+                    if !matches!(request, Request::Act(_)) {
+                        return None;
+                    }
+                    step += 1;
+                    Some(Ok(Reply::Acted {
+                        outcome: ActOutcome {
+                            foreground_used: step == 1,
+                            note: Some(
+                                if step == 1 {
+                                    "restore failed"
+                                } else {
+                                    "last note"
+                                }
+                                .into(),
+                            ),
+                            observation: None,
+                            scroll_position: None,
+                            disposition: if step == 1 {
+                                first
+                            } else {
+                                Disposition::delivered_verified()
+                            },
+                        },
+                    }))
+                },
+            );
+            let text = result.output.unwrap();
+            for expected in [
+                "used the foreground",
+                "restore failed",
+                "last note",
+                &first.line(),
+            ] {
+                assert!(text.contains(expected), "{text}");
+            }
+        }
+    }
+
+    fn waiting_batch() -> Value {
+        json!({"action":"batch","app":"TextEdit","steps":[{"action":"key","keys":["tab"]}],
+            "observe":false,"wait_for":"Bold"})
+    }
+
+    #[test]
+    fn cancellation_during_wait_is_not_completion() {
+        let cancel = CancelToken::new();
+        let stop = cancel.clone();
+        let result = run_with_driver(waiting_batch(), &cancel, move |request| {
+            if matches!(request, Request::Observe(_)) {
+                stop.cancel();
+                return Some(Err(orca_computer_use::protocol::DriverError::new(
+                    ErrorKind::Failed,
+                    "stopped",
+                )));
+            }
+            None
+        });
+        assert_eq!(result.status, ToolStatus::Cancelled);
+    }
+
+    #[test]
+    fn wait_deadline_rejects_late_matches() {
+        let mut started = None;
+        let (send, recv) = std::sync::mpsc::channel();
+        let result = run_with_driver(waiting_batch(), &CancelToken::new(), move |request| {
+            match request {
+                Request::Act(_) => started = Some(Instant::now()),
+                Request::Observe(_) => {
+                    send.send(started.unwrap()).unwrap();
+                    thread::sleep(Duration::from_secs(6));
+                }
+                _ => {}
+            }
+            None
+        });
+        assert!(recv.try_recv().unwrap().elapsed() < Duration::from_millis(5700));
+        let text = result.output.unwrap();
+        assert!(
+            text.contains("not observed within 5 s") && !text.contains("[1] button"),
+            "{text}"
+        );
     }
 
     #[test]
