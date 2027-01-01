@@ -189,8 +189,9 @@ fn computer_description_keeps_named_apps_in_the_gui_and_stays_short() {
     }
     // The previous description was 728 characters; the reliability work
     // allowed about 300 more and the user's-windows sentence about 200.
+    // We allowed about 300 more for batch, steps and wait_for (2026-12-31).
     assert!(
-        description.chars().count() <= 1_210,
+        description.chars().count() <= 1_510,
         "{}",
         description.chars().count()
     );
@@ -331,7 +332,8 @@ fn computer_tool_has_the_direct_conservative_contract() {
             "click",
             "type",
             "key",
-            "scroll"
+            "scroll",
+            "batch"
         ])
     );
     let result = registry.execute(

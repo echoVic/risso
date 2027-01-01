@@ -43,15 +43,12 @@ pub struct FakeDesktop {
     pub snapshots_see_windows: bool,
     /// Window snapshots fail, as when ScreenCaptureKit times out.
     pub snapshot_fails: bool,
+    next_snapshot: u64,
     apps: Vec<FakeApp>,
 }
 
 fn error(kind: ErrorKind, message: impl Into<String>) -> DriverError {
-    DriverError {
-        kind,
-        message: message.into(),
-        candidates: vec![],
-    }
+    DriverError::new(kind, message)
 }
 
 impl FakeDesktop {
@@ -123,6 +120,7 @@ impl FakeDesktop {
             post_act_observe_fails: false,
             snapshots_see_windows: false,
             snapshot_fails: false,
+            next_snapshot: 0,
             apps: vec![FakeApp {
                 info: AppInfo {
                     bundle_id: bundle_id.into(),
@@ -215,6 +213,7 @@ impl FakeDesktop {
                 kind: ErrorKind::AppAmbiguous,
                 message: format!("More than one app is named {name}; use a bundle ID"),
                 candidates: candidates.iter().map(|(_, app)| app.info.clone()).collect(),
+                disposition: crate::protocol::Disposition::not_delivered(),
             }),
         }
     }
@@ -287,7 +286,7 @@ impl FakeDesktop {
         }
     }
 
-    fn observe(&self, params: &ObserveParams) -> Result<Observation, DriverError> {
+    fn observe(&mut self, params: &ObserveParams) -> Result<Observation, DriverError> {
         let app = &self.apps[self.running_app(&params.app, params.window)?];
         if params.window.is_none() && app.info.windows.is_empty() {
             return Err(error(
@@ -317,6 +316,12 @@ impl FakeDesktop {
         } else {
             None
         };
+        self.next_snapshot = self.next_snapshot.saturating_add(1);
+        let snapshot = self.next_snapshot;
+        let focused_secure = app
+            .elements
+            .iter()
+            .any(|element| element.id == app.focused && element.secure);
         Ok(Observation {
             bundle_id: app.info.bundle_id.clone(),
             app_name: app.info.name.clone(),
@@ -325,10 +330,10 @@ impl FakeDesktop {
             omitted,
             no_element_tree: false,
             truncated: false,
-            focused_secure: app
-                .elements
-                .iter()
-                .any(|element| element.id == app.focused && element.secure),
+            truncated_reason: None,
+            truncated_subtrees: vec![],
+            snapshot,
+            focused_secure,
             screenshot,
         })
     }
@@ -414,6 +419,7 @@ impl FakeDesktop {
                     }),
                     scroll_position: None,
                     observation: None,
+                    disposition: crate::protocol::Disposition::delivered_unverified(),
                 },
             });
         }
@@ -557,6 +563,7 @@ impl FakeDesktop {
                 note,
                 scroll_position,
                 observation,
+                disposition: crate::protocol::Disposition::delivered_unverified(),
             },
         })
     }

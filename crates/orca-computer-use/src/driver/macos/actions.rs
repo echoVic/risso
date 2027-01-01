@@ -1,3 +1,4 @@
+use crate::type_text::{self, TypeProgress};
 use objc2_app_kit::NSRunningApplication;
 
 use super::{
@@ -7,8 +8,8 @@ use super::{
 use crate::{
     keys::{KeyStroke, parse_combo},
     protocol::{
-        ActOutcome, ActParams, Action, Button, Direction, DriverError, ErrorKind, ObserveParams,
-        Target,
+        ActOutcome, ActParams, Action, Button, Direction, Disposition, DriverError, ErrorKind,
+        ObserveParams, Target,
     },
 };
 
@@ -416,6 +417,7 @@ impl MacDriver {
         let pid = app
             .pid
             .ok_or_else(|| error(ErrorKind::AppNotFound, "The app is not running"))?;
+        let generation = apps::process_generation(pid)?;
         let application = AxElement::application(pid)?;
         let windows = capture::windows()?;
         // General shortcuts require proven AX emptiness and no real user windows.
@@ -452,7 +454,10 @@ impl MacDriver {
             }
         };
         let Some((ax_window, window)) = resolved else {
-            return self.app_shortcut(params, &application, &app.name, windowless, action_deadline);
+            let mut outcome =
+                self.app_shortcut(params, &application, &app.name, windowless, action_deadline)?;
+            verify_generation(&mut outcome, pid, generation);
+            return Ok(outcome);
         };
         let id = window.id;
         let table = self
@@ -465,6 +470,11 @@ impl MacDriver {
             .zip(table.window_frame)
             .all(|(a, b)| a.is_finite() && (a - b).abs() <= 1.0)
         {
+            return Err(stale());
+        }
+        // Identity sandwich before dispatch: the table was built from this
+        // process instance, not a restarted app that reused its pid.
+        if table.generation != generation {
             return Err(stale());
         }
         // Keep original focus for fallback unless a fresh recipient check
@@ -486,7 +496,9 @@ impl MacDriver {
             note: None,
             scroll_position: None,
             observation: None,
+            disposition: Disposition::delivered_unverified(),
         };
+        let mut type_verified = false;
         let boundary = RecipientBoundary {
             selected: &ax_window,
             foreground_fallback: params.foreground_fallback,
@@ -533,7 +545,7 @@ impl MacDriver {
                                     "The element does not support {action}"
                                 )));
                             }
-                            element.perform(action)?;
+                            element.perform(action).map_err(after_dispatch)?;
                         }
                         Target::Point { point } => {
                             let mut candidate = Some(element);
@@ -543,7 +555,7 @@ impl MacDriver {
                                 let Some(element) = candidate else { break };
                                 if element.actions()?.iter().any(|a| a == "AXPress") {
                                     boundary.check(&element, "point")?;
-                                    element.perform("AXPress")?;
+                                    element.perform("AXPress").map_err(after_dispatch)?;
                                     pressed = true;
                                     break;
                                 }
@@ -601,9 +613,27 @@ impl MacDriver {
                         .ok_or_else(|| foreground("The app has no focused element"))?;
                     boundary.check(&recipient, "focus")?;
                     check_type_recipient(&recipient, text)?;
-                    events::post_unicode_text(pid, text, || {
-                        verify_type_recipient(&application, &recipient, false)
-                    })?;
+                    let text = type_text::delivery_text(text);
+                    let before = if recipient.is_secure()? {
+                        None
+                    } else {
+                        recipient
+                            .optional_attribute_string("AXValue")
+                            .ok()
+                            .flatten()
+                    };
+                    let selection = before
+                        .as_ref()
+                        .and_then(|_| recipient.selected_text_range());
+                    type_verified = type_with_readback(
+                        &text,
+                        |payload| {
+                            events::post_unicode_text(pid, payload, || {
+                                verify_type_recipient(&application, &recipient, false)
+                            })
+                        },
+                        || wait_for_typed_text(&recipient, before.as_deref(), selection, &text),
+                    )?;
                 }
                 Action::Key { keys, target } => {
                     let stroke =
@@ -641,7 +671,9 @@ impl MacDriver {
             Ok(())
         })();
         if let Err(mut failure) = background {
-            if failure.kind != ErrorKind::NeedsForeground {
+            if failure.kind != ErrorKind::NeedsForeground
+                || failure.disposition != Disposition::not_delivered()
+            {
                 return Err(failure);
             }
             if !params.foreground_fallback {
@@ -660,6 +692,12 @@ impl MacDriver {
                 action_deadline,
             )?);
             outcome.foreground_used = true;
+        }
+        if type_verified {
+            outcome.disposition = Disposition::delivered_verified();
+        }
+        if !verify_generation(&mut outcome, pid, generation) {
+            return Ok(outcome);
         }
         if params.observe_after {
             let observation = self.observe(ObserveParams {
@@ -700,7 +738,17 @@ impl MacDriver {
                     }
                     note.push_str(crate::messages::WINDOW_UNUSABLE_AFTER_ACTION);
                 }
-                Err(failure) => return Err(failure),
+                Err(failure) => {
+                    let note = outcome.note.get_or_insert_with(String::new);
+                    if !note.is_empty() {
+                        note.push_str("; ");
+                    }
+                    note.push_str(&format!(
+                        "The action was delivered, but observing afterwards failed: {}",
+                        failure.message
+                    ));
+                    outcome.disposition = Disposition::uncertain();
+                }
             }
         }
         Ok(outcome)
@@ -749,6 +797,7 @@ impl MacDriver {
             note: Some(note),
             scroll_position: None,
             observation: None,
+            disposition: Disposition::delivered_unverified(),
         };
         if params.observe_after {
             // Show a new window, or warn that Cmd+N may have acted in a user window.
@@ -778,6 +827,33 @@ impl MacDriver {
         }
         Ok(outcome)
     }
+}
+
+fn verify_generation(outcome: &mut ActOutcome, pid: i32, generation: u64) -> bool {
+    if apps::process_generation(pid) == Ok(generation) {
+        return true;
+    }
+    let note = outcome.note.get_or_insert_with(String::new);
+    if !note.is_empty() {
+        note.push_str("; ");
+    }
+    note.push_str("The app restarted or its identity could not be verified; observe again.");
+    outcome.disposition = Disposition::uncertain();
+    outcome.observation = None;
+    false
+}
+
+#[test]
+fn missing_identity_after_dispatch_is_unsafe() {
+    let mut outcome = ActOutcome {
+        foreground_used: true,
+        note: None,
+        observation: None,
+        scroll_position: None,
+        disposition: Disposition::delivered_verified(),
+    };
+    assert!(!verify_generation(&mut outcome, i32::MAX, 0));
+    assert_eq!(outcome.disposition, Disposition::uncertain());
 }
 
 fn app_shortcut_allowed(stroke: KeyStroke, windowless: bool) -> bool {
@@ -929,6 +1005,54 @@ fn click_target_element(
     target_element(table, application, target)
 }
 
+fn after_dispatch(failure: DriverError) -> DriverError {
+    failure.with_disposition(Disposition::uncertain())
+}
+
+/// Types the text once and reads the field back. A read-back that shows only
+/// part of the text is reported with the confirmed count and is never retyped:
+/// nothing proves the rest will not still arrive, and a second copy could land.
+fn type_with_readback(
+    text: &str,
+    post: impl FnOnce(&str) -> Result<(), DriverError>,
+    read: impl FnOnce() -> TypeProgress,
+) -> Result<bool, DriverError> {
+    post(text)?;
+    match read() {
+        TypeProgress::Verified => Ok(true),
+        TypeProgress::Unverified => Ok(false),
+        TypeProgress::Partial(confirmed) => {
+            let (kind, message, disposition) =
+                type_text::text_dropped(confirmed, text.chars().count());
+            Err(error(kind, message).with_disposition(disposition))
+        }
+    }
+}
+
+fn wait_for_typed_text(
+    element: &AxElement,
+    before: Option<&str>,
+    selection: Option<(usize, usize)>,
+    text: &str,
+) -> TypeProgress {
+    if before.is_none() {
+        return TypeProgress::Unverified;
+    }
+    let mut progress = TypeProgress::Unverified;
+    for attempt in 0..5 {
+        if element.is_secure() != Ok(false) {
+            return TypeProgress::Unverified;
+        }
+        let after = element.optional_attribute_string("AXValue").ok().flatten();
+        progress = type_text::typed_text_progress(before, after.as_deref(), text, selection);
+        if progress == TypeProgress::Verified || attempt == 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    progress
+}
+
 pub(super) fn target_element(
     table: &ElementTable,
     application: &AxElement,
@@ -936,9 +1060,11 @@ pub(super) fn target_element(
 ) -> Result<AxElement, DriverError> {
     match target {
         Target::Element { element } => {
-            let entry = element
-                .checked_sub(1)
-                .and_then(|id| table.entries.get(id as usize))
+            let entry = table
+                .entries
+                .iter()
+                .find(|(id, _)| *id == element)
+                .map(|(_, entry)| entry)
                 .ok_or_else(stale)?;
             if entry.element.attribute_string("AXRole")?.as_deref() != Some(entry.role.as_str()) {
                 return Err(stale());
@@ -1125,13 +1251,14 @@ fn scroll(
             .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0);
         let step = ratio.map_or(0.03, |r| 0.1 * r / (1.0 - r));
         let position = (value + sign * f64::from(amount) * step).clamp(0.0, 1.0);
-        bar.set_number("AXValue", position)?;
+        bar.set_number("AXValue", position)
+            .map_err(after_dispatch)?;
         return Ok(Some(position));
     }
     let area = element.position_size()?;
     let axis = if vertical { 1 } else { 0 };
     let target = nearest_offscreen_scroll_target(
-        table.entries.iter().map(|entry| entry.element.clone()),
+        table.entries.iter().map(|(_, entry)| entry.element.clone()),
         &element,
         deadline,
         |entry| {
@@ -1145,7 +1272,9 @@ fn scroll(
         |entry| entry.attribute_element("AXParent"),
         |entry| Ok(entry.actions()?.iter().any(|a| a == "AXScrollToVisible")),
     )?;
-    target.perform("AXScrollToVisible")?;
+    target
+        .perform("AXScrollToVisible")
+        .map_err(after_dispatch)?;
     Ok(None)
 }
 
@@ -1153,6 +1282,44 @@ fn scroll(
 mod tests {
     use super::*;
     use crate::geometry::CaptureGeometry;
+
+    #[test]
+    fn a_partial_readback_is_reported_and_never_retyped() {
+        for (progress, verified) in [
+            (TypeProgress::Verified, true),
+            (TypeProgress::Unverified, false),
+        ] {
+            let mut posts = vec![];
+            let result = type_with_readback(
+                "XY",
+                |payload| {
+                    posts.push(payload.to_owned());
+                    Ok(())
+                },
+                || progress,
+            );
+            assert_eq!(result.unwrap(), verified);
+            assert_eq!(posts, ["XY"]);
+        }
+        let mut posts = vec![];
+        let failure = type_with_readback(
+            "🦀YZ",
+            |payload| {
+                posts.push(payload.to_owned());
+                Ok(())
+            },
+            || TypeProgress::Partial(1),
+        )
+        .unwrap_err();
+        assert_eq!(posts, ["🦀YZ"]);
+        assert_eq!(failure.kind, ErrorKind::TextDropped);
+        assert!(
+            failure.message.contains("Typed 1 of 3"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(failure.disposition, Disposition::delivered_unverified());
+    }
 
     fn shortcut(keys: &[&str]) -> Action {
         Action::Key {
@@ -1933,6 +2100,7 @@ mod tests {
                 image_size: (200, 200),
             },
             entries: vec![],
+            generation: 0,
         };
         let control = click_target_element(
             &table,
