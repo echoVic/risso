@@ -324,6 +324,14 @@ impl ComputerUseService {
                 .filter(|old| !shape.elements.iter().any(|now| now.id == old.id))
                 .cloned()
                 .collect();
+            // An unreached element keeps its subtree marker too; the current
+            // observation decides the markers of what it reached.
+            let markers: Vec<u32> = unreached
+                .iter()
+                .map(|element| element.id)
+                .filter(|id| previous.truncated_subtrees.contains(id))
+                .collect();
+            shape.truncated_subtrees.extend(markers);
             shape.elements.extend(unreached);
         }
         state.last_observations.insert(key, shape);
@@ -890,11 +898,13 @@ mod tests {
             panic!("observation")
         };
         observation.snapshot = 1;
-        service.record_observation(&observation);
         let unreached = observation.elements.last().unwrap().id;
+        observation.truncated_subtrees = vec![unreached];
+        service.record_observation(&observation);
         let mut partial = observation.clone();
         partial.snapshot = 2;
         partial.elements.pop();
+        partial.truncated_subtrees.clear();
         partial.omitted = 1;
         service.record_observation(&partial);
         let baseline = service
@@ -907,6 +917,7 @@ mod tests {
                 .any(|element| element.id == unreached),
             "{baseline:?}"
         );
+        assert_eq!(baseline.truncated_subtrees, vec![unreached]);
         let mut complete = partial.clone();
         complete.snapshot = 3;
         complete.omitted = 0;

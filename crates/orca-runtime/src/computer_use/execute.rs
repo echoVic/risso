@@ -582,18 +582,79 @@ fn wait_for_text(
             }
             _ => {
                 return Waited::Done {
-                    observation,
-                    note: Some(format!("wait_for {needle:?} could not be observed")),
+                    observation: None,
+                    note: Some(format!(
+                        "wait_for {needle:?} could not be observed; observe again to see the window"
+                    )),
                 };
             }
         }
     }
-    Waited::Done {
-        observation,
-        note: Some(format!(
-            "wait_for {needle:?} was not observed within {} s",
-            WAIT_FOR_LIMIT.as_secs()
-        )),
+    // Not seen: the window may have changed while it waited, so show it as it
+    // is now rather than as the action left it.
+    let not_seen = format!(
+        "wait_for {needle:?} was not observed within {} s",
+        WAIT_FOR_LIMIT.as_secs()
+    );
+    match current_window(
+        service,
+        app,
+        window,
+        include_screenshot,
+        user_windows,
+        cancel,
+        timeout,
+    ) {
+        Current::Cancelled => Waited::Cancelled,
+        Current::Shown(observation) => Waited::Done {
+            observation: Some(observation),
+            note: Some(not_seen),
+        },
+        Current::Lost(why) => Waited::Done {
+            observation: None,
+            note: Some(format!("{not_seen}; {why}")),
+        },
+    }
+}
+
+/// The window as a normal observation shows it, after a wait.
+enum Current {
+    Cancelled,
+    Shown(Observation),
+    /// Why it could not be shown, with what to do next.
+    Lost(String),
+}
+
+fn current_window(
+    service: &ComputerUseService,
+    app: &str,
+    window: Option<u32>,
+    include_screenshot: bool,
+    user_windows: &[u32],
+    cancel: &CancelToken,
+    timeout: Duration,
+) -> Current {
+    let reply = service.call(
+        Request::Observe(ObserveParams {
+            app: app.into(),
+            window,
+            query: None,
+            max_elements: 300,
+            include_screenshot,
+            user_windows: user_windows.to_vec(),
+        }),
+        timeout,
+    );
+    if cancel.is_cancelled() {
+        return Current::Cancelled;
+    }
+    match reply {
+        Ok(Reply::Observed { observation }) => Current::Shown(observation),
+        Err(CallError::TimedOut | CallError::Disconnected) => Current::Lost(
+            "the computer-use driver was restarted before the window could be shown; observe again before acting"
+                .into(),
+        ),
+        _ => Current::Lost("observe again to see the window".into()),
     }
 }
 
@@ -609,35 +670,24 @@ fn seen_window(
     cancel: &CancelToken,
     timeout: Duration,
 ) -> Waited {
-    let reply = service.call(
-        Request::Observe(ObserveParams {
-            app: app.into(),
-            window,
-            query: None,
-            max_elements: 300,
-            include_screenshot,
-            user_windows: user_windows.to_vec(),
-        }),
+    match current_window(
+        service,
+        app,
+        window,
+        include_screenshot,
+        user_windows,
+        cancel,
         timeout,
-    );
-    if cancel.is_cancelled() {
-        return Waited::Cancelled;
-    }
-    let note = match reply {
-        Ok(Reply::Observed { observation }) => {
-            return Waited::Done {
-                observation: Some(observation),
-                note: None,
-            };
-        }
-        Err(CallError::TimedOut | CallError::Disconnected) => format!(
-            "{needle:?} appeared, but the computer-use driver was restarted before the window could be shown; observe again before acting"
-        ),
-        _ => format!("{needle:?} appeared; observe again to see the window"),
-    };
-    Waited::Done {
-        observation: None,
-        note: Some(note),
+    ) {
+        Current::Cancelled => Waited::Cancelled,
+        Current::Shown(observation) => Waited::Done {
+            observation: Some(observation),
+            note: None,
+        },
+        Current::Lost(why) => Waited::Done {
+            observation: None,
+            note: Some(format!("{needle:?} appeared, but {why}")),
+        },
     }
 }
 
@@ -1213,6 +1263,27 @@ mod tests {
             Some(&Some("Bold".to_string())),
             "{probes:?}"
         );
+        assert_eq!(probes.last(), Some(&None), "{probes:?}");
+    }
+
+    #[test]
+    fn an_unsuccessful_wait_shows_the_window_as_it_is_now() {
+        let probes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&probes);
+        let waiting = json!({"action":"batch","app":"TextEdit",
+            "steps":[{"action":"key","keys":["tab"]}],"wait_for":"never shown"});
+        let result = run_with_driver(waiting, &CancelToken::new(), move |request| {
+            if let Request::Observe(params) = request {
+                seen.lock().unwrap().push(params.query.clone());
+            }
+            None
+        });
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        let text = result.output.unwrap();
+        assert!(text.contains("not observed within 5 s"), "{text}");
+        assert!(text.contains("[1]"), "{text}");
+        let probes = probes.lock().unwrap();
+        assert!(probes.len() >= 2, "{probes:?}");
         assert_eq!(probes.last(), Some(&None), "{probes:?}");
     }
 
