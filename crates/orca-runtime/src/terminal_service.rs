@@ -1756,6 +1756,11 @@ fn prepare_shell_command(
     }
     let mut sandbox = crate::server::bash_sandbox_for_cwd(request.config, request.cwd)
         .map_err(io::Error::other)?;
+    // A profile that opens a protected folder has opened it for good, as far
+    // as repository trust is concerned.
+    for folder in &sandbox.metadata_writable_roots {
+        crate::runtime_permission::note_metadata_opened(folder);
+    }
     #[cfg(test)]
     if let Some(sandbox_override) = request.sandbox_override {
         sandbox.mode = sandbox_override;

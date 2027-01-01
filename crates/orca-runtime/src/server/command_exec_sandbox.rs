@@ -85,6 +85,9 @@ pub(crate) fn protected_metadata_for_writes(
         }
         Ok(sandbox) => {
             let mut granted = sandbox.metadata_writable_roots;
+            for folder in &granted {
+                crate::runtime_permission::note_metadata_opened(folder);
+            }
             for folder in turn_grants {
                 if !granted.contains(folder) {
                     granted.push(folder.clone());
@@ -146,6 +149,7 @@ pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::g
     if let Some(sandbox) = sandbox {
         roots.extend(sandbox.additional_writable_roots);
         for folder in &sandbox.metadata_writable_roots {
+            crate::runtime_permission::note_metadata_opened(folder);
             if !opened_metadata.contains(folder) {
                 opened_metadata.push(folder.clone());
             }

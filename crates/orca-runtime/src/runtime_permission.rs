@@ -268,8 +268,10 @@ impl RuntimePermissionRequestHandler for AllowRequestedPermissions {
 static METADATA_OPENED_BY_APPROVALS: std::sync::Mutex<Vec<PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Records that an approval opened `folder` for writing.
-fn note_metadata_opened(folder: &Path) {
+/// Records that an approval, or a permission profile, opened `folder` for
+/// writing. It stays recorded after the profile changes: what was writable
+/// once may already hold a planted config.
+pub(crate) fn note_metadata_opened(folder: &Path) {
     let mut opened = METADATA_OPENED_BY_APPROVALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
