@@ -553,8 +553,26 @@ fn wait_for_text(
                     };
                 }
             }
-            // Too late to count, or the poll itself ran out of time.
-            Ok(Reply::Observed { .. }) | Err(CallError::TimedOut) => break,
+            // Too late to count; the driver session is still the same.
+            Ok(Reply::Observed { .. }) => break,
+            // The poll ran out of time or the driver went away, so the driver
+            // is restarted: nothing observed before it can be kept.
+            Err(error @ (CallError::TimedOut | CallError::Disconnected)) => {
+                let what = if matches!(error, CallError::TimedOut) {
+                    format!(
+                        "was not observed within {} s and the computer-use driver was restarted",
+                        WAIT_FOR_LIMIT.as_secs()
+                    )
+                } else {
+                    "could not be observed because the computer-use driver stopped".into()
+                };
+                return Waited::Done {
+                    observation: None,
+                    note: Some(format!(
+                        "wait_for {needle:?} {what}; observe again before acting"
+                    )),
+                };
+            }
             _ => {
                 return Waited::Done {
                     observation,
@@ -1102,6 +1120,26 @@ mod tests {
             text.contains("not observed within 5 s") && !text.contains("[1] button"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_wait_poll_that_restarts_the_driver_keeps_no_observation() {
+        let waiting = json!({"action":"batch","app":"TextEdit",
+            "steps":[{"action":"key","keys":["tab"]}],"wait_for":"never shown"});
+        let result = run_with_driver(waiting, &CancelToken::new(), move |request| {
+            if matches!(request, Request::Observe(_)) {
+                thread::sleep(Duration::from_secs(6));
+            }
+            None
+        });
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        let text = result.output.unwrap();
+        assert!(
+            text.contains("driver was restarted; observe again before acting"),
+            "{text}"
+        );
+        assert!(!text.contains("[1] button"), "{text}");
+        assert!(text.contains("retry=unsafe"), "{text}");
     }
 
     #[test]
