@@ -238,6 +238,9 @@ pub enum DriverEvent {
 }
 
 /// One line the driver writes: a response, or an event at any time.
+// Each line is parsed and handed on at once, so no one holds many of them;
+// boxing the larger response would only add an allocation per line.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum DriverLine {
