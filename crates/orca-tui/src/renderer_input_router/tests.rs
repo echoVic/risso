@@ -8859,6 +8859,7 @@ fn project_skill_preview_refuses_a_file_linked_outside_the_project_after_opening
     let project = tempfile::tempdir().unwrap();
     // Keep project discovery inside the fixture even under a repository root.
     std::fs::create_dir(project.path().join(".git")).unwrap();
+    std::fs::write(project.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     orca_core::config::folder_trust::set_trust_with_config_dir(
         project.path(),
         home.path(),

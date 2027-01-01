@@ -991,6 +991,7 @@ mod write_tool_tests {
         let cwd = tempfile::tempdir().unwrap();
         let workspace = cwd.path().canonicalize().unwrap();
         std::fs::create_dir(workspace.join(".git")).unwrap();
+        std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let mut sandboxed = config(ApprovalMode::AutoEdit, None);
         crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
 
@@ -1025,6 +1026,7 @@ mod write_tool_tests {
         let cwd = tempfile::tempdir().unwrap();
         let workspace = cwd.path().canonicalize().unwrap();
         std::fs::create_dir(workspace.join(".git")).unwrap();
+        std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let mut sandboxed = config(ApprovalMode::AutoEdit, None);
         crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
 

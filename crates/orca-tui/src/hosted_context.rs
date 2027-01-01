@@ -434,8 +434,10 @@ mod tests {
         let saved_root = saved_root.path().canonicalize().unwrap();
         let launch_root = tempfile::tempdir().unwrap();
         // Give both workspaces their own identity even inside a parent Git repository.
-        std::fs::create_dir(saved_root.join(".git")).unwrap();
-        std::fs::create_dir(launch_root.path().join(".git")).unwrap();
+        for root in [saved_root.as_path(), launch_root.path()] {
+            std::fs::create_dir(root.join(".git")).unwrap();
+            std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
         let mut cfg = crate::test_support::test_run_config();
         cfg.history_mode = HistoryMode::Record;
         cfg.cwd = Some(saved_root.clone());
