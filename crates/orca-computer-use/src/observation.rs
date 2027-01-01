@@ -134,12 +134,20 @@ pub fn render_observation_diff(previous: &Observation, current: &Observation) ->
             )),
         }
     }
+    // A partial observation (elements omitted, or the walk cut short) cannot
+    // tell a removed element from one it did not reach.
+    let partial = current.omitted > 0 || current.truncated;
+    let mut unreached = false;
     for element in &previous.elements {
         if !current.elements.iter().any(|now| now.id == element.id) {
-            lines.push(format!(
-                "- {}",
-                element_line(element, &previous.truncated_subtrees)
-            ));
+            if partial {
+                unreached = true;
+            } else {
+                lines.push(format!(
+                    "- {}",
+                    element_line(element, &previous.truncated_subtrees)
+                ));
+            }
         }
     }
     if lines.is_empty() {
@@ -154,6 +162,11 @@ pub fn render_observation_diff(previous: &Observation, current: &Observation) ->
             text.push_str(&line);
             text.push('\n');
         }
+    }
+    if unreached {
+        text.push_str(
+            "elements this partial observation did not reach are not listed as removed\n",
+        );
     }
     append_guidance(&mut text, current);
     text
@@ -361,6 +374,8 @@ mod diff_tests {
         current.snapshot = 7;
         current.elements[1].value = Some("new.txt".into());
         current.elements[2].id = 21;
+        let complete = render_observation_diff(&previous, &current);
+        assert!(complete.contains("-   [14] text field"), "{complete}");
         current.truncated = true;
         current.truncated_reason = Some(TruncationReason::Unreadable);
         current.truncated_subtrees = vec![13];
@@ -369,7 +384,11 @@ mod diff_tests {
         assert!(text.contains("snapshot 7"), "{text}");
         assert!(text.contains("~   [13] text field"), "{text}");
         assert!(text.contains("+   [21] text field"), "{text}");
-        assert!(text.contains("-   [14] text field"), "{text}");
+        assert!(!text.contains("-   [14]"), "{text}");
+        assert!(
+            text.contains("did not reach are not listed as removed"),
+            "{text}"
+        );
         assert!(!text.contains("~ [12]"), "{text}");
         assert!(text.contains("subtree truncated"), "{text}");
         assert!(text.contains("unreadable subtree"), "{text}");
@@ -392,6 +411,29 @@ mod diff_tests {
             recovered.contains("~   [13]") && !recovered.contains("[subtree truncated]"),
             "{recovered}"
         );
+    }
+
+    #[test]
+    fn a_partial_observation_does_not_report_unreached_elements_as_removed() {
+        let mut previous = tests::sample_observation();
+        previous.snapshot = 1;
+        for cut in ["omitted", "truncated"] {
+            let mut current = previous.clone();
+            current.snapshot = 2;
+            let last = current.elements.pop().unwrap();
+            if cut == "omitted" {
+                current.omitted = 1;
+            } else {
+                current.truncated = true;
+            }
+            let text = render_observation_diff(&previous, &current);
+            assert!(!text.contains("- "), "{cut}: {text}");
+            assert!(!text.contains(&format!("[{}]", last.id)), "{cut}: {text}");
+            assert!(
+                text.contains("did not reach are not listed as removed"),
+                "{cut}: {text}"
+            );
+        }
     }
 
     #[test]

@@ -633,15 +633,6 @@ impl MacDriver {
                             })
                         },
                         || wait_for_typed_text(&recipient, before.as_deref(), selection, &text),
-                        |prefix| {
-                            verify_type_recipient(&application, &recipient, false)?;
-                            let expected = selection.and_then(|(start, _)| {
-                                start.checked_add(prefix.encode_utf16().count())
-                            });
-                            Ok(expected.is_some_and(|caret| {
-                                recipient.selected_text_range() == Some((caret, 0))
-                            }) && apps::process_generation(pid) == Ok(generation))
-                        },
                     )?;
                 }
                 Action::Key { keys, target } => {
@@ -1018,27 +1009,16 @@ fn after_dispatch(failure: DriverError) -> DriverError {
     failure.with_disposition(Disposition::uncertain())
 }
 
+/// Types the text once and reads the field back. A read-back that shows only
+/// part of the text is reported with the confirmed count and is never retyped:
+/// nothing proves the rest will not still arrive, and a second copy could land.
 fn type_with_readback(
     text: &str,
-    mut post: impl FnMut(&str) -> Result<(), DriverError>,
-    mut read: impl FnMut() -> TypeProgress,
-    can_resume: impl FnOnce(&str) -> Result<bool, DriverError>,
+    post: impl FnOnce(&str) -> Result<(), DriverError>,
+    read: impl FnOnce() -> TypeProgress,
 ) -> Result<bool, DriverError> {
     post(text)?;
-    let mut progress = read();
-    if let TypeProgress::Partial(confirmed) = progress {
-        let Some((offset, _)) = text.char_indices().nth(confirmed) else {
-            return Ok(false);
-        };
-        let (prefix, suffix) = text.split_at(offset);
-        if prefix.is_empty() || !can_resume(prefix).map_err(after_dispatch)? {
-            return Ok(false);
-        }
-        // Even a preflight failure on this second post follows delivered input.
-        post(suffix).map_err(after_dispatch)?;
-        progress = read();
-    }
-    match progress {
+    match read() {
         TypeProgress::Verified => Ok(true),
         TypeProgress::Unverified => Ok(false),
         TypeProgress::Partial(confirmed) => {
@@ -1304,24 +1284,21 @@ mod tests {
     use crate::geometry::CaptureGeometry;
 
     #[test]
-    fn only_a_confirmed_suffix_can_be_retried_once() {
-        for (progress, can_resume) in [
-            (TypeProgress::Unverified, true),
-            (TypeProgress::Partial(0), true),
-            (TypeProgress::Partial(1), false),
+    fn a_partial_readback_is_reported_and_never_retyped() {
+        for (progress, verified) in [
+            (TypeProgress::Verified, true),
+            (TypeProgress::Unverified, false),
         ] {
             let mut posts = vec![];
-            let verified = type_with_readback(
+            let result = type_with_readback(
                 "XY",
                 |payload| {
                     posts.push(payload.to_owned());
                     Ok(())
                 },
                 || progress,
-                |_| Ok(can_resume),
-            )
-            .unwrap();
-            assert!(!verified);
+            );
+            assert_eq!(result.unwrap(), verified);
             assert_eq!(posts, ["XY"]);
         }
         let mut posts = vec![];
@@ -1332,29 +1309,16 @@ mod tests {
                 Ok(())
             },
             || TypeProgress::Partial(1),
-            |prefix| Ok(prefix == "🦀"),
         )
         .unwrap_err();
-        assert_eq!(posts, ["🦀YZ", "YZ"]);
+        assert_eq!(posts, ["🦀YZ"]);
         assert_eq!(failure.kind, ErrorKind::TextDropped);
+        assert!(
+            failure.message.contains("Typed 1 of 3"),
+            "{}",
+            failure.message
+        );
         assert_eq!(failure.disposition, Disposition::delivered_unverified());
-    }
-
-    #[test]
-    fn suffix_preflight_failure_is_unsafe() {
-        let failure = type_with_readback(
-            "XY",
-            |payload| {
-                if payload == "Y" {
-                    return Err(error(ErrorKind::Failed, "event allocation failed"));
-                }
-                Ok(())
-            },
-            || TypeProgress::Partial(1),
-            |_| Ok(true),
-        )
-        .unwrap_err();
-        assert_eq!(failure.disposition, Disposition::uncertain());
     }
 
     fn shortcut(keys: &[&str]) -> Action {
