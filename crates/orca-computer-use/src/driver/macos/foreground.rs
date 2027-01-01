@@ -259,8 +259,7 @@ pub(super) fn run_app_shortcut(
         }
         let mut hid = HidEvents::new_until(pid, aborted, action_deadline)?;
         let sent = hid.key(stroke);
-        hid.release();
-        sent
+        hid.finish(sent)
     })();
     let restored = restore.finish();
     finish_foreground(result, restored, &name)
@@ -498,8 +497,7 @@ pub(super) fn run(
             }
             Ok(())
         })();
-        hid.release();
-        result
+        hid.finish(result)
     })();
     let restored = restore.finish();
     // Preserve successful delivery, and disclose any restoration failure.

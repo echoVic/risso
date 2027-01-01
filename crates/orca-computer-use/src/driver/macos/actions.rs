@@ -1,3 +1,4 @@
+use crate::type_text::{self, TypeProgress};
 use objc2_app_kit::NSRunningApplication;
 
 use super::{
@@ -544,7 +545,7 @@ impl MacDriver {
                                     "The element does not support {action}"
                                 )));
                             }
-                            element.perform(action)?;
+                            element.perform(action).map_err(after_dispatch)?;
                         }
                         Target::Point { point } => {
                             let mut candidate = Some(element);
@@ -554,7 +555,7 @@ impl MacDriver {
                                 let Some(element) = candidate else { break };
                                 if element.actions()?.iter().any(|a| a == "AXPress") {
                                     boundary.check(&element, "point")?;
-                                    element.perform("AXPress")?;
+                                    element.perform("AXPress").map_err(after_dispatch)?;
                                     pressed = true;
                                     break;
                                 }
@@ -612,8 +613,8 @@ impl MacDriver {
                         .ok_or_else(|| foreground("The app has no focused element"))?;
                     boundary.check(&recipient, "focus")?;
                     check_type_recipient(&recipient, text)?;
-                    let secure = recipient.is_secure().unwrap_or(false);
-                    let before = if secure {
+                    let text = type_text::delivery_text(text);
+                    let before = if recipient.is_secure()? {
                         None
                     } else {
                         recipient
@@ -621,31 +622,27 @@ impl MacDriver {
                             .ok()
                             .flatten()
                     };
-                    events::post_unicode_text(pid, text, || {
-                        verify_type_recipient(&application, &recipient, false)
-                    })?;
-                    if !secure {
-                        let mut progress = wait_for_typed_text(&recipient, before.as_deref(), text);
-                        if let crate::type_text::TypeProgress::Partial(confirmed) = progress {
-                            let suffix: String = text.chars().skip(confirmed).collect();
-                            if !suffix.is_empty() {
-                                events::post_unicode_text(pid, &suffix, || {
-                                    verify_type_recipient(&application, &recipient, false)
-                                })?;
-                            }
-                            progress = wait_for_typed_text(&recipient, before.as_deref(), text);
-                        }
-                        match progress {
-                            crate::type_text::TypeProgress::Verified => type_verified = true,
-                            crate::type_text::TypeProgress::Unverified => {}
-                            crate::type_text::TypeProgress::Partial(confirmed) => {
-                                let total = text.chars().count();
-                                let (kind, message, disposition) =
-                                    crate::type_text::text_dropped(confirmed, total);
-                                return Err(error(kind, message).with_disposition(disposition));
-                            }
-                        }
-                    }
+                    let selection = before
+                        .as_ref()
+                        .and_then(|_| recipient.selected_text_range());
+                    type_verified = type_with_readback(
+                        &text,
+                        |payload| {
+                            events::post_unicode_text(pid, payload, || {
+                                verify_type_recipient(&application, &recipient, false)
+                            })
+                        },
+                        || wait_for_typed_text(&recipient, before.as_deref(), selection, &text),
+                        |prefix| {
+                            verify_type_recipient(&application, &recipient, false)?;
+                            let expected = selection.and_then(|(start, _)| {
+                                start.checked_add(prefix.encode_utf16().count())
+                            });
+                            Ok(expected.is_some_and(|caret| {
+                                recipient.selected_text_range() == Some((caret, 0))
+                            }) && apps::process_generation(pid) == Ok(generation))
+                        },
+                    )?;
                 }
                 Action::Key { keys, target } => {
                     let stroke =
@@ -683,7 +680,9 @@ impl MacDriver {
             Ok(())
         })();
         if let Err(mut failure) = background {
-            if failure.kind != ErrorKind::NeedsForeground {
+            if failure.kind != ErrorKind::NeedsForeground
+                || failure.disposition != Disposition::not_delivered()
+            {
                 return Err(failure);
             }
             if !params.foreground_fallback {
@@ -1015,16 +1014,58 @@ fn click_target_element(
     target_element(table, application, target)
 }
 
+fn after_dispatch(failure: DriverError) -> DriverError {
+    failure.with_disposition(Disposition::uncertain())
+}
+
+fn type_with_readback(
+    text: &str,
+    mut post: impl FnMut(&str) -> Result<(), DriverError>,
+    mut read: impl FnMut() -> TypeProgress,
+    can_resume: impl FnOnce(&str) -> Result<bool, DriverError>,
+) -> Result<bool, DriverError> {
+    post(text)?;
+    let mut progress = read();
+    if let TypeProgress::Partial(confirmed) = progress {
+        let Some((offset, _)) = text.char_indices().nth(confirmed) else {
+            return Ok(false);
+        };
+        let (prefix, suffix) = text.split_at(offset);
+        if prefix.is_empty() || !can_resume(prefix).map_err(after_dispatch)? {
+            return Ok(false);
+        }
+        // Even a preflight failure on this second post follows delivered input.
+        post(suffix).map_err(after_dispatch)?;
+        progress = read();
+    }
+    match progress {
+        TypeProgress::Verified => Ok(true),
+        TypeProgress::Unverified => Ok(false),
+        TypeProgress::Partial(confirmed) => {
+            let (kind, message, disposition) =
+                type_text::text_dropped(confirmed, text.chars().count());
+            Err(error(kind, message).with_disposition(disposition))
+        }
+    }
+}
+
 fn wait_for_typed_text(
     element: &AxElement,
     before: Option<&str>,
+    selection: Option<(usize, usize)>,
     text: &str,
-) -> crate::type_text::TypeProgress {
-    let mut progress = crate::type_text::TypeProgress::Unverified;
+) -> TypeProgress {
+    if before.is_none() {
+        return TypeProgress::Unverified;
+    }
+    let mut progress = TypeProgress::Unverified;
     for attempt in 0..5 {
+        if element.is_secure() != Ok(false) {
+            return TypeProgress::Unverified;
+        }
         let after = element.optional_attribute_string("AXValue").ok().flatten();
-        progress = crate::type_text::typed_text_progress(before, after.as_deref(), text);
-        if matches!(progress, crate::type_text::TypeProgress::Verified) || attempt == 4 {
+        progress = type_text::typed_text_progress(before, after.as_deref(), text, selection);
+        if progress == TypeProgress::Verified || attempt == 4 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -1230,7 +1271,8 @@ fn scroll(
             .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0);
         let step = ratio.map_or(0.03, |r| 0.1 * r / (1.0 - r));
         let position = (value + sign * f64::from(amount) * step).clamp(0.0, 1.0);
-        bar.set_number("AXValue", position)?;
+        bar.set_number("AXValue", position)
+            .map_err(after_dispatch)?;
         return Ok(Some(position));
     }
     let area = element.position_size()?;
@@ -1250,7 +1292,9 @@ fn scroll(
         |entry| entry.attribute_element("AXParent"),
         |entry| Ok(entry.actions()?.iter().any(|a| a == "AXScrollToVisible")),
     )?;
-    target.perform("AXScrollToVisible")?;
+    target
+        .perform("AXScrollToVisible")
+        .map_err(after_dispatch)?;
     Ok(None)
 }
 
@@ -1258,6 +1302,60 @@ fn scroll(
 mod tests {
     use super::*;
     use crate::geometry::CaptureGeometry;
+
+    #[test]
+    fn only_a_confirmed_suffix_can_be_retried_once() {
+        for (progress, can_resume) in [
+            (TypeProgress::Unverified, true),
+            (TypeProgress::Partial(0), true),
+            (TypeProgress::Partial(1), false),
+        ] {
+            let mut posts = vec![];
+            let verified = type_with_readback(
+                "XY",
+                |payload| {
+                    posts.push(payload.to_owned());
+                    Ok(())
+                },
+                || progress,
+                |_| Ok(can_resume),
+            )
+            .unwrap();
+            assert!(!verified);
+            assert_eq!(posts, ["XY"]);
+        }
+        let mut posts = vec![];
+        let failure = type_with_readback(
+            "🦀YZ",
+            |payload| {
+                posts.push(payload.to_owned());
+                Ok(())
+            },
+            || TypeProgress::Partial(1),
+            |prefix| Ok(prefix == "🦀"),
+        )
+        .unwrap_err();
+        assert_eq!(posts, ["🦀YZ", "YZ"]);
+        assert_eq!(failure.kind, ErrorKind::TextDropped);
+        assert_eq!(failure.disposition, Disposition::delivered_unverified());
+    }
+
+    #[test]
+    fn suffix_preflight_failure_is_unsafe() {
+        let failure = type_with_readback(
+            "XY",
+            |payload| {
+                if payload == "Y" {
+                    return Err(error(ErrorKind::Failed, "event allocation failed"));
+                }
+                Ok(())
+            },
+            || TypeProgress::Partial(1),
+            |_| Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(failure.disposition, Disposition::uncertain());
+    }
 
     fn shortcut(keys: &[&str]) -> Action {
         Action::Key {

@@ -529,6 +529,23 @@ impl AxElement {
         Ok(Some([point.x, point.y, size.width, size.height]))
     }
 
+    pub(super) fn selected_text_range(&self) -> Option<(usize, usize)> {
+        use objc2_core_foundation::CFRange;
+        let value = self.attribute("AXSelectedTextRange").ok()??;
+        let value = value.downcast_ref::<AXValue>()?;
+        let mut range = CFRange {
+            location: 0,
+            length: 0,
+        };
+        if !unsafe { value.value(AXValueType::CFRange, NonNull::from(&mut range).cast()) } {
+            return None;
+        }
+        Some((
+            range.location.try_into().ok()?,
+            range.length.try_into().ok()?,
+        ))
+    }
+
     /// AXFocused can select all text. Collapse that selection when the
     /// optional range metadata is available, without blocking text delivery.
     pub(super) fn collapse_selection_to_end(&self) {

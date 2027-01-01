@@ -4,7 +4,7 @@ use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventSource, CGEventSourceSta
 use super::error;
 use crate::{
     keys::KeyStroke,
-    protocol::{DriverError, ErrorKind},
+    protocol::{Disposition, DriverError, ErrorKind},
 };
 
 const HID_EVENT_DELIVERY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
@@ -30,7 +30,7 @@ fn unicode_chunk_end(units: &[u16], start: usize, limit: usize) -> usize {
     end
 }
 
-/// Both PID-directed and HID delivery use this splitter and recipient backstop.
+/// Both PID-directed and HID delivery use this splitter on normalized text.
 fn deliver_text(
     text: &str,
     chunk_limit: usize,
@@ -38,16 +38,18 @@ fn deliver_text(
     mut verify_recipient: impl FnMut() -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     crate::type_text::validate_controls(text).map_err(|m| error(ErrorKind::Failed, m))?;
-    let text = text.replace("\r\n", "\n");
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut start = 0;
     let mut typed = 0;
     while start < units.len() {
         let end = unicode_chunk_end(&units, start, chunk_limit);
         let chunk = &units[start..end];
-        post(chunk).map_err(|failure| error(ErrorKind::Failed, format!(
-            "Typing stopped after {typed} characters (the current chunk may be incomplete): {}", failure.message
-        )))?;
+        post(chunk).map_err(|failure| {
+            let disposition = if typed > 0 { Disposition::uncertain() } else { failure.disposition };
+            error(ErrorKind::Failed, format!(
+                "Typing stopped after {typed} characters (the current chunk may be incomplete): {}", failure.message
+            )).with_disposition(disposition)
+        })?;
         typed += String::from_utf16_lossy(chunk).chars().count();
         if chunk.iter().any(|unit| matches!(unit, 9 | 10 | 13)) {
             verify_recipient().map_err(|failure| {
@@ -58,6 +60,7 @@ fn deliver_text(
                         failure.message
                     ),
                 )
+                .with_disposition(Disposition::uncertain())
             })?;
         }
         start = end;
@@ -71,7 +74,8 @@ pub(super) fn check_foreground_text_budget(
 ) -> Result<(), DriverError> {
     // HID delivery posts a down/up pair for each scalar, with the same
     // CRLF normalization and surrogate-pair preservation as deliver_text.
-    let characters = u32::try_from(text.replace("\r\n", "\n").chars().count()).unwrap_or(u32::MAX);
+    let characters =
+        u32::try_from(crate::type_text::delivery_text(text).chars().count()).unwrap_or(u32::MAX);
     let estimated = HID_EVENT_DELIVERY_DELAY
         .saturating_mul(2)
         .saturating_mul(characters);
@@ -92,7 +96,12 @@ fn deliver_foreground_text(
     verify_recipient: impl FnMut() -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     check_foreground_text_budget(text, deadline)?;
-    deliver_text(text, 1, post, verify_recipient)
+    deliver_text(
+        &crate::type_text::delivery_text(text),
+        1,
+        post,
+        verify_recipient,
+    )
 }
 
 pub(super) fn post_unicode_text(
@@ -106,9 +115,7 @@ pub(super) fn post_unicode_text(
         text,
         1,
         |units| {
-            for down in [true, false] {
-                let event = CGEvent::new_keyboard_event(Some(&source), 0, down)
-                    .ok_or_else(|| error(ErrorKind::Failed, "Could not create keyboard event"))?;
+            for event in keyboard_pair(&source, 0)? {
                 unsafe {
                     CGEvent::keyboard_set_unicode_string(
                         Some(&event),
@@ -128,6 +135,19 @@ pub(super) fn post_unicode_text(
     )
 }
 
+// Allocate the release before posting the down. No fallible work remains
+// between the two PID-directed events.
+fn keyboard_pair(
+    source: &CGEventSource,
+    keycode: u16,
+) -> Result<[CFRetained<CGEvent>; 2], DriverError> {
+    let event = |down| {
+        CGEvent::new_keyboard_event(Some(source), keycode, down)
+            .ok_or_else(|| error(ErrorKind::Failed, "Could not create keyboard event"))
+    };
+    Ok([event(true)?, event(false)?])
+}
+
 pub(super) fn post_key(pid: i32, stroke: KeyStroke) -> Result<(), DriverError> {
     let source = CGEventSource::new(CGEventSourceStateID::Private)
         .ok_or_else(|| error(ErrorKind::Failed, "Could not create keyboard event source"))?;
@@ -142,9 +162,7 @@ pub(super) fn post_key(pid: i32, stroke: KeyStroke) -> Result<(), DriverError> {
             flags |= flag;
         }
     }
-    for down in [true, false] {
-        let event = CGEvent::new_keyboard_event(Some(&source), stroke.keycode, down)
-            .ok_or_else(|| error(ErrorKind::Failed, "Could not create keyboard event"))?;
+    for event in keyboard_pair(&source, stroke.keycode)? {
         CGEvent::set_flags(Some(&event), flags);
         CGEvent::post_to_pid(pid, Some(&event));
     }
@@ -238,6 +256,7 @@ pub(super) struct HidEvents<'a> {
     // Retain prebuilt releases before posting each down event. Cleanup cannot
     // fail to allocate the corresponding up, even on an aborted action.
     releases: Vec<CFRetained<CGEvent>>,
+    posted: std::cell::Cell<bool>,
     deadline: std::time::Instant,
 }
 
@@ -261,6 +280,7 @@ impl<'a> HidEvents<'a> {
             pid,
             aborted,
             releases: vec![],
+            posted: std::cell::Cell::new(false),
             deadline,
         })
     }
@@ -269,6 +289,7 @@ impl<'a> HidEvents<'a> {
         Self::mark(event);
         check_delivery_ready(self.pid, self.aborted, self.deadline)?;
         post_hid(event);
+        self.posted.set(true);
         // Give AppKit a chance to consume the event before restoring focus.
         std::thread::sleep(HID_EVENT_DELIVERY_DELAY);
         Ok(())
@@ -314,8 +335,9 @@ impl<'a> HidEvents<'a> {
                 _ => unreachable!(),
             }
             let down = self.keyboard(keycode, true, active)?;
-            self.releases.push(self.keyboard(keycode, false, released)?);
+            let up = self.keyboard(keycode, false, released)?;
             self.post(&down)?;
+            self.releases.push(up);
         }
         Ok(())
     }
@@ -361,8 +383,8 @@ impl<'a> HidEvents<'a> {
             }
             // Recheck immediately before the mouse down, after move/modifiers.
             check_click_point(self.pid, point)?;
-            self.releases.push(up.clone());
             self.post(&down)?;
+            self.releases.push(up.clone());
             self.post(&up)?;
             self.releases.pop();
         }
@@ -400,8 +422,8 @@ impl<'a> HidEvents<'a> {
         self.modifiers(stroke.modifiers)?;
         let down = self.keyboard(stroke.keycode, true, stroke.modifiers)?;
         let up = self.keyboard(stroke.keycode, false, stroke.modifiers)?;
-        self.releases.push(up.clone());
         self.post(&down)?;
+        self.releases.push(up.clone());
         self.post(&up)?;
         self.releases.pop();
         // Input methods may forward an ordinary key after its HID up arrives.
@@ -435,14 +457,27 @@ impl<'a> HidEvents<'a> {
                         )
                     };
                 }
-                self.releases.push(up.clone());
                 self.post(&down)?;
+                self.releases.push(up.clone());
                 self.post(&up)?;
                 self.releases.pop();
                 Ok(())
             },
             verify_recipient,
         )
+    }
+
+    // A targeting click or modifier may already have reached the app even
+    // when a later recipient check or event allocation fails.
+    pub(super) fn finish(&mut self, result: Result<(), DriverError>) -> Result<(), DriverError> {
+        self.release();
+        result.map_err(|failure| {
+            if self.posted.get() {
+                failure.with_disposition(Disposition::uncertain())
+            } else {
+                failure
+            }
+        })
     }
 
     pub(super) fn release(&mut self) {
@@ -585,6 +620,22 @@ mod unicode_chunk_tests {
     use super::*;
 
     #[test]
+    fn foreground_errors_account_for_prior_posts() {
+        let aborted = AtomicBool::new(false);
+        let mut hid = HidEvents::new(i32::MAX, &aborted).unwrap();
+        for (posted, expected) in [
+            (false, Disposition::not_delivered()),
+            (true, Disposition::uncertain()),
+        ] {
+            hid.posted.set(posted);
+            let failure = hid
+                .finish(Err(error(ErrorKind::Failed, "focus lost")))
+                .unwrap_err();
+            assert_eq!(failure.disposition, expected);
+        }
+    }
+
+    #[test]
     fn oversized_foreground_text_posts_nothing() {
         let mut posts = 0;
         let result = deliver_foreground_text(
@@ -662,7 +713,7 @@ mod unicode_chunk_tests {
     fn chunks(text: &str) -> Vec<String> {
         let mut result = vec![];
         deliver_text(
-            text,
+            &crate::type_text::delivery_text(text),
             20,
             |units| {
                 result.push(String::from_utf16(units).expect("chunks preserve surrogate pairs"));
@@ -678,7 +729,7 @@ mod unicode_chunk_tests {
     fn hid_unicode_events_carry_one_scalar_even_with_controls_and_surrogate_pairs() {
         let mut posted = vec![];
         deliver_text(
-            "Ab\tC\r\n🦀/Z",
+            &crate::type_text::delivery_text("Ab\tC\r\n🦀/Z"),
             1,
             |units| {
                 posted.push(String::from_utf16(units).unwrap());
@@ -733,12 +784,40 @@ mod unicode_chunk_tests {
         )
         .unwrap_err();
         assert_eq!(posted, "user\t");
+        assert_eq!(
+            failure.disposition,
+            crate::protocol::Disposition::uncertain()
+        );
         assert!(failure.message.contains("5 characters"));
         assert_eq!(
             failure.kind,
             ErrorKind::Failed,
             "a partial type must never replay via fallback"
         );
+    }
+
+    #[test]
+    fn only_a_failure_before_the_first_post_is_safe() {
+        for (fail_at, expected) in [
+            (1, crate::protocol::Disposition::not_delivered()),
+            (2, crate::protocol::Disposition::uncertain()),
+        ] {
+            let mut calls = 0;
+            let failure = deliver_text(
+                "ab",
+                1,
+                |_| {
+                    calls += 1;
+                    if calls == fail_at {
+                        return Err(error(ErrorKind::Failed, "post failed"));
+                    }
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(failure.disposition, expected);
+        }
     }
 
     #[test]
