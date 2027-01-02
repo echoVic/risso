@@ -115,6 +115,9 @@ fn crashed_owner_process_is_recovered_on_next_open() {
             "1",
         ])
         .env("ORCA_OWNER_CRASH_FIXTURE", temp.path())
+        // The child takes its own test home, as every test process does.
+        .env_remove("ORCA_HOME")
+        .env_remove("RISSO_HOME")
         .output()
         .unwrap();
     assert!(
