@@ -461,6 +461,7 @@ fn start_work(state: &mut AppState) {
     if state.review_work.is_some() || state.review_write.is_some() {
         return;
     }
+    let gate = crate::git_gate::GitGate::for_state(state, Path::new(&state.workspace_path));
     let Some(review) = state.console.as_mut().map(|console| &mut console.review) else {
         return;
     };
@@ -490,15 +491,18 @@ fn start_work(state: &mut AppState) {
         .name("orca-tui-review".into())
         .spawn(move || {
             let workspace = Path::new(&workspace);
+            let allowed = gate.check(workspace);
             let event = match file {
                 Some(file) => TuiEvent::ReviewDiffLoaded {
                     token,
-                    result: read_diff(workspace, &file, git),
+                    result: allowed.and_then(|()| read_diff(workspace, &file, git)),
                     path: file.path,
                 },
                 None => TuiEvent::ReviewLoaded {
                     token,
-                    result: read_snapshot(workspace, git).map(|snapshot| snapshot.map(Box::new)),
+                    result: allowed.and_then(|()| {
+                        read_snapshot(workspace, git).map(|snapshot| snapshot.map(Box::new))
+                    }),
                 },
             };
             let _ = events.send(event);
@@ -636,6 +640,7 @@ fn start_preparation(
     let Some(events) = state.console_event_tx.clone() else {
         return;
     };
+    let gate = crate::git_gate::GitGate::for_state(state, Path::new(&state.workspace_path));
     let review = &mut state.console.as_mut().unwrap().review;
     let token = NEXT_REVIEW_ID.fetch_add(1, Ordering::Relaxed);
     let workspace = state.workspace_path.clone();
@@ -659,7 +664,7 @@ fn start_preparation(
                 }
                 git::preparation_query(path, args, &cancelled)
             };
-            let result = match action {
+            let result = gate.check(workspace).and_then(|()| match action {
                 PrepareAction::Push => {
                     git::read_push_target(workspace, run).map(PreparedAction::Push)
                 }
@@ -667,7 +672,7 @@ fn start_preparation(
                     git::commit_target(workspace, root.as_deref(), displayed, run)
                         .map(|target| PreparedAction::Commit { target, message })
                 }
-            };
+            });
             let _ = events.send(TuiEvent::ReviewPrepared {
                 token,
                 result: result.map(PreparedReviewAction),
@@ -790,6 +795,7 @@ fn start_write(state: &mut AppState, action: ReviewWrite) {
     };
     let token = NEXT_REVIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workspace = state.workspace_path.clone();
+    let gate = crate::git_gate::GitGate::for_state(state, Path::new(&workspace));
     let review = &state.console.as_ref().unwrap().review;
     let deadlines = review.deadlines;
     let status = match action {
@@ -812,8 +818,10 @@ fn start_write(state: &mut AppState, action: ReviewWrite) {
     match std::thread::Builder::new()
         .name("orca-tui-review-write".into())
         .spawn(move || {
-            let result =
-                git::write_controlled(Path::new(&workspace), action, deadlines, &cancelled);
+            let workspace = Path::new(&workspace);
+            let result = gate
+                .check(workspace)
+                .and_then(|()| git::write_controlled(workspace, action, deadlines, &cancelled));
             let _ = events.send(TuiEvent::ReviewWriteFinished { token, result });
         }) {
         Ok(_) => state.review_write = Some(pending),

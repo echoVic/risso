@@ -511,6 +511,9 @@ impl AppState {
                         .is_some_and(|(current, next)| current == next);
                 if !same_folder {
                     self.workspace_path = path.display().to_string();
+                    // The session accepts the folder now, as the runtime
+                    // does for the conversation that works in it.
+                    self.accepted_git_dir = crate::git_gate::accepted_git_dir(&path);
                     self.cwd = crate::workspace_status::display_cwd(&path);
                     self.workspace_git = None;
                     crate::console::review::workspace_changed(self);

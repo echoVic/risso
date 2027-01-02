@@ -595,6 +595,14 @@ pub struct AppState {
     pub(crate) project_path: String,
     /// The conversation's absolute folder. `cwd` is how the status bar shows it.
     pub(crate) workspace_path: String,
+    /// The session's settings, for whether git may run for the person
+    /// outside the sandbox ([`crate::git_gate::GitGate`]). `None` in an
+    /// attached session, whose settings are the daemon's.
+    pub(crate) git_trust_config:
+        Option<std::sync::Arc<std::sync::Mutex<orca_core::config::RunConfig>>>,
+    /// The git folder of `workspace_path` as the session took it when it
+    /// accepted the folder ([`crate::git_gate::accepted_git_dir`]).
+    pub(crate) accepted_git_dir: Option<std::path::PathBuf>,
     pub(crate) surface_session: SurfaceSessionProjectionState,
     pub(crate) main_session_behind_child: SurfaceSessionProjectionState,
     pub(crate) side_conversation: Option<SideConversationUiState>,
@@ -1251,6 +1259,8 @@ impl AppState {
             settings_receipts: HashMap::new(),
             project_path: cwd.clone(),
             workspace_path: cwd.clone(),
+            git_trust_config: None,
+            accepted_git_dir: None,
             cwd,
             surface_session: SurfaceSessionProjectionState::default(),
             main_session_behind_child: SurfaceSessionProjectionState::default(),
