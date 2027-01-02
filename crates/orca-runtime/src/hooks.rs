@@ -136,19 +136,22 @@ impl HookRunner {
         should_cancel: impl Fn() -> bool,
     ) -> Result<HookOutcome, HookRunError> {
         let mut outcome = HookOutcome::default();
+        // Folders an approval opened since this runner was made count too.
+        let guard = self.host_program_guard.as_ref().map(|roots| {
+            let mut roots = roots.clone();
+            roots.extend(crate::runtime_permission::write_opened_by_approvals());
+            roots.extend(crate::runtime_permission::metadata_opened_by_approvals());
+            roots
+        });
         for hook in self.matching_hooks(event, context.tool_request) {
-            let shell = orca_tools::process::host_shell(self.host_program_guard.as_deref())
-                .map_err(|error| {
-                    HookRunError::Failed(format!(
-                        "hook '{}' could not resolve the host shell: {error}",
-                        hook.command
-                    ))
-                })?;
+            let shell = orca_tools::process::host_shell(guard.as_deref()).map_err(|error| {
+                HookRunError::Failed(format!(
+                    "hook '{}' could not resolve the host shell: {error}",
+                    hook.command
+                ))
+            })?;
             let mut command = orca_tools::process::shell_command(&shell, &hook.command);
-            orca_tools::process::narrow_search_path(
-                &mut command,
-                self.host_program_guard.as_deref(),
-            );
+            orca_tools::process::narrow_search_path(&mut command, guard.as_deref());
             let tool_name = context
                 .tool_request
                 .map(|request| request.name.as_str())
