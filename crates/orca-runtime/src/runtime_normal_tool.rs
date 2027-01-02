@@ -267,6 +267,17 @@ fn execute_bash(
     if let Err(error) = check_workspace_lifetime(lifetime, &invocation.permission_overlay) {
         return ToolResult::invalid_input(&invocation.request, error);
     }
+    if let Err(error) = check_git_grant_lifetime(
+        lifetime,
+        crate::git_write_command::git_metadata_write_for_bash(
+            &invocation.config,
+            &invocation.cwd,
+            &invocation.request,
+        )
+        .is_some(),
+    ) {
+        return ToolResult::invalid_input(&invocation.request, error);
+    }
     let Some(service) = invocation.terminal_service.as_ref() else {
         return ToolResult::failed_before_start(
             &invocation.request,
@@ -1029,6 +1040,23 @@ fn check_workspace_lifetime(
     )
 }
 
+/// A git command that writes `.git` does so under an approval for that one
+/// command, whose limits are checked again when it ends: it cannot outlive
+/// its task as a workspace service.
+fn check_git_grant_lifetime(
+    lifetime: crate::tasks::TaskLifetime,
+    writes_git_metadata: bool,
+) -> Result<(), String> {
+    if lifetime == crate::tasks::TaskLifetime::Workspace && writes_git_metadata {
+        return Err(
+            "lifetime \"workspace\" cannot carry the approval to write .git, which holds for \
+             one command that ends with its task; run this git command with lifetime: \"task\""
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn parse_arguments<T: for<'de> Deserialize<'de>>(
     invocation: &RuntimeNormalToolInvocation,
     tool_name: &str,
@@ -1676,6 +1704,17 @@ mod tests {
             super::check_workspace_lifetime(TaskLifetime::Task, &granted).is_ok(),
             "the same grant is fine for a command that ends with the task"
         );
+    }
+
+    #[test]
+    fn a_workspace_service_cannot_carry_a_git_write_approval() {
+        use crate::tasks::TaskLifetime;
+
+        let error = super::check_git_grant_lifetime(TaskLifetime::Workspace, true)
+            .expect_err("a .git approval must not outlive its task");
+        assert!(error.contains("lifetime: \"task\""), "{error}");
+        assert!(super::check_git_grant_lifetime(TaskLifetime::Task, true).is_ok());
+        assert!(super::check_git_grant_lifetime(TaskLifetime::Workspace, false).is_ok());
     }
 
     #[test]
