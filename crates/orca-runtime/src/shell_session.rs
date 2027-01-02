@@ -1343,9 +1343,18 @@ fn spawn_windows_sandbox(
     }
     let mut writable_roots = command.additional_working_directories.clone();
     writable_roots.extend_from_slice(metadata_writable_directories);
+    // As on Linux, a command in a subfolder of the workspace Risso accepted
+    // writes through that workspace, whose `.git`, `.agents` and `.codex`
+    // are the ones kept, rather than getting its own in the subfolder.
+    let plan_root = command
+        .pinned_root
+        .as_ref()
+        .filter(|pinned| command.cwd.starts_with(pinned))
+        .cloned()
+        .unwrap_or_else(|| command.cwd.clone());
     let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
         mode,
-        cwd: command.cwd.clone(),
+        cwd: plan_root,
         readable_roots,
         writable_roots,
         denied_roots: command.denied_working_directories.clone(),

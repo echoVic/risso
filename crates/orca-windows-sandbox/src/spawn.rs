@@ -2149,6 +2149,39 @@ mod tests {
         }
     }
 
+    /// A command with the restricted token writes the access list of the
+    /// workspace's `.git` too; an AppContainer command after it still cannot
+    /// change it.
+    #[test]
+    fn metadata_stays_protected_after_a_command_with_the_other_token() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".git")).expect(".git");
+        let config = workspace.join(".git").join("config");
+        std::fs::write(&config, "[core]\n").expect("config");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let contained = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, false);
+        let networked = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, true);
+
+        run_cmd(&contained, &capabilities, &workspace, "echo one> one.txt", &[]);
+        let (status, output, error) =
+            run_cmd(&networked, &capabilities, &workspace, "echo two> two.txt", &[]);
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        let (status, output, error) = run_cmd(
+            &contained,
+            &capabilities,
+            &workspace,
+            r"echo [alias]>> .git\config",
+            &[],
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("config"),
+            "[core]\n",
+            "status={status:?}, stdout={output:?}, stderr={error:?}"
+        );
+    }
+
     /// An AppContainer command still reads the metadata folders it cannot
     /// change, and the person still changes them afterwards.
     #[test]

@@ -163,9 +163,8 @@ pub fn prepare_security(
 /// ([`write_capability_sid`]), which the command holds only while the root
 /// is one of the plan's writable roots: what an earlier plan was let write
 /// stays out of reach of a later one that was not. The plan's protected
-/// metadata folders keep no write right for any AppContainer
-/// ([`withhold_package_writes`]); an AppContainer's access check honours
-/// only the entries that allow it, so a denying entry would not keep them.
+/// folders keep no write right for any AppContainer
+/// ([`withhold_package_writes`]).
 pub fn prepare_appcontainer_security(
     plan: &WindowsSandboxPlan,
 ) -> Result<AppContainerSecurity, WindowsSandboxError> {
@@ -436,8 +435,11 @@ fn make_denied_root(denied: &Path) -> Result<(), WindowsSandboxError> {
 fn hold_denied_roots(
     plan: &WindowsSandboxPlan,
 ) -> Result<Vec<orca_platform::fs::VerifiedPath>, WindowsSandboxError> {
+    // Only `.git`, `.agents` and `.codex`: a file a permission profile
+    // denies stays one the person can save by replacing it.
     plan.denied_roots
         .iter()
+        .filter(|denied| is_protected_metadata_root(denied))
         .map(|denied| {
             // An open takes part in the sharing check only with data access.
             PathPolicy::windows_sandbox()
@@ -689,11 +691,23 @@ fn ensure_acl_entry(
         free_local(security_descriptor);
         return Err(win32("SetEntriesInAclW", code));
     }
+    // An access list kept from inheriting (a protected folder's) stays so.
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    let protected =
+        unsafe { GetSecurityDescriptorControl(security_descriptor, &mut control, &mut revision) }
+            != 0
+            && control & SE_DACL_PROTECTED != 0;
+    let information = if protected {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION
+    };
     let code = unsafe {
         SetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            information,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             new_dacl,
