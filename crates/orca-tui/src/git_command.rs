@@ -502,6 +502,9 @@ fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
     for name in GIT_LOCAL_ENV {
         command.env_remove(name);
     }
+    // The content filters and hooks the repository names are not looked up
+    // where the session's commands could have put a program by that name.
+    orca_tools::process::narrow_search_path(&mut command, Some(&lookup_roots(workspace)));
     Ok(command)
 }
 
@@ -739,6 +742,27 @@ mod tests {
                 .get_envs()
                 .any(|(name, value)| name == "GIT_OPTIONAL_LOCKS"
                     && value.is_some_and(|value| value == "0"))
+        );
+    }
+
+    /// The programs a repository names, its content filters and hooks, are
+    /// looked up on a search path without the folders the TUI does not look
+    /// git up in.
+    #[test]
+    fn git_runs_with_a_search_path_of_its_own() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let command = read_command(workspace.path(), &["status"], None).expect("read command");
+
+        let path = command
+            .get_envs()
+            .find(|(name, _)| *name == "PATH")
+            .and_then(|(_, value)| value)
+            .expect("the search path is set");
+        let roots = lookup_roots(workspace.path());
+        assert!(
+            !std::env::split_paths(path)
+                .any(|folder| roots.iter().any(|root| folder.starts_with(root))),
+            "{path:?}"
         );
     }
 

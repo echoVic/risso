@@ -615,6 +615,7 @@ mod tests {
             git_dir: std::path::PathBuf::from("/repo/.git"),
             work_tree: std::path::PathBuf::from("/repo"),
             common_dir: std::path::PathBuf::from("/repo/.git"),
+            search_path: None,
         };
 
         let named = super::status_arguments(Path::new("/repo/sub"), None, Some(&gated));

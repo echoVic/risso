@@ -84,6 +84,11 @@ pub struct TrustedRepository {
     /// The git folder its linked worktrees share (`--git-common-dir`),
     /// resolved: where git keeps a worktree's own folder.
     pub common_dir: PathBuf,
+    /// The search path the programs the repository names, its content
+    /// filters and hooks, are looked up on: without the folders the
+    /// session's commands can write, or `None` where those commands run
+    /// without a sandbox.
+    pub search_path: Option<OsString>,
 }
 
 impl GitTrust {
@@ -140,6 +145,9 @@ impl GitTrust {
             git_dir: PathBuf::from(git_dir),
             work_tree: PathBuf::from(work_tree),
             common_dir: common_dir.clone(),
+            search_path: self.writable_roots.as_ref().map(|roots| {
+                orca_platform::shell::search_path_outside(path.unwrap_or_default(), roots)
+            }),
         };
         let Some(roots) = &self.writable_roots else {
             return Ok(repository);
@@ -158,6 +166,17 @@ impl GitTrust {
                 ));
             }
             accepted_path_is_kept(&git_dir, &resolved(&repository.work_tree), &roots)?;
+        }
+        // The git folder it shares with its linked worktrees, where git reads
+        // hooks from and, when there is one, configuration: it must be the
+        // repository's own git folder, checked above, or one the commands
+        // cannot change, also with no configuration file in it.
+        if common_dir != git_dir && inside_any(&common_dir, &roots) {
+            return Err(format!(
+                "refusing to run git outside the sandbox: the repository at {} shares the git folder {}, which this session's commands can change",
+                repository.git_dir.display(),
+                common_dir.display()
+            ));
         }
         let git_dirs: Vec<PathBuf> = vec![git_dir.clone(), common_dir];
         let check = |written: &Path| -> Result<PathBuf, String> {
@@ -247,6 +266,9 @@ impl TrustedRepository {
             .arg(prefixed("--git-dir=", &self.git_dir))
             .arg(prefixed("--work-tree=", &self.work_tree))
             .args(args);
+        if let Some(path) = &self.search_path {
+            command.env("PATH", path);
+        }
         command
     }
 
@@ -1253,6 +1275,61 @@ mod tests {
         );
     }
 
+    /// A repository whose git folder shares another one (`commondir`) in a
+    /// folder the session's commands can write is refused, also when that
+    /// folder holds no configuration file: git reads hooks from it.
+    #[test]
+    fn a_shared_git_folder_the_commands_can_write_is_refused() {
+        let (fixture, repo) = repository();
+        let writable = fixture.path().join("writable");
+        std::fs::create_dir(&writable).unwrap();
+        let shared = writable.join("shared.git");
+        git(
+            &writable,
+            &["init", "-q", "--bare", shared.to_str().unwrap()],
+        );
+        std::fs::remove_file(shared.join("config")).unwrap();
+        let git_dir = own_git_dir(&repo).unwrap();
+        std::fs::write(git_dir.join("commondir"), shared.to_str().unwrap()).unwrap();
+        let trust = confined(Some(git_dir), &[&repo, &writable]);
+
+        let error = assert_refused(trust.repository(&repo));
+
+        assert!(error.contains("shares the git folder"), "{error}");
+    }
+
+    /// The programs a repository names, its content filters and hooks, are
+    /// looked up outside the folders the session's commands can write; where
+    /// those commands run without a sandbox the search path is left alone.
+    #[test]
+    fn a_repository_s_programs_are_looked_up_outside_the_writable_folders() {
+        let (fixture, repo) = repository();
+        let planted = fixture.path().join("planted-bin");
+        std::fs::create_dir(&planted).unwrap();
+        let system = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(planted.clone()).chain(std::env::split_paths(&system)),
+        )
+        .unwrap();
+        let trust = confined(own_git_dir(&repo), &[&repo, &planted]);
+
+        let found = trust.repository_on(&repo, Some(&path)).unwrap();
+
+        let narrowed = found
+            .search_path
+            .clone()
+            .expect("the search path is narrowed");
+        assert!(!std::env::split_paths(&narrowed).any(|folder| folder == planted));
+        assert!(
+            found
+                .command(&["status"])
+                .get_envs()
+                .any(|(name, value)| name == "PATH" && value == Some(narrowed.as_os_str()))
+        );
+        let unconfined = GitTrust::default().repository(&repo).unwrap();
+        assert!(unconfined.search_path.is_none());
+    }
+
     /// A configuration file in the repository's git folder that has another
     /// name, a hard link, can be changed through that name wherever it is,
     /// so the repository is refused.
@@ -1351,6 +1428,7 @@ mod tests {
             git_dir: PathBuf::from("/repo/.git"),
             work_tree: PathBuf::from("/repo"),
             common_dir: PathBuf::from("/repo/.git"),
+            search_path: None,
         };
 
         let command = repository.command(&["status", "--short"]);

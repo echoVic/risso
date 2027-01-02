@@ -966,6 +966,7 @@ mod tests {
             git_dir: PathBuf::from("/repo/.git"),
             work_tree: PathBuf::from("/repo"),
             common_dir: PathBuf::from("/repo/.git"),
+            search_path: None,
         };
 
         let command = repository.command(&add_worktree_args("/repo/.risso/worktrees/w"));
