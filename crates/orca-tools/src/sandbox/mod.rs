@@ -910,7 +910,17 @@ mod platform {
         if let Some(refusal) = outside_pinned_root(&request.policy.cwd, context.pinned_root) {
             return refusal;
         }
-        crate::sandbox::linux::sandbox_command(request)
+        let command = crate::sandbox::linux::sandbox_command(request);
+        // Once more after the policy walk, the slow part, just before the
+        // launch: what bubblewrap resolves next is what was checked last.
+        let cwd = context
+            .cwd
+            .canonicalize()
+            .unwrap_or_else(|_| context.cwd.to_path_buf());
+        if let Some(refusal) = outside_pinned_root(&cwd, context.pinned_root) {
+            return refusal;
+        }
+        command
     }
 
     #[cfg(target_os = "linux")]
@@ -946,7 +956,16 @@ mod platform {
                 .cloned()
                 .collect::<Vec<_>>(),
         );
-        let mut writable_roots = vec![cwd.clone()];
+        // A command in a subfolder of the workspace writes the workspace:
+        // binding the accepted root rather than the subfolder means a
+        // subfolder swapped for a link after the check cannot redirect the
+        // writable bind; the workspace root cannot be swapped unless its
+        // parent is writable.
+        let write_root = match context.pinned_root {
+            Some(pinned) if cwd.starts_with(pinned) => pinned.to_path_buf(),
+            _ => cwd.clone(),
+        };
+        let mut writable_roots = vec![write_root];
         for root in &additional_roots {
             if !writable_roots.contains(root) {
                 writable_roots.push(root.clone());
@@ -1238,6 +1257,71 @@ mod platform {
                 ]
             );
             assert_eq!(command.get_current_dir(), Some(cwd.as_path()));
+        }
+
+        #[test]
+        fn a_subfolder_command_writes_through_the_accepted_root_not_the_subfolder() {
+            let fixture = tempfile::tempdir().unwrap();
+            let workspace = fixture.path().canonicalize().unwrap();
+            std::fs::create_dir(workspace.join("sub")).unwrap();
+            let sub = workspace.join("sub");
+            let context = WorkspaceWriteSandboxCommandContext {
+                pinned_root: Some(&workspace),
+                command: "true",
+                cwd: &sub,
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: &[],
+                network_access: false,
+                exclude_tmpdir_env_var: true,
+                exclude_slash_tmp: true,
+                allowed_unix_socket_roots: &[],
+            };
+
+            let request = workspace_write_request(&context);
+
+            assert_eq!(request.policy.writable_roots, vec![workspace.clone()]);
+            assert_eq!(request.policy.cwd, sub);
+            let unpinned = workspace_write_request(&WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
+                ..context
+            });
+            assert_eq!(unpinned.policy.writable_roots, vec![sub]);
+        }
+
+        #[test]
+        fn a_subfolder_swapped_for_a_link_after_the_check_gets_no_write_outside() {
+            let parent = crate::sandbox::sandbox_test_parent("bwrap-swapped-subfolder-");
+            let workspace = parent.path().join("workspace");
+            let outside = parent.path().join("outside");
+            std::fs::create_dir_all(workspace.join("sub")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let workspace = workspace.canonicalize().unwrap();
+            let outside = outside.canonicalize().unwrap();
+            let sub = workspace.join("sub");
+            let mut command = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                pinned_root: Some(&workspace),
+                command: "echo planted > planted.txt",
+                cwd: &sub,
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: &[],
+                network_access: false,
+                exclude_tmpdir_env_var: true,
+                exclude_slash_tmp: true,
+                allowed_unix_socket_roots: &[],
+            });
+            // The swap lands between the check and bubblewrap's own lookup.
+            std::fs::remove_dir(&sub).unwrap();
+            std::os::unix::fs::symlink(&outside, &sub).unwrap();
+
+            let _ = command.output();
+
+            assert!(!outside.join("planted.txt").exists());
         }
 
         #[test]
