@@ -200,7 +200,9 @@ impl HookRunner {
                     command.env(name, value);
                 }
             }
-            orca_platform::process::remove_launch_marker_env(&mut command);
+            // A hook runs what the person configured, often the
+            // repository's own scripts: it gets none of Risso's credentials.
+            orca_platform::process::remove_credential_env(&mut command);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             orca_tools::process::prepare_non_interactive_command(&mut command);
             let broker = ExecutionBroker::with_backend(
@@ -491,6 +493,64 @@ mod tests {
             .run(HookEvent::SessionStart, context())
             .unwrap();
         assert!(search_path().contains(&guarded), "{:?}", search_path());
+    }
+
+    /// A hook does not inherit Risso's provider keys, set or not in the
+    /// environment Risso started with.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_gets_none_of_the_provider_keys() {
+        const CHILD: &str = "RISSO_TEST_HOOK_KEYS_OUT";
+        if let Some(out) = std::env::var_os(CHILD) {
+            let cwd = std::env::temp_dir();
+            HookRunner::new(vec![HookConfig {
+                event: HookEvent::SessionStart,
+                command: format!(
+                    "printf '%s|%s|%s|%s' \"$RISSO_API_KEY\" \"$ORCA_API_KEY\" \"$DEEPSEEK_API_KEY\" \"$BRAVE_SEARCH_API_KEY\" > '{}'",
+                    std::path::Path::new(&out).display()
+                ),
+                tool: None,
+            }])
+            .run(
+                HookEvent::SessionStart,
+                HookContext {
+                    cwd: cwd.to_str().unwrap(),
+                    session_status: None,
+                    tool_request: None,
+                    tool_result: None,
+                    before_messages: None,
+                    after_messages: None,
+                    usage: None,
+                },
+            )
+            .unwrap();
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let out = fixture.path().join("keys.txt");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hooks::tests::a_hook_gets_none_of_the_provider_keys",
+                "--test-threads",
+                "1",
+            ])
+            .env(CHILD, &out)
+            .env("RISSO_API_KEY", "test-risso-key")
+            .env("ORCA_API_KEY", "test-orca-key")
+            .env("DEEPSEEK_API_KEY", "test-deepseek-key")
+            .env("BRAVE_SEARCH_API_KEY", "test-brave-key")
+            .env_remove("ORCA_HOME")
+            .env_remove("RISSO_HOME")
+            .output()
+            .unwrap();
+
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "|||");
     }
 
     #[test]

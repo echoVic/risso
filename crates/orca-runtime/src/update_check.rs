@@ -262,10 +262,19 @@ pub fn run_update(action: &UpdateAction) -> UpdateRunOutcome {
 const WINDOWS_UPDATER_PROCESS_GROUP: orca_platform::process::WindowsProcessGroup =
     orca_platform::process::WindowsProcessGroup::New;
 
-fn run_update_command(update_command: UpdateCommand) -> UpdateRunOutcome {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+/// The installer's process: it needs none of Risso's credentials.
+fn update_process(update_command: &UpdateCommand) -> Command {
     let mut command = Command::new(update_command.program);
     command.args(&update_command.args);
+    for name in orca_platform::process::CREDENTIAL_ENV_VARS {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn run_update_command(update_command: UpdateCommand) -> UpdateRunOutcome {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let command = update_process(&update_command);
     // The Windows installer waits for this process to exit before replacing
     // the installed executable. It has its own lifetime after reporting start.
     #[cfg(windows)]
@@ -477,6 +486,25 @@ fn update_cache_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The installer does not inherit Risso's provider keys.
+    #[test]
+    fn the_installer_gets_none_of_the_provider_keys() {
+        let command = update_process(&UpdateCommand {
+            program: "npm",
+            args: vec!["install".to_string()],
+            display: "npm install".to_string(),
+        });
+        let removed = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        for name in orca_platform::process::CREDENTIAL_ENV_VARS {
+            assert!(removed.iter().any(|removed| removed == name), "{name}");
+        }
+    }
 
     #[test]
     fn preflight_prompts_when_update_is_available() {
