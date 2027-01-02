@@ -558,7 +558,9 @@ New worktrees are created from `HEAD` under `<root>/.risso/worktrees/<name>` (wi
 
 On the **Branches** tab, choose a branch to run a clean `git switch`, or select `New branch` to create and switch with `git switch -c`. Branch switching is refused while a turn is running, another client is attached, the target branch is checked out in another worktree, or uncommitted changes conflict with the switch.
 
-The terminal UI runs its own git commands, such as those of Work location and Review, outside the sandbox. It runs the first `git` on `PATH` in a folder outside the workspace and the temporary folders, never one inside them.
+The terminal UI runs its own git commands, such as those of Work location and Review, outside the sandbox. It runs the first `git` on `PATH` in a folder outside the workspace, the temporary folders and every folder the session's commands were given to write, never one inside them. Its git writes start no file system monitor, and Review reads a submodule by its commit without looking into its work tree.
+
+Where commands run in the sandbox (by default in `suggest` and `auto-edit`), Work location and Review run git only for a repository the session's commands could not have made or changed: not in a folder you have not trusted, not for a repository made in the workspace after the session started, or any other one in a folder those commands can write, and not for one whose `.git` the permission profile in use opens for writing or a `request_permissions` approval opened while Risso runs. For such a repository they say why instead; trust the folder, or start Risso again once the repository is yours. In a session attached to a daemon they run git only where the session's commands run without a sandbox (by default in `full-auto`).
 
 ## Quitting
 
