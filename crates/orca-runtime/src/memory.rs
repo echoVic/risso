@@ -2707,8 +2707,10 @@ mod tests {
     fn project_identity_shares_memory_across_clones_of_the_same_origin() {
         let first = TempDir::new().unwrap();
         let second = TempDir::new().unwrap();
-        fs::create_dir_all(first.path().join(".git")).unwrap();
-        fs::create_dir_all(second.path().join(".git")).unwrap();
+        for clone in [&first, &second] {
+            fs::create_dir_all(clone.path().join(".git")).unwrap();
+            fs::write(clone.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
         fs::write(
             first.path().join(".git/config"),
             "[remote \"origin\"]\n\turl = git@github.com:echoVic/orca-agent.git\n",
@@ -2730,6 +2732,7 @@ mod tests {
     fn project_identity_never_persists_origin_credentials_or_query_secrets() {
         let repository = TempDir::new().unwrap();
         fs::create_dir(repository.path().join(".git")).unwrap();
+        fs::write(repository.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(
             repository.path().join(".git/config"),
             "[remote \"origin\"]\n\turl = https://deploy:private@github.com/example/project.git?access_token=secret#main\n",
@@ -2761,6 +2764,8 @@ mod tests {
         let common_git = repo.path().join(".git");
         let worktree_git = common_git.join("worktrees/feature");
         fs::create_dir_all(&worktree_git).unwrap();
+        fs::write(common_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(worktree_git.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
         fs::write(
             common_git.join("config"),
             "[remote \"origin\"]\n\turl = https://github.com/echoVic/orca-agent.git\n",
@@ -2783,6 +2788,7 @@ mod tests {
     fn project_identity_skips_non_key_lines_in_the_origin_section() {
         let repository = TempDir::new().unwrap();
         fs::create_dir(repository.path().join(".git")).unwrap();
+        fs::write(repository.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(
             repository.path().join(".git/config"),
             "[remote \"origin\"]\n\t# keep this comment\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\turl = git@github.com:example/project.git\n",
