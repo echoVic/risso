@@ -46,6 +46,8 @@ pub struct SandboxedChild {
     stdin: Option<std::fs::File>,
     stdout: Option<std::fs::File>,
     stderr: Option<std::fs::File>,
+    /// The plan's protected folders, held in place while this is kept.
+    _held: Vec<orca_platform::fs::VerifiedPath>,
 }
 
 pub type SandboxStdio = (std::fs::File, Box<dyn Read + Send>, Box<dyn Read + Send>);
@@ -54,6 +56,8 @@ pub struct SandboxedPty {
     process: SandboxedProcess,
     input: Option<SandboxedPtyInput>,
     output: Option<std::fs::File>,
+    /// The plan's protected folders, held in place while this is kept.
+    _held: Vec<orca_platform::fs::VerifiedPath>,
 }
 
 pub struct SandboxedPtyInput {
@@ -75,7 +79,8 @@ impl SandboxedChild {
         request: SandboxSpawnRequest<'_>,
         detached: bool,
     ) -> Result<Self, WindowsSandboxError> {
-        let (restricted, appcontainer) = prepare_spawn_security(&request)?;
+        let (mut restricted, mut appcontainer) = prepare_spawn_security(&request)?;
+        let held = take_held(&mut restricted, &mut appcontainer);
         let job = if detached {
             ProcessJob::create_unassigned_detached(None)?
         } else {
@@ -125,6 +130,7 @@ impl SandboxedChild {
             stdin: Some(pipes.parent_stdin),
             stdout: Some(pipes.parent_stdout),
             stderr: Some(pipes.parent_stderr),
+            _held: held,
         })
     }
 
@@ -188,7 +194,8 @@ impl SandboxedPty {
         rows: Option<u16>,
         detached: bool,
     ) -> Result<Self, WindowsSandboxError> {
-        let (restricted, appcontainer) = prepare_spawn_security(&request)?;
+        let (mut restricted, mut appcontainer) = prepare_spawn_security(&request)?;
+        let held = take_held(&mut restricted, &mut appcontainer);
         let pty = PtyPipeSet::new(cols, rows)?;
         let job = if detached {
             ProcessJob::create_unassigned_detached(None)?
@@ -230,6 +237,7 @@ impl SandboxedPty {
             process,
             input: Some(input),
             output: Some(output),
+            _held: held,
         })
     }
 
@@ -373,6 +381,25 @@ impl Drop for SandboxedChild {
             let _ = self.kill();
         }
     }
+}
+
+/// The protected folders the security of a spawn holds, for the child to
+/// keep.
+fn take_held(
+    restricted: &mut Option<PreparedSecurity>,
+    appcontainer: &mut Option<AppContainerSecurity>,
+) -> Vec<orca_platform::fs::VerifiedPath> {
+    let mut held = restricted
+        .as_mut()
+        .map(PreparedSecurity::take_held)
+        .unwrap_or_default();
+    held.extend(
+        appcontainer
+            .as_mut()
+            .map(AppContainerSecurity::take_held)
+            .unwrap_or_default(),
+    );
+    held
 }
 
 fn prepare_spawn_security(
@@ -1869,6 +1896,282 @@ mod tests {
             "expected moved-file.txt to stay"
         );
         assert!(!workspace.join("moved.txt").exists());
+    }
+
+    #[test]
+    fn appcontainer_workspace_write_cannot_write_another_plans_workspace() {
+        another_plans_workspace_stays_unwritten(SandboxFilesystemMode::WorkspaceWrite);
+    }
+
+    #[test]
+    fn appcontainer_strict_read_cannot_write_another_plans_workspace() {
+        another_plans_workspace_stays_unwritten(SandboxFilesystemMode::ReadOnly {
+            allow_global_read: false,
+        });
+    }
+
+    /// An AppContainer command under one plan writes its workspace; one
+    /// under a second plan, for another workspace, then writes nothing in
+    /// it.
+    fn another_plans_workspace_stays_unwritten(second_mode: SandboxFilesystemMode) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).expect("first workspace");
+        std::fs::create_dir(&second).expect("second workspace");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let first_plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &first, false);
+        let (status, output, error) =
+            run_cmd(&first_plan, &capabilities, &first, "echo one> one.txt", &[]);
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        assert!(first.join("one.txt").is_file());
+
+        let second_plan = cmd_plan(second_mode, &second, false);
+        let target = first.join("two.txt");
+        let (status, output, error) = run_cmd(
+            &second_plan,
+            &capabilities,
+            &second,
+            r#"echo two> "%RISSO_TEST_TARGET%""#,
+            &[("RISSO_TEST_TARGET", &target)],
+        );
+
+        assert!(
+            !target.exists(),
+            "expected a refusal: status={status:?}, stdout={output:?}, stderr={error:?}"
+        );
+        assert!(!status.success(), "stdout={output:?}, stderr={error:?}");
+    }
+
+    /// A folder one plan let an AppContainer command write is not writable
+    /// under a later plan for the same workspace that does not give it.
+    #[test]
+    fn appcontainer_plan_without_a_granted_folder_cannot_write_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let granted = temp.path().join("granted");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::create_dir(&granted).expect("granted folder");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let granting = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: workspace.clone(),
+            readable_roots: Vec::new(),
+            writable_roots: vec![granted.clone()],
+            denied_roots: Vec::new(),
+            network_access: false,
+        })
+        .expect("sandbox plan");
+        let first = granted.join("one.txt");
+        let (status, output, error) = run_cmd(
+            &granting,
+            &capabilities,
+            &workspace,
+            r#"echo one> "%RISSO_TEST_TARGET%""#,
+            &[("RISSO_TEST_TARGET", &first)],
+        );
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        assert!(first.is_file());
+
+        let plain = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, false);
+        let second = granted.join("two.txt");
+        let (status, output, error) = run_cmd(
+            &plain,
+            &capabilities,
+            &workspace,
+            r#"echo two> "%RISSO_TEST_TARGET%""#,
+            &[("RISSO_TEST_TARGET", &second)],
+        );
+
+        assert!(
+            !second.exists(),
+            "expected a refusal: status={status:?}, stdout={output:?}, stderr={error:?}"
+        );
+    }
+
+    #[test]
+    fn appcontainer_command_cannot_hard_link_a_protected_metadata_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".git")).expect(".git");
+        let config = workspace.join(".git").join("config");
+        std::fs::write(&config, "[core]\n").expect("config");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, false);
+
+        let (status, output, error) = run_cmd(
+            &plan,
+            &capabilities,
+            &workspace,
+            r"mklink /H linked-config .git\config",
+            &[],
+        );
+        run_cmd(
+            &plan,
+            &capabilities,
+            &workspace,
+            "echo [alias]>> linked-config",
+            &[],
+        );
+        let links = orca_platform::fs::file_links(&std::fs::File::open(&config).expect("config"))
+            .expect("link count")
+            .count;
+
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("config"),
+            "[core]\n",
+            "expected the metadata file to keep its text"
+        );
+        assert_eq!(
+            links, 1,
+            "expected the link to be refused: stdout={output:?}, stderr={error:?}"
+        );
+        assert!(!status.success(), "stdout={output:?}, stderr={error:?}");
+    }
+
+    #[test]
+    fn appcontainer_command_cannot_change_existing_metadata_folders() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        for name in [".git", ".agents", ".codex"] {
+            std::fs::create_dir_all(workspace.join(name)).expect("metadata folder");
+        }
+        std::fs::write(workspace.join(".git").join("config"), "[core]\n").expect("config");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, false);
+
+        for script in [
+            r"mkdir .agents\skills",
+            r"echo x> .codex\config.toml",
+            r"echo x> .git\HEAD",
+            r"echo [alias]>> .git\config",
+            r"mkdir .git\hooks",
+            r"ren .git moved-git",
+            r"ren .agents moved-agents",
+            r"rmdir .codex",
+        ] {
+            let (status, output, error) = run_cmd(&plan, &capabilities, &workspace, script, &[]);
+            eprintln!("{script}: status={status:?}, stdout={output:?}, stderr={error:?}");
+        }
+
+        for kept in [".git", ".agents", ".codex"] {
+            assert!(workspace.join(kept).is_dir(), "expected {kept} to stay");
+        }
+        for absent in [
+            r".agents\skills",
+            r".codex\config.toml",
+            r".git\HEAD",
+            r".git\hooks",
+            "moved-git",
+            "moved-agents",
+        ] {
+            assert!(
+                !workspace.join(absent).exists(),
+                "expected a refusal for {absent}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(".git").join("config")).expect("config"),
+            "[core]\n"
+        );
+    }
+
+    /// A command with the restricted token cannot move or remove the
+    /// workspace's `.git`, `.agents` and `.codex` while it runs.
+    #[test]
+    fn restricted_command_cannot_move_or_remove_metadata_folders() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        for name in [".git", ".agents", ".codex"] {
+            std::fs::create_dir_all(workspace.join(name)).expect("metadata folder");
+        }
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, true);
+
+        for script in [
+            r"ren .git moved-git",
+            r"ren .agents moved-agents",
+            r"move .codex moved-codex",
+            r"rmdir .codex",
+        ] {
+            let (status, output, error) = run_cmd(&plan, &capabilities, &workspace, script, &[]);
+            eprintln!("{script}: status={status:?}, stdout={output:?}, stderr={error:?}");
+        }
+
+        for kept in [".git", ".agents", ".codex"] {
+            assert!(workspace.join(kept).is_dir(), "expected {kept} to stay");
+        }
+        for absent in ["moved-git", "moved-agents", "moved-codex"] {
+            assert!(
+                !workspace.join(absent).exists(),
+                "expected a refusal for {absent}"
+            );
+        }
+    }
+
+    /// The `.git`, `.agents` and `.codex` an AppContainer plan makes where
+    /// the workspace had none stay empty whatever its command does.
+    #[test]
+    fn appcontainer_workspace_write_keeps_made_metadata_folders_unwritten() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, false);
+
+        for script in [
+            r"mkdir .agents\skills",
+            r"echo x> .codex\config.toml",
+            r"echo x> .git\HEAD",
+            r"mkdir .git\hooks",
+            r"ren .git moved-git",
+        ] {
+            let (status, output, error) = run_cmd(&plan, &capabilities, &workspace, script, &[]);
+            eprintln!("{script}: status={status:?}, stdout={output:?}, stderr={error:?}");
+        }
+
+        for made in [".git", ".agents", ".codex"] {
+            assert!(workspace.join(made).is_dir(), "expected {made} to be made");
+        }
+        for absent in [
+            r".agents\skills",
+            r".codex\config.toml",
+            r".git\HEAD",
+            r".git\hooks",
+            "moved-git",
+        ] {
+            assert!(
+                !workspace.join(absent).exists(),
+                "expected a refusal for {absent}"
+            );
+        }
+    }
+
+    /// An AppContainer command still reads the metadata folders it cannot
+    /// change, and the person still changes them afterwards.
+    #[test]
+    fn appcontainer_command_reads_metadata_the_person_still_changes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".git")).expect(".git");
+        std::fs::create_dir_all(workspace.join(".agents")).expect(".agents");
+        let config = workspace.join(".git").join("config");
+        std::fs::write(&config, "[core]\n").expect("config");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let plan = cmd_plan(SandboxFilesystemMode::WorkspaceWrite, &workspace, false);
+
+        let (status, output, error) =
+            run_cmd(&plan, &capabilities, &workspace, r"type .git\config", &[]);
+
+        assert!(status.success(), "stdout={output:?}, stderr={error:?}");
+        assert!(output.contains("[core]"), "stdout={output:?}");
+        std::fs::write(&config, "[core]\n[user]\n").expect("the person writes .git");
+        std::fs::create_dir(workspace.join(".git").join("hooks"))
+            .expect("the person adds a folder");
+        std::fs::rename(workspace.join(".agents"), workspace.join("agents-moved"))
+            .expect("the person moves .agents");
+        std::fs::rename(workspace.join("agents-moved"), workspace.join(".agents"))
+            .expect("the person moves it back");
     }
 
     fn cmd_plan(

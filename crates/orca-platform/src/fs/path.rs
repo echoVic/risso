@@ -275,6 +275,18 @@ impl PathPolicy {
         windows::open_no_follow(path, self, access_mode, share_mode, false)
     }
 
+    /// [`Self::open_no_follow_with_access`], holding the opened path in
+    /// place for as long as the handle is open by excluding delete sharing:
+    /// nothing renames or removes it meanwhile.
+    #[cfg(windows)]
+    pub fn open_no_follow_held(
+        self,
+        path: &Path,
+        access_mode: u32,
+    ) -> Result<VerifiedPath, PlatformError> {
+        self.open_no_follow_pinned(path, access_mode)
+    }
+
     /// Holds the opened path in place by excluding delete sharing.
     #[cfg(windows)]
     pub(crate) fn open_no_follow_pinned(
