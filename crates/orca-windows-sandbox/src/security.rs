@@ -30,9 +30,11 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
+};
 
 use crate::{CapabilityStore, SandboxFilesystemMode, WindowsSandboxError, WindowsSandboxPlan};
 
@@ -257,11 +259,13 @@ fn appcontainer_sid() -> Result<LocalSid, WindowsSandboxError> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Other processes make the profile too: Windows fails their calls in
+    // odd ways while one is making it, so one makes it at a time.
+    let _across_processes = ProfileMutex::acquire()?;
 
     const ERROR_ALREADY_EXISTS_HRESULT: i32 = 0x8007_00b7_u32 as i32;
-    // Another process making the profile at the same moment can make the
-    // call fail for a while with ERROR_BAD_ENVIRONMENT.
-    const ERROR_BAD_ENVIRONMENT_HRESULT: i32 = 0x8007_000a_u32 as i32;
+    // A profile another process made just before can still fail the call
+    // for a moment (ERROR_BAD_ENVIRONMENT, E_UNEXPECTED).
     const ATTEMPTS: u32 = 20;
     let name = wide(PROFILE_NAME);
     let mut sid = std::ptr::null_mut();
@@ -278,7 +282,7 @@ fn appcontainer_sid() -> Result<LocalSid, WindowsSandboxError> {
                 &mut sid,
             )
         };
-        if created != ERROR_BAD_ENVIRONMENT_HRESULT || attempt == ATTEMPTS {
+        if created >= 0 || created == ERROR_ALREADY_EXISTS_HRESULT || attempt == ATTEMPTS {
             break created;
         }
         if !sid.is_null() {
@@ -310,6 +314,39 @@ fn appcontainer_sid() -> Result<LocalSid, WindowsSandboxError> {
         Err(WindowsSandboxError::Io(io::Error::other(format!(
             "DeriveAppContainerSidFromAppContainerName failed with HRESULT {derived:#x}"
         ))))
+    }
+}
+
+/// A mutex named for the AppContainer profile, held by one process at a
+/// time while it makes or looks up the profile.
+struct ProfileMutex {
+    handle: OwnedHandle,
+}
+
+impl ProfileMutex {
+    fn acquire() -> Result<Self, WindowsSandboxError> {
+        const WAIT_ABANDONED: u32 = 0x80;
+        const WAIT_OBJECT_0: u32 = 0;
+        let name = wide(&format!("Local\\{PROFILE_NAME}.profile"));
+        let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if raw.is_null() {
+            return Err(win32("CreateMutexW", unsafe { GetLastError() }));
+        }
+        let handle = OwnedHandle::new(raw);
+        // A process that ended while holding it leaves it abandoned, which
+        // hands it over too.
+        match unsafe { WaitForSingleObject(handle.raw(), 30_000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { handle }),
+            _ => Err(WindowsSandboxError::InvalidState(
+                "another process kept making the Windows sandbox profile".to_string(),
+            )),
+        }
+    }
+}
+
+impl Drop for ProfileMutex {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.handle.raw()) };
     }
 }
 
@@ -402,8 +439,9 @@ fn hold_denied_roots(
     plan.denied_roots
         .iter()
         .map(|denied| {
+            // An open takes part in the sharing check only with data access.
             PathPolicy::windows_sandbox()
-                .open_no_follow_held(denied, FILE_READ_ATTRIBUTES)
+                .open_no_follow_held(denied, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
                 .map_err(WindowsSandboxError::from)
         })
         .collect()

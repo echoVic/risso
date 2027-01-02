@@ -18,6 +18,7 @@ use windows_sys::Win32::Security::{SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
 use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::SystemServices::SE_GROUP_ENABLED;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
@@ -713,7 +714,8 @@ impl SecurityCapabilities {
             .into_iter()
             .map(|sid| SID_AND_ATTRIBUTES {
                 Sid: sid,
-                Attributes: 0,
+                // A capability counts in access checks only when enabled.
+                Attributes: SE_GROUP_ENABLED as u32,
             })
             .collect();
         let attributes = SECURITY_CAPABILITIES {
