@@ -260,6 +260,17 @@ fn run_tui_inner(
     };
     state.project_path = display_project.display().to_string();
     state.workspace_path = workspace_root.display().to_string();
+    // The workspace as the session accepts it, before anything the session
+    // runs can change it; and the folders its sandboxed commands can write,
+    // where no git the TUI runs is looked up.
+    state.accepted_git_dir = crate::git_gate::accepted_git_dir(&workspace_root);
+    if remote.is_none()
+        && let Some(roots) =
+            crate::surface_actions::TuiHostActions::git_trust(&config, &workspace_root)
+                .writable_roots
+    {
+        crate::git_command::note_guard_roots(&roots);
+    }
     workspace_status::read_on_worker(workspace_root.clone(), event_tx.clone());
     // `cli::run_attached` is the one caller that passes a daemon to attach to.
     state.attached_session = remote.is_some();
@@ -286,6 +297,9 @@ fn run_tui_inner(
     };
 
     let shared_config = Arc::new(Mutex::new(config.clone()));
+    if remote.is_none() {
+        state.git_trust_config = Some(Arc::clone(&shared_config));
+    }
     let agent_config = Arc::clone(&shared_config);
     // Session selectors are resolved by RuntimeHost. Keeping this lane empty
     // prevents the TUI from becoming the history owner before the runtime

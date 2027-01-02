@@ -525,7 +525,8 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
     let hooks = HookRunner::new_with_capabilities(
         config.hooks.clone(),
         CapabilitySet::for_approval_mode(config.approval_mode),
-    );
+    )
+    .with_host_program_guard(crate::server::host_program_guard_roots(&config, &cwd));
     let mcp_registry =
         orca_mcp::initialize_registry(&config.mcp_servers, config.mcp_credentials_path.clone());
     mcp_registry.wait_for_startup(&|| false);

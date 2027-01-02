@@ -252,6 +252,53 @@ pub struct RuntimeShellSessionManager {
     sessions: HashMap<String, ShellSession>,
 }
 
+/// What a one-shot `.git` grant must leave as it found it. The Linux sandbox
+/// can keep only existing paths read-only, so the protected names that were
+/// missing at launch are checked once the command has ended (its processes
+/// end with bubblewrap's pid namespace) and removed if the command made them.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct GitGrantLeftovers {
+    absent: Vec<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl GitGrantLeftovers {
+    fn at_launch(protected: &[PathBuf]) -> Option<Self> {
+        let absent: Vec<PathBuf> = protected
+            .iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_err())
+            .cloned()
+            .collect();
+        (!absent.is_empty()).then_some(Self { absent })
+    }
+
+    /// Removes what the command made, and says so.
+    fn remove_created(self) -> Option<String> {
+        let mut removed = Vec::new();
+        for path in self.absent {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let result = if metadata.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            removed.push(match result {
+                Ok(()) => path.display().to_string(),
+                Err(error) => format!("{} (could not remove it: {error})", path.display()),
+            });
+        }
+        (!removed.is_empty()).then(|| {
+            format!(
+                "risso: removed {}, which this command created; an approved git write leaves .git's config and hooks, and where git reads them from, as they were",
+                removed.join(", ")
+            )
+        })
+    }
+}
+
 struct ShellSession {
     tasks: TaskRegistry,
     task_id: String,
@@ -259,6 +306,11 @@ struct ShellSession {
     description: String,
     child: ShellChild,
     exited_at: Option<Instant>,
+    /// What a one-shot `.git` grant must leave as it found it.
+    #[cfg(target_os = "linux")]
+    git_grant_leftovers: Option<GitGrantLeftovers>,
+    /// What Risso adds to the command's output once it has ended.
+    exit_note: Option<String>,
     process_job: ProcessJob,
     stdin: ShellInput,
     output_store: TaskOutputStore,
@@ -540,6 +592,7 @@ impl RuntimeShellSessionManager {
                     id.clone(),
                     ShellSession {
                         exited_at: None,
+                        exit_note: None,
                         tasks,
                         task_id: task.id.clone(),
                         command: command.command.clone(),
@@ -567,6 +620,13 @@ impl RuntimeShellSessionManager {
                 });
             }
 
+            #[cfg(target_os = "linux")]
+            let git_grant_leftovers =
+                if matches!(command.sandbox, ShellSandboxMode::WorkspaceWrite { .. }) {
+                    GitGrantLeftovers::at_launch(&command.metadata_read_only_paths)
+                } else {
+                    None
+                };
             let mut process = match command.sandbox {
                 ShellSandboxMode::WorkspaceWrite {
                     network_access,
@@ -678,6 +738,9 @@ impl RuntimeShellSessionManager {
                 id.clone(),
                 ShellSession {
                     exited_at: None,
+                    #[cfg(target_os = "linux")]
+                    git_grant_leftovers,
+                    exit_note: None,
                     tasks,
                     task_id: task.id.clone(),
                     command: command.command.clone(),
@@ -1063,6 +1126,7 @@ impl RuntimeShellSessionManager {
         }
         session.terminate_child_tree();
         let status = session.child.wait()?;
+        session.note_exit();
         session.join_readers();
         let output = session.output(
             id,
@@ -1279,9 +1343,18 @@ fn spawn_windows_sandbox(
     }
     let mut writable_roots = command.additional_working_directories.clone();
     writable_roots.extend_from_slice(metadata_writable_directories);
+    // As on Linux, a command in a subfolder of the workspace Risso accepted
+    // writes through that workspace, whose `.git`, `.agents` and `.codex`
+    // are the ones kept, rather than getting its own in the subfolder.
+    let plan_root = command
+        .pinned_root
+        .as_ref()
+        .filter(|pinned| command.cwd.starts_with(pinned))
+        .cloned()
+        .unwrap_or_else(|| command.cwd.clone());
     let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
         mode,
-        cwd: command.cwd.clone(),
+        cwd: plan_root,
         readable_roots,
         writable_roots,
         denied_roots: command.denied_working_directories.clone(),
@@ -1435,19 +1508,21 @@ impl ShellSession {
     }
 
     fn finish_after_exit(&mut self) -> io::Result<ShellExitStatus> {
-        if cfg!(unix) && self.effective_terminal.is_pty() {
+        let status = if cfg!(unix) && self.effective_terminal.is_pty() {
             self.stdin.close();
             thread::sleep(Duration::from_millis(50));
             self.stop_and_join_readers();
             self.terminate_child_tree();
-            self.child.wait()
+            self.child.wait()?
         } else {
             let status = self.child.wait()?;
             orca_tools::process::global_process_interrupt_handle().clear(self.interrupt_pgid);
             self.drain_windows_terminal_output();
             self.stop_and_join_readers();
-            Ok(status)
-        }
+            status
+        };
+        self.note_exit();
+        Ok(status)
     }
 
     fn try_wait(&mut self) -> io::Result<Option<ShellExitStatus>> {
@@ -1458,8 +1533,17 @@ impl ShellSession {
         let status = self.poll_exit_status()?;
         if status.is_some() {
             self.exited_at.get_or_insert(observed_at);
+            self.note_exit();
         }
         Ok(status)
+    }
+
+    /// Runs once the command's processes have ended.
+    fn note_exit(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(leftovers) = self.git_grant_leftovers.take() {
+            self.exit_note = leftovers.remove_created();
+        }
     }
 
     fn poll_exit_status(&mut self) -> io::Result<Option<ShellExitStatus>> {
@@ -1499,11 +1583,20 @@ impl ShellSession {
             );
             error
         })?;
-        let (stdout, stderr) = shell_output_text_with_omitted_prefix(
+        let (stdout, mut stderr) = shell_output_text_with_omitted_prefix(
             output.stdout,
             output.stderr,
             output.omitted_prefix_bytes,
         );
+        if termination != ShellSessionTermination::Running
+            && let Some(note) = &self.exit_note
+        {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(note);
+            stderr.push('\n');
+        }
         Ok(ShellSessionOutput {
             id: id.to_string(),
             task_id: self.task_id.clone(),
@@ -2791,6 +2884,57 @@ mod tests {
         );
     }
 
+    /// Needs a Linux host where the workspace-write sandbox runs (bubblewrap).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_git_grant_leaves_no_new_read_only_name_behind() {
+        let temp = tempfile::tempdir().expect("workspace");
+        let workspace = temp.path().canonicalize().expect("canonical workspace");
+        std::fs::create_dir_all(workspace.join(".git/objects")).expect(".git");
+        std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        let git_dir = workspace.join(".git");
+        let mut sessions =
+            RuntimeShellSessionManager::new(TaskRegistry::new("git-grant-leftovers".to_string()));
+        let handle = sessions
+            .spawn_with_metadata_roots(
+                ShellSessionCommand {
+                    pinned_root: None,
+                    command: "printf ok > .git/probe; printf ../elsewhere > .git/commondir"
+                        .to_string(),
+                    argv: None,
+                    cwd: workspace.clone(),
+                    additional_readable_directories: Vec::new(),
+                    additional_working_directories: Vec::new(),
+                    denied_working_directories: Vec::new(),
+                    allowed_unix_socket_roots: Vec::new(),
+                    metadata_read_only_paths: vec![git_dir.join("commondir")],
+                    env: BTreeMap::new(),
+                    description: "granted git write".to_string(),
+                    terminal: ShellTerminalMode::Pipe,
+                    sandbox: ShellSandboxMode::WorkspaceWrite {
+                        network_access: false,
+                        exclude_tmpdir_env_var: false,
+                        exclude_slash_tmp: false,
+                    },
+                },
+                vec![git_dir.clone()],
+            )
+            .expect("spawn granted command");
+        let output = sessions
+            .wait(&handle.id, Duration::from_secs(30))
+            .expect("wait for granted command");
+
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("probe")).expect("the grant opened .git"),
+            "ok"
+        );
+        assert!(!git_dir.join("commondir").exists(), "{output:?}");
+        assert!(
+            output.stderr.contains("removed") && output.stderr.contains("commondir"),
+            "{output:?}"
+        );
+    }
+
     #[test]
     fn terminal_support_resolution_rejects_pty_without_support() {
         let error = resolve_terminal_support(ShellTerminalMode::pty(Some(120), Some(33)), false)
@@ -2936,5 +3080,47 @@ mod tests {
             libc::setsid();
         }
         thread::sleep(Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod git_grant_leftover_tests {
+    use super::GitGrantLeftovers;
+
+    #[test]
+    fn names_missing_at_launch_are_removed_once_the_command_made_them() {
+        let git = tempfile::tempdir().unwrap();
+        std::fs::write(git.path().join("config"), "[core]\n").unwrap();
+        let protected = [
+            git.path().join("config"),
+            git.path().join("commondir"),
+            git.path().join("modules"),
+            git.path().join("worktrees"),
+        ];
+        let leftovers = GitGrantLeftovers::at_launch(&protected).unwrap();
+        // What a granted command could leave behind.
+        std::fs::write(git.path().join("commondir"), "../elsewhere\n").unwrap();
+        std::fs::create_dir_all(git.path().join("modules/sub")).unwrap();
+        std::fs::write(git.path().join("config"), "[core]\nedited\n").unwrap();
+
+        let note = leftovers.remove_created().unwrap();
+
+        assert!(!git.path().join("commondir").exists());
+        assert!(!git.path().join("modules").exists());
+        // What existed at launch is the sandbox's to protect, not removed here.
+        assert!(git.path().join("config").exists());
+        assert!(
+            note.contains("commondir") && note.contains("modules"),
+            "{note}"
+        );
+        assert!(!note.contains("worktrees"), "{note}");
+    }
+
+    #[test]
+    fn nothing_is_noted_when_the_command_made_nothing() {
+        let git = tempfile::tempdir().unwrap();
+        let leftovers = GitGrantLeftovers::at_launch(&[git.path().join("commondir")]).unwrap();
+        assert_eq!(leftovers.remove_created(), None);
+        assert!(GitGrantLeftovers::at_launch(&[git.path().to_path_buf()]).is_none());
     }
 }

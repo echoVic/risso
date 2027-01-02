@@ -168,7 +168,7 @@ impl AgentCatalog {
                 // Match the existing project convention: nearest Git root, otherwise cwd.
                 let root = cwd
                     .ancestors()
-                    .find(|path| path.join(".git").exists())
+                    .find(|path| crate::project_dirs::has_git_marker(path))
                     .unwrap_or(&cwd);
                 if folder_trust::is_trusted_with_config_dir(&cwd, home)
                     && folder_trust::is_trusted_with_config_dir(root, home)
@@ -619,6 +619,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join(".git")).unwrap();
+        fs::write(project.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let nested = project.path().join("nested");
         fs::create_dir(&nested).unwrap();
         write_agent(

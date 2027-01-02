@@ -312,6 +312,13 @@ fn finish_in(
     };
     let dirty = crate::git_status_tool::worktree_has_changes(config, &path, &named)?;
     if !dirty {
+        #[cfg(test)]
+        tests::before_removal_check();
+        // Reading the status can take seconds, and a grant can come
+        // meanwhile: git removes the worktree only while none has.
+        crate::server::git_trust_for_cwd(config, &path)
+            .refuse_opened(repository)
+            .map_err(io::Error::other)?;
         remove_worktree(repository, &path)?;
     }
     Ok(WorktreeOutcome {
@@ -388,6 +395,19 @@ fn git_error(description: &str, output: &orca_tools::process::CommandOutput) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Runs in [`finish_in`] after the status is read, before the check
+        /// that comes right before the removal.
+        static BEFORE_REMOVAL_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_removal_check() {
+        if let Some(run) = BEFORE_REMOVAL_CHECK.with(|hook| hook.borrow_mut().take()) {
+            run();
+        }
+    }
 
     #[test]
     fn worktree_git_output_is_bounded_at_ingress() {
@@ -537,6 +557,9 @@ mod tests {
             .env(CHILD, "1")
             .env("GIT_DIR", clean.path().join(".git"))
             .env("GIT_WORK_TREE", clean.path())
+            // The child takes its own test home, as every test process does.
+            .env_remove("ORCA_HOME")
+            .env_remove("RISSO_HOME")
             .output()
             .unwrap();
 
@@ -677,6 +700,37 @@ mod tests {
                 entries: None,
             }),
             network: None,
+        });
+
+        let error = guard.finish().expect_err("refused");
+
+        assert!(
+            error
+                .to_string()
+                .contains("request_permissions approval opened"),
+            "{error}"
+        );
+        assert!(path.join("tracked.txt").exists(), "the worktree is kept");
+    }
+
+    /// A grant that opens the repository's git folder while the finished
+    /// worktree's status is read keeps the worktree too: the check runs
+    /// again right before git removes it.
+    #[test]
+    fn a_worktree_whose_repository_a_grant_opened_during_the_status_read_is_kept() {
+        let _home = crate::history::isolated_test_orca_home();
+        let repo = committed_repository();
+        let mut config = crate::runtime_tool_call::tests::test_config();
+        config.approval_mode = orca_core::approval_types::ApprovalMode::AutoEdit;
+        trust_on_windows(repo.path());
+        let guard = WorktreeGuard::create_with_trust(repo.path(), &GitTrust::default(), &config)
+            .expect("worktree");
+        let path = guard.path().to_path_buf();
+        let git_dir = repo.path().join(".git");
+        BEFORE_REMOVAL_CHECK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                crate::runtime_permission::note_metadata_opened(&git_dir);
+            }));
         });
 
         let error = guard.finish().expect_err("refused");
@@ -912,6 +966,7 @@ mod tests {
             git_dir: PathBuf::from("/repo/.git"),
             work_tree: PathBuf::from("/repo"),
             common_dir: PathBuf::from("/repo/.git"),
+            search_path: None,
         };
 
         let command = repository.command(&add_worktree_args("/repo/.risso/worktrees/w"));

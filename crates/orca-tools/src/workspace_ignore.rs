@@ -175,11 +175,15 @@ impl<'a> WorkspaceIgnores<'a> {
     }
 }
 
+/// Whether `directory` is a repository's top folder: its `.git` is a folder
+/// with something in it, or a file. An empty `.git` folder marks none, as
+/// for git ([`orca_core::project_dirs::is_empty_git_folder`]).
 fn repo_marker(directory: &Path) -> bool {
-    directory
-        .join(".git")
+    let dot_git = directory.join(".git");
+    dot_git
         .symlink_metadata()
         .is_ok_and(|meta| meta.is_dir() || meta.is_file())
+        && !orca_core::project_dirs::is_empty_git_folder(&dot_git)
 }
 
 impl DirectoryRules {
@@ -202,6 +206,7 @@ impl DirectoryRules {
     ) -> Self {
         let dot_git = directory.join(".git");
         let (git, common) = match dot_git.symlink_metadata() {
+            Ok(_) if orca_core::project_dirs::is_empty_git_folder(&dot_git) => (false, None),
             Ok(metadata) if metadata.is_dir() => {
                 let git = reads.optional(open_directory(root, &dot_git));
                 (git.is_some(), git.map(|handle| (dot_git, handle)))
@@ -460,7 +465,7 @@ mod tests {
         assert!(ignored(root, "skip.txt", None));
         assert!(ignored(root, "rg.txt", None));
 
-        fs::create_dir(root.join(".git")).unwrap();
+        crate::mark_repository(root);
         assert!(ignored(root, "git.txt", None));
     }
 
@@ -473,7 +478,7 @@ mod tests {
         fs::write(&global, "global.txt\n").unwrap();
 
         assert!(!ignored(&root, "global.txt", Some(&global)));
-        fs::create_dir(root.join(".git")).unwrap();
+        crate::mark_repository(&root);
         assert!(ignored(&root, "global.txt", Some(&global)));
     }
 }

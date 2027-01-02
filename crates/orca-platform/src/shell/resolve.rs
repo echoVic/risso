@@ -1,7 +1,5 @@
 use std::env;
-use std::ffi::OsStr;
-#[cfg(any(windows, test))]
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::PlatformError;
@@ -120,6 +118,69 @@ impl ShellResolver<fn(&str) -> Option<PathBuf>> {
             find_executable_in(candidate, Some(&workspace))
         })
     }
+
+    /// Like [`Self::for_current_host`], for a shell that runs outside the
+    /// sandbox while the session's commands can write `guard_roots`: the
+    /// POSIX shell is `/bin/sh` itself, and another name is looked up only
+    /// in the absolute folders of `PATH` outside every one of them
+    /// ([`resolve_program_outside`]), then in the standard Windows install
+    /// folders outside them. A shell named by its path is taken as named.
+    pub fn for_current_host_outside(
+        guard_roots: Vec<PathBuf>,
+    ) -> ShellResolver<impl Fn(&str) -> Option<PathBuf>> {
+        ShellResolver::new(HostPlatform::current(), move |candidate: &str| {
+            find_executable_outside(candidate, env::var_os("PATH").as_deref(), &guard_roots)
+        })
+    }
+}
+
+/// `candidate` as [`ShellResolver::for_current_host_outside`] finds it, on
+/// the search path `path`.
+fn find_executable_outside(
+    candidate: &str,
+    path: Option<&OsStr>,
+    guard_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let candidate_path = Path::new(candidate);
+    if candidate_path.components().count() > 1 {
+        return absolute_existing_path(candidate_path);
+    }
+    // Named by its path, so that a multi-call shell (BusyBox) sees the name
+    // it runs as, and nothing on the search path stands in for it.
+    if cfg!(unix) && candidate == "sh" && Path::new("/bin/sh").is_file() {
+        return Some(PathBuf::from("/bin/sh"));
+    }
+    resolve_program_outside(candidate, path, guard_roots)
+        .map(|program| ordinary_program_path(&program))
+        .or_else(|| find_standard_windows_executable_outside(candidate, guard_roots))
+}
+
+/// `path` without the `\\?\` prefix `canonicalize` gives on Windows, which
+/// some programs do not take as their own name; as it is elsewhere.
+fn ordinary_program_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str()
+        && let Ok(ordinary) = crate::fs::ordinary_windows_path(text)
+    {
+        return PathBuf::from(ordinary.as_ref());
+    }
+    path.to_path_buf()
+}
+
+/// The search path `path` without its relative folders and the folders that
+/// resolve inside one of `guard_roots`: the search path of a program that
+/// runs outside the sandbox and looks up programs by name, which must not
+/// find one the session's commands could have put there.
+pub fn search_path_outside(path: &OsStr, guard_roots: &[PathBuf]) -> OsString {
+    let kept = env::split_paths(path)
+        .filter(|directory| {
+            directory.is_absolute()
+                && !guard_roots
+                    .iter()
+                    .any(|root| is_current_directory_executable(directory, root))
+        })
+        .collect::<Vec<_>>();
+    env::join_paths(kept).unwrap_or_default()
 }
 
 fn windows_override_kind(value: &str) -> Result<ShellKind, PlatformError> {
@@ -328,6 +389,42 @@ fn find_standard_windows_executable(candidate: &str, cwd: Option<&Path>) -> Opti
 
 #[cfg(not(windows))]
 fn find_standard_windows_executable(_candidate: &str, _cwd: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+/// The standard Windows install of the shell `candidate`, outside every one
+/// of `guard_roots`.
+#[cfg(windows)]
+fn find_standard_windows_executable_outside(
+    candidate: &str,
+    guard_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let program_files = env::var_os("ProgramFiles").map(PathBuf::from);
+    let system_root = env::var_os("SystemRoot").map(PathBuf::from);
+    let comspec = env::var_os("COMSPEC").map(PathBuf::from);
+    standard_windows_executable_candidates(
+        candidate,
+        program_files.as_deref(),
+        system_root.as_deref(),
+        comspec.as_deref(),
+    )
+    .into_iter()
+    .find_map(|candidate_path| {
+        if guard_roots
+            .iter()
+            .any(|root| is_current_directory_executable(&candidate_path, root))
+        {
+            return None;
+        }
+        absolute_existing_path(&candidate_path)
+    })
+}
+
+#[cfg(not(windows))]
+fn find_standard_windows_executable_outside(
+    _candidate: &str,
+    _guard_roots: &[PathBuf],
+) -> Option<PathBuf> {
     None
 }
 
@@ -627,6 +724,82 @@ mod windows_tests {
                 Some(comspec),
             )[0],
             comspec
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod outside_guard_tests {
+    use super::{find_executable_outside, search_path_outside};
+    use std::path::{Path, PathBuf};
+
+    fn program(path: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn a_shell_is_not_looked_up_in_a_folder_the_commands_can_write() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        let planted = program(&workspace.join("bin").join("zsh"));
+        let system = program(&fixture.path().join("system").join("zsh"));
+        let path =
+            std::env::join_paths([planted.parent().unwrap(), system.parent().unwrap()]).unwrap();
+
+        assert_eq!(
+            find_executable_outside("zsh", Some(&path), std::slice::from_ref(&workspace)),
+            Some(system)
+        );
+        assert_eq!(
+            find_executable_outside("zsh", Some(&path), &[]),
+            Some(planted)
+        );
+    }
+
+    #[test]
+    fn the_posix_shell_is_bin_sh_itself() {
+        let fixture = tempfile::tempdir().unwrap();
+        let elsewhere = program(&fixture.path().join("bin").join("sh"));
+        let path = std::env::join_paths([elsewhere.parent().unwrap()]).unwrap();
+
+        assert_eq!(
+            find_executable_outside("sh", Some(&path), &[]),
+            Some(PathBuf::from("/bin/sh"))
+        );
+        assert_eq!(
+            find_executable_outside("/bin/sh", Some(&path), &[]),
+            Some(PathBuf::from("/bin/sh"))
+        );
+    }
+
+    #[test]
+    fn the_search_path_outside_leaves_out_relative_and_guarded_folders() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = fixture.path().join("workspace");
+        let inside = workspace.join("node_modules").join(".bin");
+        let outside = fixture.path().join("tools");
+        for folder in [&inside, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let path = std::env::join_paths([
+            Path::new("bin"),
+            Path::new("."),
+            inside.as_path(),
+            outside.as_path(),
+            Path::new("/usr/bin"),
+        ])
+        .unwrap();
+
+        let kept = search_path_outside(&path, std::slice::from_ref(&workspace));
+
+        assert_eq!(
+            std::env::split_paths(&kept).collect::<Vec<_>>(),
+            [outside, PathBuf::from("/usr/bin")]
         );
     }
 }

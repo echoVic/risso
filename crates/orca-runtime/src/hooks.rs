@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -14,6 +15,10 @@ use orca_core::tool_types::{ToolRequest, ToolResult};
 pub struct HookRunner {
     hooks: Vec<HookConfig>,
     capabilities: CapabilitySet,
+    /// The folders the session's sandboxed commands can write, where a
+    /// hook's shell is not looked up and which its search path leaves out;
+    /// `None` where those commands run without a sandbox.
+    host_program_guard: Option<Vec<PathBuf>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -58,6 +63,7 @@ impl HookRunner {
         Self {
             hooks,
             capabilities: CapabilitySet::read_only(),
+            host_program_guard: None,
         }
     }
 
@@ -65,7 +71,16 @@ impl HookRunner {
         Self {
             hooks,
             capabilities,
+            host_program_guard: None,
         }
+    }
+
+    /// Hooks whose shell is not looked up in `guard_roots`, the folders the
+    /// session's sandboxed commands can write, and whose search path leaves
+    /// them out ([`orca_tools::process::host_shell`]).
+    pub fn with_host_program_guard(mut self, guard_roots: Option<Vec<PathBuf>>) -> Self {
+        self.host_program_guard = guard_roots;
+        self
     }
 
     pub fn run(&self, event: HookEvent, context: HookContext<'_>) -> Result<HookOutcome, String> {
@@ -121,16 +136,22 @@ impl HookRunner {
         should_cancel: impl Fn() -> bool,
     ) -> Result<HookOutcome, HookRunError> {
         let mut outcome = HookOutcome::default();
+        // Folders an approval opened since this runner was made count too.
+        let guard = self.host_program_guard.as_ref().map(|roots| {
+            let mut roots = roots.clone();
+            roots.extend(crate::runtime_permission::write_opened_by_approvals());
+            roots.extend(crate::runtime_permission::metadata_opened_by_approvals());
+            roots
+        });
         for hook in self.matching_hooks(event, context.tool_request) {
-            let shell = orca_platform::shell::ShellResolver::for_current_host()
-                .resolve_from_environment()
-                .map_err(|error| {
-                    HookRunError::Failed(format!(
-                        "hook '{}' could not resolve the host shell: {error}",
-                        hook.command
-                    ))
-                })?;
+            let shell = orca_tools::process::host_shell(guard.as_deref()).map_err(|error| {
+                HookRunError::Failed(format!(
+                    "hook '{}' could not resolve the host shell: {error}",
+                    hook.command
+                ))
+            })?;
             let mut command = orca_tools::process::shell_command(&shell, &hook.command);
+            orca_tools::process::narrow_search_path(&mut command, guard.as_deref());
             let tool_name = context
                 .tool_request
                 .map(|request| request.name.as_str())
@@ -182,7 +203,9 @@ impl HookRunner {
                     command.env(name, value);
                 }
             }
-            orca_platform::process::remove_launch_marker_env(&mut command);
+            // A hook runs what the person configured, often the
+            // repository's own scripts: it gets none of Risso's credentials.
+            orca_platform::process::remove_credential_env(&mut command);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             orca_tools::process::prepare_non_interactive_command(&mut command);
             let broker = ExecutionBroker::with_backend(
@@ -427,6 +450,110 @@ mod tests {
             "echo blocked >&2; exit 7",
             "[Console]::Error.Write('blocked'); exit 7",
         )
+    }
+
+    /// Where the session's commands run in a sandbox, a hook's search path
+    /// leaves out the folders they can write, and its shell is not looked up
+    /// there; elsewhere the search path is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_searches_no_folder_the_sessions_commands_can_write() {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let Some(guarded) = std::env::split_paths(&inherited)
+            .find(|folder| folder.is_absolute() && folder.is_dir())
+        else {
+            eprintln!("skipped: the search path holds no absolute folder");
+            return;
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let seen = fixture.path().join("path.txt");
+        let hooks = vec![HookConfig {
+            event: HookEvent::SessionStart,
+            command: format!("printf '%s' \"$PATH\" > '{}'", seen.display()),
+            tool: None,
+        }];
+        let context = || HookContext {
+            cwd: fixture.path().to_str().unwrap(),
+            session_status: None,
+            tool_request: None,
+            tool_result: None,
+            before_messages: None,
+            after_messages: None,
+            usage: None,
+        };
+        let search_path = || {
+            let text = std::fs::read_to_string(&seen).unwrap();
+            std::env::split_paths(&text).collect::<Vec<_>>()
+        };
+
+        HookRunner::new(hooks.clone())
+            .with_host_program_guard(Some(vec![guarded.clone()]))
+            .run(HookEvent::SessionStart, context())
+            .unwrap();
+        assert!(!search_path().contains(&guarded), "{:?}", search_path());
+
+        HookRunner::new(hooks)
+            .run(HookEvent::SessionStart, context())
+            .unwrap();
+        assert!(search_path().contains(&guarded), "{:?}", search_path());
+    }
+
+    /// A hook does not inherit Risso's provider keys, set or not in the
+    /// environment Risso started with.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_gets_none_of_the_provider_keys() {
+        const CHILD: &str = "RISSO_TEST_HOOK_KEYS_OUT";
+        if let Some(out) = std::env::var_os(CHILD) {
+            let cwd = std::env::temp_dir();
+            HookRunner::new(vec![HookConfig {
+                event: HookEvent::SessionStart,
+                command: format!(
+                    "printf '%s|%s|%s|%s' \"$RISSO_API_KEY\" \"$ORCA_API_KEY\" \"$DEEPSEEK_API_KEY\" \"$BRAVE_SEARCH_API_KEY\" > '{}'",
+                    std::path::Path::new(&out).display()
+                ),
+                tool: None,
+            }])
+            .run(
+                HookEvent::SessionStart,
+                HookContext {
+                    cwd: cwd.to_str().unwrap(),
+                    session_status: None,
+                    tool_request: None,
+                    tool_result: None,
+                    before_messages: None,
+                    after_messages: None,
+                    usage: None,
+                },
+            )
+            .unwrap();
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let out = fixture.path().join("keys.txt");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hooks::tests::a_hook_gets_none_of_the_provider_keys",
+                "--test-threads",
+                "1",
+            ])
+            .env(CHILD, &out)
+            .env("RISSO_API_KEY", "test-risso-key")
+            .env("ORCA_API_KEY", "test-orca-key")
+            .env("DEEPSEEK_API_KEY", "test-deepseek-key")
+            .env("BRAVE_SEARCH_API_KEY", "test-brave-key")
+            .env_remove("ORCA_HOME")
+            .env_remove("RISSO_HOME")
+            .output()
+            .unwrap();
+
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "|||");
     }
 
     #[test]

@@ -223,12 +223,19 @@ fn result_probe_evidence(
 /// Linux sandbox backend.
 pub(crate) fn sandbox_command(request: LinuxSandboxRequest) -> Command {
     if let Some(refusal) = policy_refusal(enforcement_decision(&request.policy.cwd), &request) {
-        return fail_closed_command(&refusal.detail);
+        return fail_closed_command(&format!(
+            "{}. {}",
+            refusal.detail.trim_end_matches('.'),
+            refusal.remediation
+        ));
     }
     if bwrap_enforced_available(&request.policy.cwd) {
         let Some(bwrap) = bwrap_path(&request.policy.cwd) else {
             return fail_closed_command("bubblewrap disappeared after backend probe");
         };
+        if let Err(error) = make_metadata_folders(&missing_metadata_folders(&request.policy)) {
+            return fail_closed_command(&error.to_string());
+        }
         return bwrap_command(bwrap, &request);
     }
 
@@ -267,6 +274,16 @@ pub(crate) fn policy_refusal(
                 .to_string(),
         });
     }
+    if let Some(link) = dangling_metadata_link(&request.policy) {
+        return Some(super::SandboxPolicyRefusal {
+            detail: format!(
+                "{} is a link to a path that does not exist; the sandbox can keep it read-only \
+                 only when that path exists",
+                link.display()
+            ),
+            remediation: "remove the link, or make the path it leads to".to_string(),
+        });
+    }
     // Only the Landlock fallback is held to what Landlock can express. An
     // enforced decision from anything else (bubblewrap, or one a caller
     // supplies, such as the test fixtures' "test-sandbox") is not refused here.
@@ -287,11 +304,92 @@ pub(crate) fn policy_refusal(
              run here: {bwrap}"
         ),
         remediation: "let bubblewrap create its namespaces on this host (a container may have to \
-                      allow user namespaces and mounting /proc), or select a trusted-host \
-                      permission profile for a workspace you trust; /trust does not change the \
-                      sandbox"
+                      allow user namespaces and mounting /proc), or, for a workspace you trust, \
+                      run commands without a sandbox: full-auto, or a trusted-host permission \
+                      profile; /trust does not change the sandbox"
             .to_string(),
     })
+}
+
+/// The protected metadata folders (`.git`, `.agents`, `.codex`) missing
+/// directly under the folders `policy` lets commands write
+/// (`metadata_protection_roots`), other than one a grant opened. The launch
+/// makes each, empty, before bubblewrap starts, and bubblewrap binds it
+/// read-only like every protected folder that exists, so a command cannot
+/// make it. A folder inside a protected folder or a hidden one gets none:
+/// it is read-only or out of sight as a whole.
+pub(crate) fn missing_metadata_folders(policy: &LinuxSandboxPolicy) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    for root in &policy.metadata_protection_roots {
+        if !root.is_dir()
+            || root.ancestors().any(super::is_protected_metadata_root)
+            || policy
+                .denied_roots
+                .iter()
+                .any(|denied| root.starts_with(denied))
+        {
+            continue;
+        }
+        for name in super::PROTECTED_METADATA_DIRS {
+            let folder = root.join(name);
+            let absent = std::fs::symlink_metadata(&folder)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+            if absent
+                && !policy.metadata_writable_roots.contains(&folder)
+                && !missing.contains(&folder)
+            {
+                missing.push(folder);
+            }
+        }
+    }
+    missing
+}
+
+/// Makes each of `folders`, empty. One made at the same path in between is
+/// kept, and one this user cannot make there is left out: commands run as
+/// the same user and cannot make it either.
+pub(crate) fn make_metadata_folders(folders: &[PathBuf]) -> io::Result<()> {
+    for folder in folders {
+        match std::fs::create_dir(folder) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ReadOnlyFilesystem
+                ) => {}
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot make the protected folder {}: {error}",
+                        folder.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A protected metadata name directly under a folder `policy` lets commands
+/// write that is a link to a path that does not exist: commands could make
+/// that path, and with it the folder the name leads to.
+fn dangling_metadata_link(policy: &LinuxSandboxPolicy) -> Option<PathBuf> {
+    policy
+        .metadata_protection_roots
+        .iter()
+        .flat_map(|root| {
+            super::PROTECTED_METADATA_DIRS
+                .into_iter()
+                .map(move |name| root.join(name))
+        })
+        .find(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+                && std::fs::metadata(path)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
 }
 
 fn policy_requires_bwrap(request: &LinuxSandboxRequest) -> bool {
@@ -304,6 +402,16 @@ fn policy_requires_bwrap(request: &LinuxSandboxRequest) -> bool {
 /// inside a readable root.
 fn bwrap_only_policy_reason(request: &LinuxSandboxRequest) -> Option<String> {
     let policy = &request.policy;
+    // `.git`, `.agents` and `.codex` stay read-only in every folder commands
+    // can write, also before they exist; bubblewrap binds empty ones in, and
+    // Landlock can do neither.
+    if !policy.metadata_protection_roots.is_empty() {
+        return Some(format!(
+            "lets commands write {}, where .git, .agents and .codex stay read-only, also before \
+             they exist",
+            display_paths(policy.metadata_protection_roots.iter())
+        ));
+    }
     if !policy.network_access && !policy.allowed_unix_socket_roots.is_empty() {
         return Some(format!(
             "allows Unix sockets under {} without network access",
@@ -452,15 +560,21 @@ fn workspace_can_shadow_bwrap(
     candidate.starts_with(cwd) || absolute.starts_with(&canonical_cwd)
 }
 
-/// Make a test fixture executable. Unix file modes are the only way to do it,
-/// and the platform-operation inventory counts every direct Unix API use in
-/// this file, so keep exactly one of them here.
+/// Make a test fixture executable.
 #[cfg(all(test, unix))]
 fn make_executable_fixture(path: &Path) {
+    std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+    set_fixture_mode(path, 0o755);
+}
+
+/// Give a test fixture the Unix file mode `mode`. Unix file modes are the
+/// only way to do it, and the platform-operation inventory counts every
+/// direct Unix API use in this file, so keep exactly one of them here.
+#[cfg(all(test, unix))]
+fn set_fixture_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 #[cfg(unix)]
@@ -484,9 +598,10 @@ fn plain_command(command: &str, cwd: &std::path::Path) -> Command {
 }
 
 /// A command that always fails without running anything, used for fail-closed
-/// strict mode when no sandbox backend can enforce the policy.
+/// strict mode when no sandbox backend can enforce the policy. It runs on the
+/// host, so its shell is named by its path, not looked up on `PATH`.
 fn fail_closed_command(reason: &str) -> Command {
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg("echo \"risso: refusing to run: $ORCA_SANDBOX_ERROR\" >&2; exit 126")
         .env("ORCA_SANDBOX_ERROR", reason);
@@ -1103,6 +1218,15 @@ mod tests {
         }
     }
 
+    /// A policy whose commands write nothing: the read-only sandbox of a
+    /// folder that is not trusted.
+    fn read_only_request(workspace: &Path) -> LinuxSandboxRequest {
+        let mut request = workspace_request(workspace);
+        request.policy.writable_roots.clear();
+        request.policy.metadata_protection_roots.clear();
+        request
+    }
+
     #[test]
     fn a_landlock_only_host_refuses_a_policy_that_needs_bwrap_and_says_why() {
         let workspace = tempfile::tempdir().unwrap();
@@ -1112,12 +1236,54 @@ mod tests {
         request.policy.read_only_roots = vec![git.clone()];
 
         let refusal = policy_refusal(&landlock_only_decision(), &request)
-            .expect("Landlock cannot keep .git read-only inside the workspace")
-            .detail;
+            .expect("Landlock cannot keep .git read-only inside the workspace");
 
-        assert!(refusal.contains(&git.display().to_string()), "{refusal}");
-        assert!(refusal.contains("bubblewrap"), "{refusal}");
-        assert!(refusal.contains("Can't mount proc"), "{refusal}");
+        assert!(
+            refusal
+                .detail
+                .contains(&workspace.path().display().to_string()),
+            "{refusal:?}"
+        );
+        assert!(refusal.detail.contains(".git"), "{refusal:?}");
+        assert!(refusal.detail.contains("bubblewrap"), "{refusal:?}");
+        assert!(refusal.detail.contains("Can't mount proc"), "{refusal:?}");
+    }
+
+    /// Landlock cannot keep `.git`, `.agents` and `.codex` read-only in a
+    /// folder commands can write, existing or not, so such a policy is
+    /// refused there whatever the folder holds.
+    #[test]
+    fn a_landlock_only_host_refuses_every_policy_that_lets_commands_write() {
+        let workspace = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let mut read_only_with_an_output_root = read_only_request(workspace.path());
+        read_only_with_an_output_root.policy.writable_roots = vec![extra.path().to_path_buf()];
+        read_only_with_an_output_root
+            .policy
+            .metadata_protection_roots = vec![extra.path().to_path_buf()];
+
+        for (request, written) in [
+            (workspace_request(workspace.path()), workspace.path()),
+            (read_only_with_an_output_root, extra.path()),
+        ] {
+            let refusal = policy_refusal(&landlock_only_decision(), &request)
+                .expect("a policy that lets commands write needs bubblewrap");
+
+            assert!(
+                refusal.detail.contains(&written.display().to_string()),
+                "{refusal:?}"
+            );
+            assert!(
+                refusal
+                    .detail
+                    .contains(".git, .agents and .codex stay read-only, also before they exist"),
+                "{refusal:?}"
+            );
+            assert!(refusal.remediation.contains("bubblewrap"), "{refusal:?}");
+            assert!(refusal.remediation.contains("full-auto"), "{refusal:?}");
+        }
+        assert!(!workspace.path().join(".git").exists());
+        assert!(!extra.path().join(".git").exists());
     }
 
     #[test]
@@ -1126,7 +1292,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let secrets = home.path().join(".ssh");
         std::fs::create_dir(&secrets).unwrap();
-        let mut request = workspace_request(workspace.path());
+        let mut request = read_only_request(workspace.path());
         request.policy.read_scope = LinuxReadScope::Global;
         request.policy.denied_roots = vec![secrets.clone()];
 
@@ -1147,10 +1313,151 @@ mod tests {
         assert_eq!(
             policy_refusal(
                 &landlock_only_decision(),
-                &workspace_request(workspace.path())
+                &read_only_request(workspace.path())
             ),
             None
         );
+    }
+
+    fn bwrap_decision() -> SandboxEnforcementDecision {
+        SandboxEnforcementDecision::new(
+            EnforcementState::Enforced,
+            BWRAP_BACKEND,
+            vec![probe(BWRAP_BACKEND, SandboxProbeStatus::Available)],
+        )
+    }
+
+    #[test]
+    fn missing_metadata_folders_are_the_names_each_writable_root_lacks() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let extra = root.join("extra");
+        let inside_git = workspace.join(".git").join("worktrees");
+        let hidden = root.join("hidden");
+        for folder in [&workspace, &extra, &inside_git, &hidden] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut request = workspace_request(&workspace);
+        request.policy.writable_roots = vec![workspace.clone(), extra.clone(), inside_git.clone()];
+        request.policy.metadata_protection_roots =
+            vec![workspace.clone(), extra.clone(), inside_git, hidden.clone()];
+        request.policy.denied_roots = vec![hidden];
+        request.policy.metadata_writable_roots = vec![extra.join(".codex")];
+
+        assert_eq!(
+            missing_metadata_folders(&request.policy),
+            [
+                workspace.join(".agents"),
+                workspace.join(".codex"),
+                extra.join(".git"),
+                extra.join(".agents"),
+            ]
+        );
+    }
+
+    /// The launch makes the missing protected folders before bubblewrap
+    /// starts, and the argument vector binds each read-only after the
+    /// writable binds, in the workspace and in another writable root.
+    #[test]
+    fn made_metadata_folders_are_bound_read_only_after_the_writable_binds() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let extra = root.join("extra");
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        std::fs::write(workspace.join(".git").join("config"), "[core]\n").unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let mut request = workspace_request(&workspace);
+        request.policy.read_scope = LinuxReadScope::Global;
+        request.policy.writable_roots = vec![workspace.clone(), extra.clone()];
+        request.policy.metadata_protection_roots = vec![workspace.clone(), extra.clone()];
+
+        make_metadata_folders(&missing_metadata_folders(&request.policy)).unwrap();
+        let argv = build_bwrap_argv(&request.policy, "true");
+
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(".git").join("config")).unwrap(),
+            "[core]\n"
+        );
+        for writable in [&workspace, &extra] {
+            let writable_bind = bind_position(&argv, "--bind", writable)
+                .unwrap_or_else(|| panic!("{} is bound read-write: {argv:?}", writable.display()));
+            for name in [".git", ".agents", ".codex"] {
+                let folder = writable.join(name);
+                assert!(folder.is_dir(), "{} is made", folder.display());
+                let read_only = bind_position(&argv, "--ro-bind", &folder)
+                    .unwrap_or_else(|| panic!("{} is bound read-only: {argv:?}", folder.display()));
+                assert!(read_only > writable_bind, "{argv:?}");
+            }
+        }
+        assert!(missing_metadata_folders(&request.policy).is_empty());
+    }
+
+    fn bind_position(argv: &[String], option: &str, path: &Path) -> Option<usize> {
+        let path = path.display().to_string();
+        argv.windows(3)
+            .position(|args| args[0] == option && args[1] == path && args[2] == path)
+    }
+
+    #[test]
+    fn a_metadata_folder_made_meanwhile_is_kept() {
+        let workspace = tempfile::tempdir().unwrap();
+        let git = workspace.path().join(".git");
+        let folders = vec![git.clone()];
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        make_metadata_folders(&folders).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(git.join("HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_metadata_folder_in_a_folder_the_user_cannot_write_is_left_out() {
+        let fixture = tempfile::tempdir().unwrap();
+        let locked = fixture.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        set_fixture_mode(&locked, 0o555);
+        let writable = std::fs::create_dir(locked.join("probe")).is_ok();
+
+        let result = make_metadata_folders(&[locked.join(".git")]);
+        set_fixture_mode(&locked, 0o755);
+
+        result.unwrap();
+        // A user who can write there anyway (root) gets the folder.
+        assert_eq!(locked.join(".git").exists(), writable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_name_that_links_to_nothing_is_refused_whatever_the_backend() {
+        let workspace = tempfile::tempdir().unwrap();
+        crate::tests::symlink(
+            workspace.path().join("not-there"),
+            workspace.path().join(".git"),
+        )
+        .unwrap();
+        let request = workspace_request(workspace.path());
+
+        for decision in [bwrap_decision(), landlock_only_decision()] {
+            let refusal = policy_refusal(&decision, &request).expect("refused");
+            assert!(refusal.detail.contains(".git"), "{refusal:?}");
+            assert!(refusal.detail.contains("does not exist"), "{refusal:?}");
+        }
+        std::fs::create_dir(workspace.path().join("not-there")).unwrap();
+        assert_eq!(policy_refusal(&bwrap_decision(), &request), None);
+    }
+
+    #[test]
+    fn the_refusal_command_starts_the_shell_by_its_path() {
+        let command = fail_closed_command("no sandbox");
+
+        assert_eq!(command.get_program(), "/bin/sh");
     }
 
     #[test]

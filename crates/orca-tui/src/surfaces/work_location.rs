@@ -14,6 +14,7 @@ use crate::command_surface::{
     SurfaceData, SurfaceForm, SurfaceItem, SurfaceKind, SurfaceOutcome, SurfaceView, open_surface,
 };
 use crate::display_text::path_for_display;
+use crate::git_gate::GitGate;
 use crate::protocol::{TuiEvent, UserAction};
 use crate::surface_actions::TuiHostActions;
 use crate::types::AppState;
@@ -27,6 +28,7 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[('d', "remove")];
 
 const ATTACHED_MESSAGE: &str =
     "Only the Risso that owns this conversation can change where it works.";
+const UNRECORDED_WORKTREE_MESSAGE: &str = "This worktree's .git no longer leads to the repository's record of it, so Risso starts no conversation there. Repair it with `git worktree repair`, or remove it with Ctrl+D.";
 const RUNNING_MESSAGE: &str =
     "The current conversation is still running. Finish or stop it to start one elsewhere.";
 const RUNNING_BRANCH_MESSAGE: &str =
@@ -139,16 +141,21 @@ fn start_locations_read_if_needed(state: &mut AppState) {
     let token = next_token();
     data.read_locations_token = Some(token);
     let project_path = PathBuf::from(&state.project_path);
+    let gate = GitGate::for_state(state);
     let _ = std::thread::Builder::new()
         .name("orca-tui-worktree-read".into())
         .spawn(move || {
             let mut root_trusted = true;
-            let result = read_worktrees(&project_path).inspect(|project| {
-                root_trusted = TuiHostActions::folder_is_trusted(&project.root);
+            let result = gate.check(&project_path).and_then(|()| {
+                read_worktrees(&project_path)
+                    .inspect(|project| {
+                        root_trusted = TuiHostActions::folder_is_trusted(&project.root);
+                    })
+                    .map_err(|error| error.to_string())
             });
             let _ = events.send(TuiEvent::WorktreesLoaded {
                 token,
-                result: result.map_err(|error| error.to_string()),
+                result,
                 root_trusted,
             });
         });
@@ -170,16 +177,20 @@ fn start_branches_read_if_needed(state: &mut AppState) {
     let token = next_token();
     data.read_branches_token = Some(token);
     let folder = PathBuf::from(&state.workspace_path);
+    let gate = GitGate::for_state(state);
     let _ = std::thread::Builder::new()
         .name("orca-tui-branch-read".into())
         .spawn(move || {
-            let result = read_branches(&folder).map_err(|error| error.to_string());
+            let result = gate
+                .check(&folder)
+                .and_then(|()| read_branches(&folder).map_err(|error| error.to_string()));
             let _ = events.send(TuiEvent::BranchesLoaded { token, result });
         });
 }
 
 fn spawn_create_into(
     events: &Option<crossbeam_channel::Sender<TuiEvent>>,
+    gate: GitGate,
     surface: &mut CommandSurface,
     root: PathBuf,
     taken: Vec<String>,
@@ -197,13 +208,16 @@ fn spawn_create_into(
         .name("orca-tui-worktree-create".into())
         .spawn(move || {
             let name = new_worktree_name(Local::now(), &taken);
-            let result = create_worktree(&root, &name).map_err(|error| error.to_string());
+            let result = gate
+                .check(&root)
+                .and_then(|()| create_worktree(&root, &name).map_err(|error| error.to_string()));
             let _ = events.send(TuiEvent::WorktreeCreated { token, result });
         });
 }
 
 fn spawn_remove_into(
     events: &Option<crossbeam_channel::Sender<TuiEvent>>,
+    gate: GitGate,
     surface: &mut CommandSurface,
     root: PathBuf,
     name: String,
@@ -222,7 +236,9 @@ fn spawn_remove_into(
     let _ = std::thread::Builder::new()
         .name("orca-tui-worktree-remove".into())
         .spawn(move || {
-            let result = remove_worktree(&root, &name, force).map_err(|error| error.to_string());
+            let result = gate.check(&root).and_then(|()| {
+                remove_worktree(&root, &name, force).map_err(|error| error.to_string())
+            });
             let _ = events.send(TuiEvent::WorktreeRemoved {
                 token,
                 name,
@@ -233,6 +249,7 @@ fn spawn_remove_into(
 
 fn spawn_branch_into(
     events: &Option<crossbeam_channel::Sender<TuiEvent>>,
+    gate: GitGate,
     surface: &mut CommandSurface,
     folder: PathBuf,
     branch: String,
@@ -253,12 +270,14 @@ fn spawn_branch_into(
     let _ = std::thread::Builder::new()
         .name("orca-tui-branch-switch".into())
         .spawn(move || {
-            let result = if create {
-                create_and_switch_branch(&folder, &branch)
-            } else {
-                switch_branch(&folder, &branch)
-            }
-            .map_err(|error| error.to_string());
+            let result = gate.check(&folder).and_then(|()| {
+                if create {
+                    create_and_switch_branch(&folder, &branch)
+                } else {
+                    switch_branch(&folder, &branch)
+                }
+                .map_err(|error| error.to_string())
+            });
             let _ = events.send(TuiEvent::BranchSwitched {
                 token,
                 folder,
@@ -272,10 +291,9 @@ pub(crate) fn remove_confirmed(state: &mut AppState, name: &str) {
         return;
     }
     let events = state.console_event_tx.clone();
-    let Some(surface) = state.command_surface.as_mut() else {
-        return;
-    };
-    let SurfaceData::WorkLocation(data) = &surface.data else {
+    let Some(SurfaceData::WorkLocation(data)) =
+        state.command_surface.as_ref().map(|surface| &surface.data)
+    else {
         return;
     };
     let Some(project) = &data.project else {
@@ -288,7 +306,11 @@ pub(crate) fn remove_confirmed(state: &mut AppState, name: &str) {
         .find(|wt| wt.name == name)
         .and_then(|wt| wt.branch.clone())
         .unwrap_or_else(|| format!("risso/{name}"));
-    spawn_remove_into(&events, surface, root, name.to_owned(), branch, true);
+    let gate = GitGate::for_state(state);
+    let Some(surface) = state.command_surface.as_mut() else {
+        return;
+    };
+    spawn_remove_into(&events, gate, surface, root, name.to_owned(), branch, true);
 }
 
 pub(crate) fn apply_worktrees_loaded(
@@ -356,7 +378,10 @@ pub(crate) fn apply_worktree_created(
                 .map(|project| project.prefix.as_path())
                 .unwrap_or_else(|| Path::new(""));
             let cwd = conversation_folder(&worktree.path, prefix);
-            if can_switch {
+            let recorded = data.project.as_ref().is_none_or(|project| {
+                crate::worktrees::worktree_git_file_is_recorded(&project.root, &worktree.path)
+            });
+            if can_switch && recorded {
                 crate::console::terminal::close(state);
                 let action = UserAction::NewSessionIn { cwd };
                 state.enter_running_for_command(&action);
@@ -365,7 +390,9 @@ pub(crate) fn apply_worktree_created(
                 let _ = state.event_tx.send(action);
                 return;
             }
-            let message = if attached {
+            let message = if !recorded {
+                UNRECORDED_WORKTREE_MESSAGE
+            } else if attached {
                 ATTACHED_MESSAGE
             } else {
                 RUNNING_MESSAGE
@@ -1053,7 +1080,8 @@ fn handle_location_primary(
             };
             let root = project.root.clone();
             let taken = project.taken.clone();
-            spawn_create_into(&state.console_event_tx, surface, root, taken);
+            let gate = GitGate::for_state(state);
+            spawn_create_into(&state.console_event_tx, gate, surface, root, taken);
             SurfaceOutcome::Stay
         }
         RowKind::Worktree(wt) => {
@@ -1062,6 +1090,11 @@ fn handle_location_primary(
                     "This worktree is missing on disk: {}. Press Ctrl+D to prune it.",
                     path_for_display(&wt.path)
                 ));
+            }
+            if let Some(project) = &data.project
+                && !crate::worktrees::worktree_git_file_is_recorded(&project.root, &wt.path)
+            {
+                return SurfaceOutcome::Notice(UNRECORDED_WORKTREE_MESSAGE.into());
             }
             let prefix = data
                 .project
@@ -1104,7 +1137,16 @@ fn handle_worktree_remove(
     let root = project.root.clone();
     let name = wt.name.clone();
     let branch = wt.branch.unwrap_or_else(|| format!("risso/{name}"));
-    spawn_remove_into(&state.console_event_tx, surface, root, name, branch, false);
+    let gate = GitGate::for_state(state);
+    spawn_remove_into(
+        &state.console_event_tx,
+        gate,
+        surface,
+        root,
+        name,
+        branch,
+        false,
+    );
     SurfaceOutcome::Stay
 }
 
@@ -1131,7 +1173,15 @@ fn start_branch_worker(
     branch: String,
     create: bool,
 ) -> SurfaceOutcome {
-    spawn_branch_into(&state.console_event_tx, surface, folder, branch, create);
+    let gate = GitGate::for_state(state);
+    spawn_branch_into(
+        &state.console_event_tx,
+        gate,
+        surface,
+        folder,
+        branch,
+        create,
+    );
     SurfaceOutcome::Stay
 }
 
@@ -1389,6 +1439,86 @@ mod tests {
         );
         assert_eq!(view.items[1].title, "New worktree");
         assert_eq!(view.items[2].title, wt.name);
+    }
+
+    /// In a session whose commands run in a sandbox, the work location runs
+    /// no git that reads the repository's configuration for a project in a
+    /// folder the person has not trusted: the repository may have come with
+    /// the folder.
+    #[test]
+    fn work_location_runs_no_git_in_a_folder_that_is_not_trusted() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        state.git_trust_config = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            orca_core::config::RunConfig {
+                approval_mode: orca_core::approval_types::ApprovalMode::AutoEdit,
+                cwd: Some(repo.path().to_path_buf()),
+                ..Default::default()
+            },
+        )));
+
+        open(&mut state);
+
+        let TuiEvent::WorktreesLoaded { result, .. } = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreesLoaded { .. })
+        }) else {
+            unreachable!()
+        };
+        let refused = result.err().expect("the read is refused");
+        assert!(refused.contains("this folder is not trusted"), "{refused}");
+    }
+
+    /// In a conversation that works in a managed worktree, in a session
+    /// whose commands run in a sandbox, the work location still reads the
+    /// project: its repository is outside what that conversation's commands
+    /// can write.
+    #[test]
+    fn work_location_reads_the_project_from_a_worktree_conversation() {
+        // Outside the temporary folders, which sandboxed commands can write.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tui-git-gate-tests");
+        fs::create_dir_all(&base).unwrap();
+        let repo = tempfile::tempdir_in(base.canonicalize().unwrap()).unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let Some(probe) = init() else { return };
+        drop(probe);
+        repo_git(&root, &["init", "-q", "-b", "main"]);
+        repo_git(
+            &root,
+            &[
+                "config",
+                "core.hooksPath",
+                root.join(".git/hooks").to_str().unwrap(),
+            ],
+        );
+        commit(&root, "first commit", None);
+        let worktree = crate::worktrees::create_worktree(&root, "wt-0102-aaaa").unwrap();
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(&root);
+        TuiHostActions::set_folder_trust(&root, true).unwrap();
+        state.workspace_path = worktree.path.display().to_string();
+        state.accepted_git_dir = crate::git_gate::accepted_git_dir(&worktree.path);
+        state.git_trust_config = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            orca_core::config::RunConfig {
+                approval_mode: orca_core::approval_types::ApprovalMode::AutoEdit,
+                cwd: Some(worktree.path.clone()),
+                ..Default::default()
+            },
+        )));
+
+        open(&mut state);
+
+        let TuiEvent::WorktreesLoaded { result, .. } = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreesLoaded { .. })
+        }) else {
+            unreachable!()
+        };
+        let project = result.expect("the project is read");
+        assert!(
+            project
+                .worktrees
+                .iter()
+                .any(|listed| listed.name == "wt-0102-aaaa")
+        );
     }
 
     #[test]

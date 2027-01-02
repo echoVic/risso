@@ -380,6 +380,7 @@ mod tests {
     fn memory_page_renders_groups_dates_failures_and_files_in_order() {
         let home = isolate_orca_home();
         fs::create_dir(home.path().join(".git")).unwrap();
+        fs::write(home.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let root = home.path().join("memory");
         let dir = root.join("agents").join("default").join("entries");
         let year = Local::now().year();

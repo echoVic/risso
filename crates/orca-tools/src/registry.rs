@@ -142,6 +142,10 @@ pub struct ToolContext<'a> {
     /// `None` keeps the web tools on Brave/Exa and local fetching, and
     /// `read_document` explains what it needs.
     pub deepseek_web: Option<DeepSeekWebAccess>,
+    /// The folders the session's sandboxed commands can write, where an
+    /// external tool's shell is not looked up and which its search path
+    /// leaves out; `None` where those commands run without a sandbox.
+    pub host_program_guard: Option<Vec<PathBuf>>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -159,7 +163,13 @@ impl<'a> ToolContext<'a> {
             execution_profile: orca_core::capability::ExecutionProfile::Workspace,
             protected_metadata: crate::ProtectedMetadata::default(),
             deepseek_web: None,
+            host_program_guard: None,
         }
+    }
+
+    pub fn with_host_program_guard(mut self, guard_roots: Option<Vec<PathBuf>>) -> Self {
+        self.host_program_guard = guard_roots;
+        self
     }
 
     pub fn with_workspace_read_root(mut self, root: Option<&'a Path>) -> Self {
@@ -3063,6 +3073,7 @@ impl Tool for ExternalTool {
             ctx.shell_timeout,
             ctx.execution_profile,
             ctx.spill_dir,
+            ctx.host_program_guard.as_deref(),
             || ctx.is_cancelled(),
         )
     }

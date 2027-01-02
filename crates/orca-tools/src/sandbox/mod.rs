@@ -910,7 +910,17 @@ mod platform {
         if let Some(refusal) = outside_pinned_root(&request.policy.cwd, context.pinned_root) {
             return refusal;
         }
-        crate::sandbox::linux::sandbox_command(request)
+        let command = crate::sandbox::linux::sandbox_command(request);
+        // Once more after the policy walk, the slow part, just before the
+        // launch: what bubblewrap resolves next is what was checked last.
+        let cwd = context
+            .cwd
+            .canonicalize()
+            .unwrap_or_else(|_| context.cwd.to_path_buf());
+        if let Some(refusal) = outside_pinned_root(&cwd, context.pinned_root) {
+            return refusal;
+        }
+        command
     }
 
     #[cfg(target_os = "linux")]
@@ -946,7 +956,16 @@ mod platform {
                 .cloned()
                 .collect::<Vec<_>>(),
         );
-        let mut writable_roots = vec![cwd.clone()];
+        // A command in a subfolder of the workspace writes the workspace:
+        // binding the accepted root rather than the subfolder means a
+        // subfolder swapped for a link after the check cannot redirect the
+        // writable bind; the workspace root cannot be swapped unless its
+        // parent is writable.
+        let write_root = match context.pinned_root {
+            Some(pinned) if cwd.starts_with(pinned) => pinned.to_path_buf(),
+            _ => cwd.clone(),
+        };
+        let mut writable_roots = vec![write_root];
         for root in &additional_roots {
             if !writable_roots.contains(root) {
                 writable_roots.push(root.clone());
@@ -1241,6 +1260,76 @@ mod platform {
         }
 
         #[test]
+        fn a_subfolder_command_writes_through_the_accepted_root_not_the_subfolder() {
+            let fixture = tempfile::tempdir().unwrap();
+            let workspace = fixture.path().canonicalize().unwrap();
+            std::fs::create_dir(workspace.join("sub")).unwrap();
+            let sub = workspace.join("sub");
+            let context = WorkspaceWriteSandboxCommandContext {
+                pinned_root: Some(&workspace),
+                command: "true",
+                cwd: &sub,
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: &[],
+                network_access: false,
+                exclude_tmpdir_env_var: true,
+                exclude_slash_tmp: true,
+                allowed_unix_socket_roots: &[],
+            };
+
+            let request = workspace_write_request(&context);
+
+            assert_eq!(request.policy.writable_roots, vec![workspace.clone()]);
+            assert_eq!(request.policy.cwd, sub);
+            let unpinned = workspace_write_request(&WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
+                ..context
+            });
+            assert_eq!(unpinned.policy.writable_roots, vec![sub]);
+        }
+
+        #[test]
+        fn a_subfolder_swapped_for_a_link_after_the_check_gets_no_write_outside() {
+            let parent = crate::sandbox::sandbox_test_parent("bwrap-swapped-subfolder-");
+            let workspace = parent.path().join("workspace");
+            let outside = parent.path().join("outside");
+            std::fs::create_dir_all(workspace.join("sub")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let workspace = workspace.canonicalize().unwrap();
+            let outside = outside.canonicalize().unwrap();
+            let sub = workspace.join("sub");
+            let context = WorkspaceWriteSandboxCommandContext {
+                pinned_root: Some(&workspace),
+                command: "echo planted > planted.txt",
+                cwd: &sub,
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: &[],
+                network_access: false,
+                exclude_tmpdir_env_var: true,
+                exclude_slash_tmp: true,
+                allowed_unix_socket_roots: &[],
+            };
+            if !bubblewrap_runs(&context) {
+                eprintln!("skipped: bubblewrap does not run commands here");
+                return;
+            }
+            let mut command = workspace_write_bash_command(context);
+            // The swap lands between the check and bubblewrap's own lookup.
+            std::fs::remove_dir(&sub).unwrap();
+            std::os::unix::fs::symlink(&outside, &sub).unwrap();
+
+            let _ = command.output();
+
+            assert!(!outside.join("planted.txt").exists());
+        }
+
+        #[test]
         fn metadata_grant_writes_git_but_not_its_read_only_paths() {
             let parent = crate::sandbox::sandbox_test_parent("bwrap-git-grant-");
             let workspace = parent.path().join("workspace");
@@ -1289,6 +1378,225 @@ mod platform {
                 "[core]\n"
             );
             assert!(!git_dir.join("hooks/pre-commit").exists());
+        }
+
+        fn workspace_write_context<'a>(
+            command: &'a str,
+            cwd: &'a Path,
+            additional_roots: &'a [PathBuf],
+        ) -> WorkspaceWriteSandboxCommandContext<'a> {
+            WorkspaceWriteSandboxCommandContext {
+                pinned_root: None,
+                command,
+                cwd,
+                readable_roots: &[],
+                additional_roots,
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: &[],
+                network_access: false,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+                allowed_unix_socket_roots: &[],
+            }
+        }
+
+        /// Whether this host runs a workspace-write command under
+        /// bubblewrap; where only Landlock works such commands are refused,
+        /// which a test below checks.
+        fn bubblewrap_runs(context: &WorkspaceWriteSandboxCommandContext<'_>) -> bool {
+            let decision = crate::sandbox::enforcement_decision();
+            decision.state == EnforcementState::Enforced
+                && decision.backend == "bwrap"
+                && crate::sandbox::workspace_write_policy_refusal(context, &decision).is_none()
+        }
+
+        fn run(command: Command) -> std::process::Output {
+            let mut command = command;
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        }
+
+        fn is_empty_folder(path: &Path) -> bool {
+            path.is_dir() && std::fs::read_dir(path).unwrap().next().is_none()
+        }
+
+        #[test]
+        fn a_workspace_write_command_cannot_make_missing_protected_folders() {
+            let parent = crate::sandbox::sandbox_test_parent("bwrap-missing-metadata-");
+            let workspace = parent.path().join("workspace");
+            let extra = parent.path().join("extra");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&extra).unwrap();
+            let extra = extra.canonicalize().unwrap();
+            let extra_roots = [extra.clone()];
+            let command = format!(
+                "mkdir .git; printf x > .git/config; mkdir -p .agents/skills/x; \
+                 printf x > .codex/config.toml; mkdir {extra}/.git; \
+                 printf x > {extra}/.git/config; printf ok > written; printf ok > {extra}/written",
+                extra = extra.display()
+            );
+            let context = workspace_write_context(&command, &workspace, &extra_roots);
+            if !bubblewrap_runs(&context) {
+                return;
+            }
+
+            run(crate::sandbox::workspace_write_bash_command(context));
+
+            for root in [&workspace, &extra] {
+                assert_eq!(std::fs::read_to_string(root.join("written")).unwrap(), "ok");
+                for name in [".git", ".agents", ".codex"] {
+                    assert!(
+                        is_empty_folder(&root.join(name)),
+                        "{} stays an empty folder",
+                        root.join(name).display()
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn existing_protected_folders_stay_readable_and_read_only() {
+            let parent = crate::sandbox::sandbox_test_parent("bwrap-existing-metadata-");
+            let workspace = parent.path().join("workspace");
+            std::fs::create_dir_all(workspace.join(".git")).unwrap();
+            std::fs::write(workspace.join(".git/config"), "[core]\n").unwrap();
+            let command = "cat .git/config > copy; printf x >> .git/config; mkdir .git/hooks; \
+                           printf ok > written";
+            let context = workspace_write_context(command, &workspace, &[]);
+            if !bubblewrap_runs(&context) {
+                return;
+            }
+
+            run(crate::sandbox::workspace_write_bash_command(context));
+
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("copy")).unwrap(),
+                "[core]\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.join(".git/config")).unwrap(),
+                "[core]\n"
+            );
+            assert!(!workspace.join(".git/hooks").exists());
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("written")).unwrap(),
+                "ok"
+            );
+        }
+
+        /// git passes over the empty `.git` the sandbox keeps in a
+        /// workspace inside a repository, inside the sandbox and outside.
+        #[test]
+        fn a_workspace_inside_a_repository_stays_in_it() {
+            let parent = crate::sandbox::sandbox_test_parent("bwrap-subfolder-workspace-");
+            let repo = parent.path().join("repo");
+            let workspace = repo.join("sub");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let repo = repo.canonicalize().unwrap();
+            let git = |cwd: &Path, args: &[&str]| {
+                let mut command = Command::new("git");
+                command.current_dir(cwd).args(args);
+                run(command)
+            };
+            git(&repo, &["init", "-q"]);
+            let command = "git rev-parse --show-toplevel > top";
+            let context = workspace_write_context(command, &workspace, &[]);
+            if !bubblewrap_runs(&context) {
+                return;
+            }
+
+            run(crate::sandbox::workspace_write_bash_command(context));
+
+            assert!(is_empty_folder(&workspace.join(".git")));
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("top"))
+                    .unwrap()
+                    .trim_end(),
+                repo.display().to_string()
+            );
+            let outside = git(&workspace, &["rev-parse", "--show-toplevel"]);
+            assert_eq!(
+                String::from_utf8_lossy(&outside.stdout).trim_end(),
+                repo.display().to_string()
+            );
+        }
+
+        #[test]
+        fn a_read_only_command_cannot_make_protected_folders_in_its_output_root() {
+            let parent = crate::sandbox::sandbox_test_parent("bwrap-read-only-output-");
+            let workspace = parent.path().join("workspace");
+            let output = parent.path().join("output");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&output).unwrap();
+            let output = output.canonicalize().unwrap();
+            let roots = [output.clone()];
+            let command = format!(
+                "mkdir {output}/.git; printf x > {output}/.git/config; printf ok > {output}/written",
+                output = output.display()
+            );
+            let context = ReadOnlySandboxCommandContext {
+                pinned_root: None,
+                command: &command,
+                cwd: &workspace,
+                readable_roots: &[],
+                additional_roots: &roots,
+                metadata_writable_roots: &[],
+                denied_roots: &[],
+                network_access: false,
+                allow_global_read: true,
+                allowed_unix_socket_roots: &[],
+            };
+            let decision = crate::sandbox::enforcement_decision();
+            if decision.state != EnforcementState::Enforced
+                || decision.backend != "bwrap"
+                || crate::sandbox::read_only_policy_refusal(&context, &decision).is_some()
+            {
+                return;
+            }
+
+            run(crate::sandbox::read_only_bash_command(context));
+
+            assert_eq!(
+                std::fs::read_to_string(output.join("written")).unwrap(),
+                "ok"
+            );
+            assert!(is_empty_folder(&output.join(".git")));
+            assert!(!workspace.join(".git").exists());
+        }
+
+        /// Where bubblewrap cannot run and only Landlock works, as in a
+        /// default Docker container, a command that may write is refused,
+        /// and the refusal says what would let it run.
+        #[test]
+        fn a_landlock_only_host_refuses_a_workspace_write_command() {
+            let decision = crate::sandbox::enforcement_decision();
+            if decision.state != EnforcementState::Enforced
+                || decision.backend != "landlock+seccomp"
+            {
+                return;
+            }
+            let parent = crate::sandbox::sandbox_test_parent("landlock-workspace-write-");
+            let workspace = parent.path().join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let context = workspace_write_context("printf ok > written", &workspace, &[]);
+            assert!(crate::sandbox::workspace_write_policy_refusal(&context, &decision).is_some());
+
+            let output = crate::sandbox::workspace_write_bash_command(context)
+                .output()
+                .unwrap();
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(126), "{stderr}");
+            assert!(stderr.contains("bubblewrap"), "{stderr}");
+            assert!(stderr.contains("full-auto"), "{stderr}");
+            assert!(!workspace.join("written").exists());
+            assert!(!workspace.join(".git").exists());
         }
     }
 

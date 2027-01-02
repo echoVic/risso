@@ -272,7 +272,9 @@ writing or a `request_permissions` approval opened at any point while Risso
 runs, the workspace's own included: the `subagent` call fails instead, and a
 worktree made before such a grant is kept when its subagent finishes. The git
 Risso runs for this is the first `git` on `PATH` in a folder outside every
-folder those commands can write; when there is none, the call fails too.
+folder those commands can write; when there is none, the call fails too. Where
+commands run without a sandbox (by default in `full-auto`), none of these limits
+apply: the worktree is made in any repository, as the commands themselves could.
 
 ## Credentials
 
@@ -296,7 +298,8 @@ presence and source only; it never emits the credential value.
 
 The shells and commands the agent runs never inherit `RISSO_API_KEY` (or `ORCA_API_KEY`),
 `DEEPSEEK_API_KEY` or `BRAVE_SEARCH_API_KEY`, so a command that prints its
-environment cannot reveal them. If your own project's tests read one of these
+environment cannot reveal them. Neither do hooks, `--verifier` commands and the
+installer Risso starts when you choose to update it. If your own project's tests read one of these
 variables, give them the value another way, such as a project `.env` file or a
 differently named variable.
 

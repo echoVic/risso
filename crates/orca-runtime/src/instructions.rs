@@ -709,7 +709,7 @@ fn find_project_root(cwd: &Path) -> Option<PathBuf> {
         .flatten()
     {
         for candidate in start.ancestors() {
-            if candidate.join(".git").exists()
+            if orca_core::project_dirs::has_git_marker(candidate)
                 || candidate.join("Cargo.toml").exists()
                 || candidate.join("package.json").exists()
             {
@@ -827,6 +827,7 @@ mod tests {
         let project = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
         fs::create_dir(project.path().join(".git")).unwrap();
+        fs::write(project.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::create_dir(project.path().join("src")).unwrap();
         fs::write(project.path().join("AGENTS.md"), "Root rules").unwrap();
         fs::write(project.path().join("src/one.txt"), "one").unwrap();
@@ -1674,6 +1675,18 @@ mod tests {
         let block = instructions.to_system_prompt_block().unwrap();
 
         assert!(block.contains("Before\nShared instruction\nAfter"));
+    }
+
+    #[test]
+    fn the_project_root_passes_over_an_empty_git_folder() {
+        let project = TempDir::new().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let workspace = root.join("packages").join("app");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+
+        assert_eq!(find_project_root(&workspace), Some(root));
     }
 
     #[test]

@@ -539,7 +539,8 @@ impl InteractiveSession {
         let hooks = HookRunner::new_with_capabilities(
             config.hooks.clone(),
             orca_core::capability::CapabilitySet::for_approval_mode(config.approval_mode),
-        );
+        )
+        .with_host_program_guard(crate::server::host_program_guard_roots(config, &cwd));
         let sections = agent_common::build_agent_system_prompt_sections(
             &cwd,
             config,

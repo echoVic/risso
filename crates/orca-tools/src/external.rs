@@ -161,10 +161,15 @@ pub fn execute_external_tool_with_policy_or_cancel_with_profile(
         shell_timeout,
         execution_profile,
         None,
+        None,
         should_cancel,
     )
 }
 
+/// Runs an external tool for a session. `host_program_guard` is the folders
+/// the session's sandboxed commands can write, or `None` where they run
+/// without a sandbox: the tool's shell is not looked up there and its search
+/// path leaves them out ([`process::host_shell`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_in_session(
     config: &ExternalToolConfig,
@@ -174,24 +179,25 @@ pub(crate) fn execute_in_session(
     shell_timeout: Option<Duration>,
     execution_profile: orca_core::capability::ExecutionProfile,
     spill_dir: Option<&Path>,
+    host_program_guard: Option<&[PathBuf]>,
     should_cancel: impl Fn() -> bool,
 ) -> ToolResult {
     let args = request.raw_arguments.as_deref().unwrap_or("{}");
-    let shell =
-        match orca_platform::shell::ShellResolver::for_current_host().resolve_from_environment() {
-            Ok(shell) => shell,
-            Err(error) => {
-                return ToolResult::failed(
-                    request,
-                    format!(
-                        "external tool '{}' could not resolve the host shell: {error}",
-                        config.name
-                    ),
-                    None,
-                );
-            }
-        };
+    let shell = match process::host_shell(host_program_guard) {
+        Ok(shell) => shell,
+        Err(error) => {
+            return ToolResult::failed(
+                request,
+                format!(
+                    "external tool '{}' could not resolve the host shell: {error}",
+                    config.name
+                ),
+                None,
+            );
+        }
+    };
     let mut command = process::shell_command(&shell, &config.command);
+    process::narrow_search_path(&mut command, host_program_guard);
     command
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -540,6 +546,55 @@ schema = { env = { type = "string", description = "environment" } }
                 "{content:?}"
             );
         }
+    }
+
+    /// Where the session's commands run in a sandbox, an external tool's
+    /// search path leaves out the folders they can write, and its shell is
+    /// not looked up there; elsewhere the search path is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn an_external_tool_searches_no_folder_the_sessions_commands_can_write() {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let Some(guarded) = std::env::split_paths(&inherited)
+            .find(|folder| folder.is_absolute() && folder.is_dir())
+        else {
+            eprintln!("skipped: the search path holds no absolute folder");
+            return;
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = ExternalToolConfig {
+            name: "print_path".to_string(),
+            description: "prints its search path".to_string(),
+            action_kind: ActionKind::Read,
+            command: "printf '%s' \"$PATH\"".to_string(),
+            schema: serde_json::json!({}),
+        };
+        let request = ToolRequest {
+            id: "external-path".to_string(),
+            name: ToolName::External("print_path".to_string()),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let search_path = |guard: Option<&[PathBuf]>| {
+            let result = execute_in_session(
+                &config,
+                &request,
+                dir.path(),
+                ToolOutputTruncation::bytes(64 * 1024),
+                Some(Duration::from_secs(30)),
+                orca_core::capability::ExecutionProfile::Workspace,
+                None,
+                guard,
+                || false,
+            );
+            assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+            std::env::split_paths(result.output.as_deref().unwrap_or_default()).collect::<Vec<_>>()
+        };
+
+        let narrowed = search_path(Some(std::slice::from_ref(&guarded)));
+        assert!(!narrowed.contains(&guarded), "{narrowed:?}");
+        assert!(search_path(None).contains(&guarded));
     }
 
     #[test]

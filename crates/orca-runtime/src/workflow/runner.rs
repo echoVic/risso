@@ -2478,7 +2478,8 @@ impl WorkflowRunner {
         let hooks = HookRunner::new_with_capabilities(
             self.config.hooks.clone(),
             orca_core::capability::CapabilitySet::for_approval_mode(self.config.approval_mode),
-        );
+        )
+        .with_host_program_guard(crate::server::host_program_guard_roots(&self.config, cwd));
         let child_request = ChildAgentRequest {
             prompt: call.prompt.clone(),
             subagent_type: SubagentType::General,

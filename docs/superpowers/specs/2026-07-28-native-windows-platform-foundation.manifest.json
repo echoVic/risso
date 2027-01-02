@@ -928,7 +928,7 @@
       "linux-sandbox-shells",
       "crates/orca-tools/src/sandbox/linux.rs",
       "unix_shell_spawn",
-      2,
+      1,
       "windows-sandbox-plan"
     ],
     [
@@ -1166,7 +1166,7 @@
       "sandbox-unix-api",
       "crates/orca-tools/src/sandbox/mod.rs",
       "unix_std_api",
-      4,
+      5,
       "windows-sandbox-plan"
     ],
     [

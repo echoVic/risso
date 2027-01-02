@@ -677,11 +677,7 @@ pub(crate) fn announce_runtime_ready(
             updates,
             control.prompt_queue_event_sender(),
             stop.clone(),
-            move |title, message| {
-                if notification_control.desktop_notifications_enabled() {
-                    let _ = orca_runtime::notify::notify(title, message);
-                }
-            },
+            move |title, message| notification_control.notify_desktop(title, message),
             |watcher| {
                 std::thread::Builder::new()
                     .name("orca-tui-alarms".to_string())

@@ -1441,6 +1441,58 @@ mod tests {
     }
 
     #[test]
+    fn metadata_grant_cannot_create_missing_read_only_paths() {
+        assert_seatbelt_available();
+        let parent = crate::sandbox::sandbox_test_parent("seatbelt-git-grant-missing-");
+        let workspace = parent.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".git/objects")).unwrap();
+        let git_dir = workspace.join(".git").canonicalize().unwrap();
+        // The runtime's list for a granted `.git`; none of these exist yet.
+        let read_only = [
+            "commondir",
+            "worktrees",
+            "objects/info/alternates",
+            "modules",
+        ]
+        .map(|name| git_dir.join(name));
+
+        let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            pinned_root: None,
+            command: "printf ok > .git/probe; printf ../x > .git/commondir; mkdir -p .git/worktrees/w .git/objects/info .git/modules/m; printf ../x > .git/objects/info/alternates; printf ok > .git/objects/info/packs; true",
+            cwd: &workspace,
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: std::slice::from_ref(&git_dir),
+            metadata_read_only_paths: &read_only,
+            denied_roots: &[],
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        })
+        .output()
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("probe")).unwrap(),
+            "ok"
+        );
+        for path in &read_only {
+            assert!(!path.exists(), "{} was created", path.display());
+        }
+        // What `git gc` writes beside them stays writable.
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("objects/info/packs")).unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
     fn workspace_write_profile_general_root_cannot_override_metadata_protection() {
         let workspace = TempDir::new().unwrap();
         let git_dir = workspace.path().join(".git");

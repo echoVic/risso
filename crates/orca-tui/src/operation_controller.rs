@@ -548,14 +548,19 @@ impl TuiSurfaceTaskControl {
         self.lock_hosted().settings_config = Some(config);
     }
 
-    pub(crate) fn desktop_notifications_enabled(&self) -> bool {
-        let config = self.lock_hosted().settings_config.clone();
-        config.is_some_and(|config| {
-            config
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .desktop_notifications
-        })
+    /// Shows a desktop notification when the session's settings turn them
+    /// on, for those settings ([`orca_runtime::notify::notify_for`]).
+    pub(crate) fn notify_desktop(&self, title: &str, message: &str) {
+        let Some(config) = self.lock_hosted().settings_config.clone() else {
+            return;
+        };
+        let config = config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if config.desktop_notifications {
+            let _ = orca_runtime::notify::notify_for(&config, title, message);
+        }
     }
 
     pub(crate) fn restrict_hosted_settings(&self, restricted: bool) {

@@ -6,7 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use orca_platform::fs::PathPolicy;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LocalFree,
+    CloseHandle, ERROR_SUCCESS, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GetLastError, HANDLE,
+    HLOCAL, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SET_ACCESS, SetEntriesInAclW,
@@ -16,18 +17,24 @@ use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, AdjustTokenPrivileges, CopySid, CreateRestrictedToken, CreateWellKnownSid,
-    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, FreeSid, GetLengthSid, GetTokenInformation,
-    LUA_TOKEN, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SID_AND_ATTRIBUTES,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    TokenDefaultDacl, TokenGroups, WRITE_RESTRICTED,
+    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, AddAce, AdjustTokenPrivileges,
+    CopySid, CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+    DISABLE_MAX_PRIVILEGE, DeriveCapabilitySidsFromName, FreeSid, GetAce, GetAclInformation,
+    GetLengthSid, GetSecurityDescriptorControl, GetSidIdentifierAuthority, GetTokenInformation,
+    INHERITED_ACE, InitializeAcl, IsValidSid, LUA_TOKEN, LookupPrivilegeValueW,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED,
+    SECURITY_APP_PACKAGE_AUTHORITY, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenDefaultDacl, TokenGroups,
+    WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
+};
 
 use crate::{CapabilityStore, SandboxFilesystemMode, WindowsSandboxError, WindowsSandboxPlan};
 
@@ -37,19 +44,41 @@ const CONTAINER_INHERIT_ACE: u32 = 0x02;
 const OBJECT_INHERIT_ACE: u32 = 0x01;
 const TOKEN_DEFAULT_DACL_CLASS: TOKEN_INFORMATION_CLASS = TokenDefaultDacl;
 const SE_GROUP_LOGON_ID: u32 = 0xc000_0000;
+/// The AppContainer profile whose package SID every AppContainer plan runs
+/// as. Its access entries are for reading only: each plan writes through
+/// the write capabilities of its own roots.
+const PROFILE_NAME: &str = "Risso.WindowsSandbox.v2";
+/// The start of the capability name an AppContainer plan holds to write one
+/// root; the rest names the root.
+const WRITE_CAPABILITY_PREFIX: &str = "Risso.WindowsSandbox.Write.";
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+/// What an AppContainer keeps in a protected metadata folder: reading it.
+const PACKAGE_READ_RIGHTS: u32 =
+    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
 
 pub struct PreparedSecurity {
     token: OwnedHandle,
+    /// The plan's protected folders, held without delete sharing until the
+    /// command is done with them.
+    held: Vec<orca_platform::fs::VerifiedPath>,
 }
 
 pub struct AppContainerSecurity {
     app_sid: LocalSid,
     capability_sids: Vec<LocalSid>,
+    /// The plan's protected folders, held without delete sharing until the
+    /// command is done with them.
+    held: Vec<orca_platform::fs::VerifiedPath>,
 }
 
 impl PreparedSecurity {
     pub(super) fn token_handle(&self) -> HANDLE {
         self.token.raw()
+    }
+
+    pub(super) fn take_held(&mut self) -> Vec<orca_platform::fs::VerifiedPath> {
+        std::mem::take(&mut self.held)
     }
 }
 
@@ -60,6 +89,10 @@ impl AppContainerSecurity {
 
     pub(super) fn capability_sids(&self) -> Vec<*mut c_void> {
         self.capability_sids.iter().map(LocalSid::as_ptr).collect()
+    }
+
+    pub(super) fn take_held(&mut self) -> Vec<orca_platform::fs::VerifiedPath> {
+        std::mem::take(&mut self.held)
     }
 }
 
@@ -118,30 +151,58 @@ pub fn prepare_security(
         .map(|((root, _), sid)| (root.as_path(), sid.as_ptr()))
         .collect::<Vec<_>>();
     apply_plan_acls(plan, &sid_ptrs, &writable_acl_sids)?;
+    let held = hold_denied_roots(plan)?;
 
     let token = create_restricted_token(&sid_ptrs)?;
-    Ok(PreparedSecurity { token })
+    Ok(PreparedSecurity { token, held })
 }
 
+/// The security of an AppContainer command under `plan`. Every plan runs as
+/// one package SID, whose access entries only ever allow reading. A plan
+/// writes a root through that root's write capability
+/// ([`write_capability_sid`]), which the command holds only while the root
+/// is one of the plan's writable roots: what an earlier plan was let write
+/// stays out of reach of a later one that was not. The plan's protected
+/// folders keep no write right for any AppContainer
+/// ([`withhold_package_writes`]).
 pub fn prepare_appcontainer_security(
     plan: &WindowsSandboxPlan,
 ) -> Result<AppContainerSecurity, WindowsSandboxError> {
     let app_sid = appcontainer_sid()?;
-    let capability_sids = if plan.network_access {
+    let mut capability_sids = if plan.network_access {
         vec![LocalSid::from_string("S-1-15-3-1")?]
     } else {
         Vec::new()
     };
-    let app_sid_ptr = app_sid.as_ptr();
-    let writable_acl_sids = plan
-        .writable_roots
-        .iter()
-        .map(|root| (root.as_path(), app_sid_ptr))
-        .collect::<Vec<_>>();
-    apply_plan_acls(plan, &[app_sid_ptr], &writable_acl_sids)?;
+    for root in &plan.readable_roots {
+        ensure_acl_entry(
+            root,
+            app_sid.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            SET_ACCESS,
+            true,
+        )?;
+    }
+    for root in &plan.writable_roots {
+        let capability = write_capability_sid(root)?;
+        ensure_acl_entry(
+            root,
+            capability.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE,
+            SET_ACCESS,
+            true,
+        )?;
+        capability_sids.push(capability);
+    }
+    for denied in &plan.denied_roots {
+        make_denied_root(denied)?;
+        withhold_package_writes(denied)?;
+    }
+    let held = hold_denied_roots(plan)?;
     Ok(AppContainerSecurity {
         app_sid,
         capability_sids,
+        held,
     })
 }
 
@@ -177,15 +238,7 @@ fn apply_plan_acls(
         )?;
     }
     for denied in &plan.denied_roots {
-        if !denied.exists() {
-            if is_optional_metadata_root(denied) {
-                continue;
-            }
-            return Err(WindowsSandboxError::InvalidPolicy(format!(
-                "denied root does not exist: {}",
-                denied.display()
-            )));
-        }
+        make_denied_root(denied)?;
         for sid in readable_sids {
             ensure_acl_entry(
                 denied,
@@ -205,20 +258,37 @@ fn appcontainer_sid() -> Result<LocalSid, WindowsSandboxError> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Other processes make the profile too: Windows fails their calls in
+    // odd ways while one is making it, so one makes it at a time.
+    let _across_processes = ProfileMutex::acquire()?;
 
-    const PROFILE_NAME: &str = "Orca.WindowsSandbox.v1";
     const ERROR_ALREADY_EXISTS_HRESULT: i32 = 0x8007_00b7_u32 as i32;
+    // A profile another process made just before can still fail the call
+    // for a moment (ERROR_BAD_ENVIRONMENT, E_UNEXPECTED).
+    const ATTEMPTS: u32 = 20;
     let name = wide(PROFILE_NAME);
     let mut sid = std::ptr::null_mut();
-    let created = unsafe {
-        CreateAppContainerProfile(
-            name.as_ptr(),
-            name.as_ptr(),
-            name.as_ptr(),
-            std::ptr::null(),
-            0,
-            &mut sid,
-        )
+    let mut attempt = 0;
+    let created = loop {
+        attempt += 1;
+        let created = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if created >= 0 || created == ERROR_ALREADY_EXISTS_HRESULT || attempt == ATTEMPTS {
+            break created;
+        }
+        if !sid.is_null() {
+            unsafe { FreeSid(sid) };
+            sid = std::ptr::null_mut();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     };
     if created >= 0 && !sid.is_null() {
         return Ok(LocalSid::from_appcontainer(sid));
@@ -246,11 +316,321 @@ fn appcontainer_sid() -> Result<LocalSid, WindowsSandboxError> {
     }
 }
 
+/// A mutex named for the AppContainer profile, held by one process at a
+/// time while it makes or looks up the profile.
+struct ProfileMutex {
+    handle: OwnedHandle,
+}
+
+impl ProfileMutex {
+    fn acquire() -> Result<Self, WindowsSandboxError> {
+        const WAIT_ABANDONED: u32 = 0x80;
+        const WAIT_OBJECT_0: u32 = 0;
+        let name = wide(&format!("Local\\{PROFILE_NAME}.profile"));
+        let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if raw.is_null() {
+            return Err(win32("CreateMutexW", unsafe { GetLastError() }));
+        }
+        let handle = OwnedHandle::new(raw);
+        // A process that ended while holding it leaves it abandoned, which
+        // hands it over too.
+        match unsafe { WaitForSingleObject(handle.raw(), 30_000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { handle }),
+            _ => Err(WindowsSandboxError::InvalidState(
+                "another process kept making the Windows sandbox profile".to_string(),
+            )),
+        }
+    }
+}
+
+impl Drop for ProfileMutex {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.handle.raw()) };
+    }
+}
+
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn is_optional_metadata_root(path: &Path) -> bool {
+/// The capability SID an AppContainer command holds to write `root`,
+/// derived from a name for the root: every plan that may write the root
+/// holds the same one, and no other command holds it.
+fn write_capability_sid(root: &Path) -> Result<LocalSid, WindowsSandboxError> {
+    use sha2::{Digest, Sha256};
+
+    let identity = orca_platform::fs::PathIdentity::windows(&root.to_string_lossy())?;
+    let digest = Sha256::digest(identity.storage_key().as_bytes());
+    let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    derived_capability_sid(&format!("{WRITE_CAPABILITY_PREFIX}{key}"))
+}
+
+/// The capability SID Windows derives from the capability name `name`.
+fn derived_capability_sid(name: &str) -> Result<LocalSid, WindowsSandboxError> {
+    let name = wide(name);
+    let mut group_sids: *mut PSID = std::ptr::null_mut();
+    let mut group_count = 0u32;
+    let mut sids: *mut PSID = std::ptr::null_mut();
+    let mut count = 0u32;
+    let derived = unsafe {
+        DeriveCapabilitySidsFromName(
+            name.as_ptr(),
+            &mut group_sids,
+            &mut group_count,
+            &mut sids,
+            &mut count,
+        )
+    };
+    if derived == 0 {
+        return Err(win32("DeriveCapabilitySidsFromName", unsafe {
+            GetLastError()
+        }));
+    }
+    // Each SID and both arrays are the caller's to free.
+    let take = |array: *mut PSID, count: u32| -> Vec<*mut c_void> {
+        let sids = (0..count as usize)
+            .map(|index| unsafe { *array.add(index) })
+            .collect();
+        free_local(array.cast());
+        sids
+    };
+    for group in take(group_sids, group_count) {
+        free_local(group);
+    }
+    let mut sids = take(sids, count).into_iter();
+    let Some(first) = sids.next() else {
+        return Err(WindowsSandboxError::InvalidState(
+            "Windows derived no capability SID".to_string(),
+        ));
+    };
+    for rest in sids {
+        free_local(rest);
+    }
+    Ok(LocalSid {
+        raw: first,
+        allocator: SidAllocator::Local,
+    })
+}
+
+/// Checks that the plan's protected root `denied` exists, making the
+/// protected metadata folder (`.git`, `.agents` or `.codex`) where the
+/// workspace has none, so that it is protected before a command starts.
+fn make_denied_root(denied: &Path) -> Result<(), WindowsSandboxError> {
+    if denied.exists() {
+        return Ok(());
+    }
+    if !is_protected_metadata_root(denied) {
+        return Err(WindowsSandboxError::InvalidPolicy(format!(
+            "denied root does not exist: {}",
+            denied.display()
+        )));
+    }
+    create_metadata_placeholder(denied)
+}
+
+/// Opens each of the plan's protected roots without delete sharing: while
+/// the handles are open, neither a command nor anything else renames or
+/// removes them, and so none is swapped for one made without their access
+/// entries. What is inside stays as the entries leave it.
+fn hold_denied_roots(
+    plan: &WindowsSandboxPlan,
+) -> Result<Vec<orca_platform::fs::VerifiedPath>, WindowsSandboxError> {
+    // Only `.git`, `.agents` and `.codex`: a file a permission profile
+    // denies stays one the person can save by replacing it.
+    plan.denied_roots
+        .iter()
+        .filter(|denied| is_protected_metadata_root(denied))
+        .map(|denied| {
+            // An open takes part in the sharing check only with data access.
+            PathPolicy::windows_sandbox()
+                .open_no_follow_held(denied, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+                .map_err(WindowsSandboxError::from)
+        })
+        .collect()
+}
+
+/// Takes every right but reading from every AppContainer in `path`, a
+/// protected metadata folder or file: its access list stops inheriting and
+/// keeps the entries it has, with each one that allows an app package (a
+/// package or capability SID, which is what an AppContainer's access check
+/// matches) cut down to reading. The other entries, the person's among them,
+/// are kept as they are, and what is inside inherits the result. Nothing is
+/// written when the list already is so.
+fn withhold_package_writes(path: &Path) -> Result<(), WindowsSandboxError> {
+    let verified = PathPolicy::windows_sandbox()
+        .open_no_follow_with_access(path, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)?;
+    let handle = verified.file().as_raw_handle() as HANDLE;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    let code = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(win32("GetSecurityInfo", code));
+    }
+    let result = withhold_in(handle, dacl, descriptor, path);
+    free_local(descriptor);
+    result
+}
+
+fn withhold_in(
+    handle: HANDLE,
+    dacl: *mut ACL,
+    descriptor: *mut c_void,
+    path: &Path,
+) -> Result<(), WindowsSandboxError> {
+    if dacl.is_null() {
+        return Err(WindowsSandboxError::InvalidPolicy(format!(
+            "the protected folder {} has no access list",
+            path.display()
+        )));
+    }
+    let mut control = 0u16;
+    let mut descriptor_revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut descriptor_revision) }
+        == 0
+    {
+        return Err(win32("GetSecurityDescriptorControl", unsafe {
+            GetLastError()
+        }));
+    }
+    let mut changed = control & SE_DACL_PROTECTED == 0;
+    let mut kept = Vec::new();
+    for mut entry in acl_entries(dacl)? {
+        entry[1] &= !(INHERITED_ACE as u8);
+        if matches!(
+            entry[0],
+            ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+        ) && entry.len() >= 8 + 8
+            && is_app_package_sid(unsafe { entry.as_mut_ptr().add(8) }.cast())
+        {
+            let mask = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+            let mut reduced = mask;
+            if reduced & GENERIC_ALL != 0 {
+                reduced |= GENERIC_READ | GENERIC_EXECUTE;
+            }
+            reduced &= PACKAGE_READ_RIGHTS;
+            if reduced != mask {
+                changed = true;
+            }
+            if reduced == 0 {
+                continue;
+            }
+            entry[4..8].copy_from_slice(&reduced.to_le_bytes());
+        }
+        kept.push(entry);
+    }
+    if !changed {
+        return Ok(());
+    }
+    let size = std::mem::size_of::<ACL>() + kept.iter().map(Vec::len).sum::<usize>();
+    // An ACL and its entries are DWORD aligned.
+    let mut buffer = vec![0u32; size.div_ceil(4)];
+    let acl = buffer.as_mut_ptr().cast::<ACL>();
+    let revision = u32::from(unsafe { (*dacl).AclRevision });
+    if unsafe { InitializeAcl(acl, (buffer.len() * 4) as u32, revision) } == 0 {
+        return Err(win32("InitializeAcl", unsafe { GetLastError() }));
+    }
+    for entry in &kept {
+        if unsafe {
+            AddAce(
+                acl,
+                revision,
+                u32::MAX,
+                entry.as_ptr().cast(),
+                entry.len() as u32,
+            )
+        } == 0
+        {
+            return Err(win32("AddAce", unsafe { GetLastError() }));
+        }
+    }
+    let code = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl,
+            std::ptr::null_mut(),
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(win32("SetSecurityInfo", code));
+    }
+    Ok(())
+}
+
+/// A copy of each entry of `dacl`, in order.
+fn acl_entries(dacl: *mut ACL) -> Result<Vec<Vec<u8>>, WindowsSandboxError> {
+    let mut information = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut information).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(win32("GetAclInformation", unsafe { GetLastError() }));
+    }
+    (0..information.AceCount)
+        .map(|index| {
+            let mut entry: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, index, &mut entry) } == 0 || entry.is_null() {
+                return Err(win32("GetAce", unsafe { GetLastError() }));
+            }
+            let size = usize::from(unsafe { (*entry.cast::<ACE_HEADER>()).AceSize });
+            Ok(unsafe { std::slice::from_raw_parts(entry.cast::<u8>(), size) }.to_vec())
+        })
+        .collect()
+}
+
+/// Whether `sid` is an app package's: a package SID or a capability SID,
+/// what an AppContainer's access check matches.
+fn is_app_package_sid(sid: PSID) -> bool {
+    if unsafe { IsValidSid(sid) } == 0 {
+        return false;
+    }
+    let authority = unsafe { GetSidIdentifierAuthority(sid) };
+    !authority.is_null() && unsafe { (*authority).Value } == SECURITY_APP_PACKAGE_AUTHORITY.Value
+}
+
+/// Makes the protected metadata folder `path` (`.git`, `.agents` or
+/// `.codex`), empty, where the workspace has none, so that its protection is
+/// in place before a command starts. Something made at the same path in
+/// between is kept; the protection then applies to it, and its opening
+/// refuses a link there.
+fn create_metadata_placeholder(path: &Path) -> Result<(), WindowsSandboxError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(WindowsSandboxError::Io(io::Error::new(
+            error.kind(),
+            format!(
+                "cannot make the protected folder {}: {error}",
+                path.display()
+            ),
+        ))),
+    }
+}
+
+fn is_protected_metadata_root(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
@@ -311,11 +691,23 @@ fn ensure_acl_entry(
         free_local(security_descriptor);
         return Err(win32("SetEntriesInAclW", code));
     }
+    // An access list kept from inheriting (a protected folder's) stays so.
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    let protected =
+        unsafe { GetSecurityDescriptorControl(security_descriptor, &mut control, &mut revision) }
+            != 0
+            && control & SE_DACL_PROTECTED != 0;
+    let information = if protected {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION
+    };
     let code = unsafe {
         SetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            information,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             new_dacl,

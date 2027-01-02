@@ -268,8 +268,10 @@ impl RuntimePermissionRequestHandler for AllowRequestedPermissions {
 static METADATA_OPENED_BY_APPROVALS: std::sync::Mutex<Vec<PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Records that an approval opened `folder` for writing.
-fn note_metadata_opened(folder: &Path) {
+/// Records that an approval, or a permission profile, opened `folder` for
+/// writing. It stays recorded after the profile changes: what was writable
+/// once may already hold a planted config.
+pub(crate) fn note_metadata_opened(folder: &Path) {
     let mut opened = METADATA_OPENED_BY_APPROVALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -282,6 +284,34 @@ fn note_metadata_opened(folder: &Path) {
 /// in this process so far.
 pub(crate) fn metadata_opened_by_approvals() -> Vec<PathBuf> {
     METADATA_OPENED_BY_APPROVALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// The other folders a `request_permissions` approval opened for writing in
+/// this process, in any turn. What a command wrote there meanwhile stays
+/// too, so git and the other programs Risso runs outside the sandbox treat
+/// them as folders the session's commands can change for as long as the
+/// process runs (see [`crate::server::git_trust_for_cwd`]).
+static WRITE_OPENED_BY_APPROVALS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Records that an approval opened `folder`, an ordinary folder, for
+/// writing.
+pub(crate) fn note_write_opened(folder: &Path) {
+    let mut opened = WRITE_OPENED_BY_APPROVALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !opened.iter().any(|known| known == folder) {
+        opened.push(folder.to_path_buf());
+    }
+}
+
+/// The ordinary folders a `request_permissions` approval opened for writing
+/// in this process so far.
+pub(crate) fn write_opened_by_approvals() -> Vec<PathBuf> {
+    WRITE_OPENED_BY_APPROVALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
@@ -404,6 +434,7 @@ impl TurnPermissionOverlay {
 
     pub fn merge(&mut self, other: &Self) {
         for root in &other.additional_working_directories {
+            note_write_opened(root);
             if !self.additional_working_directories.contains(root) {
                 self.additional_working_directories.push(root.clone());
             }
@@ -452,6 +483,7 @@ impl TurnPermissionOverlay {
 
     pub(crate) fn apply_delta(&mut self, delta: &TurnPermissionOverlayDelta) {
         for root in &delta.additional_working_directories {
+            note_write_opened(root);
             if !self.additional_working_directories.contains(root) {
                 self.additional_working_directories.push(root.clone());
             }
@@ -509,8 +541,11 @@ impl TurnPermissionOverlay {
                             self.metadata_writable_directories.push(root.clone());
                         }
                     }
-                } else if !self.additional_working_directories.contains(root) {
-                    self.additional_working_directories.push(root.clone());
+                } else {
+                    note_write_opened(root);
+                    if !self.additional_working_directories.contains(root) {
+                        self.additional_working_directories.push(root.clone());
+                    }
                 }
             }
         }

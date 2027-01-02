@@ -1212,7 +1212,7 @@ mod tests {
             );
             return;
         }
-        fs::create_dir(cwd.join(".git")).unwrap();
+        crate::mark_repository(cwd);
         fs::write(cwd.join("excludes"), "notes.txt\n").unwrap();
         fs::write(cwd.join("notes.txt"), "needle").unwrap();
         let result = execute(&grep_request(r#"{"pattern":"needle"}"#), cwd, 4096);
@@ -1224,7 +1224,7 @@ mod tests {
     fn a_symlinked_ignore_file_pointing_outside_is_not_read() {
         let fixture = crate::workspace_tempdir().unwrap();
         let cwd = fixture.path().join("workspace");
-        fs::create_dir_all(cwd.join(".git")).unwrap();
+        crate::mark_repository(&cwd);
         fs::write(cwd.join("notes.txt"), "needle\n").unwrap();
         let outside = fixture.path().join("rules");
         fs::write(&outside, "notes.txt\n").unwrap();
@@ -1242,7 +1242,7 @@ mod tests {
     fn the_global_excludes_file_still_filters() {
         let fixture = crate::workspace_tempdir().unwrap();
         let cwd = fixture.path().join("workspace");
-        fs::create_dir_all(cwd.join(".git")).unwrap();
+        crate::mark_repository(&cwd);
         fs::write(cwd.join("excluded.txt"), "needle\n").unwrap();
         fs::write(cwd.join("visible.txt"), "needle\n").unwrap();
         let excludes = fixture.path().join("global-excludes");
@@ -1292,6 +1292,7 @@ mod tests {
     fn repository_excludes_apply_when_the_workspace_is_a_subdirectory() {
         let fixture = crate::workspace_tempdir().unwrap();
         let cwd = fixture.path().join("src");
+        crate::mark_repository(fixture.path());
         let info = fixture.path().join(".git/info");
         fs::create_dir_all(&info).unwrap();
         fs::create_dir(&cwd).unwrap();
@@ -1313,7 +1314,7 @@ mod tests {
         let repo = fixture.path().join("repo");
         let parent = repo.join("src");
         let cwd = parent.join("workspace");
-        fs::create_dir_all(repo.join(".git")).unwrap();
+        crate::mark_repository(&repo);
         fs::create_dir_all(&cwd).unwrap();
         fs::write(fixture.path().join(".ignore"), "visible.txt\n").unwrap();
         fs::write(
@@ -1355,6 +1356,27 @@ mod tests {
                 "restored.txt:1:needle",
                 "visible.txt:1:needle"
             ]
+        );
+    }
+
+    #[test]
+    fn an_empty_git_folder_in_the_workspace_keeps_the_repositorys_ignore_rules() {
+        let fixture = crate::workspace_tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        let cwd = repo.join("packages").join("app");
+        crate::mark_repository(&repo);
+        fs::create_dir_all(cwd.join(".git")).unwrap();
+        fs::write(repo.join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(cwd.join("build")).unwrap();
+        fs::write(cwd.join("build").join("out.txt"), "needle\n").unwrap();
+        fs::write(cwd.join("kept.txt"), "needle\n").unwrap();
+
+        let result = execute(&grep_request(r#"{"pattern":"needle"}"#), &cwd, 4096);
+
+        assert_eq!(
+            result.output.as_deref(),
+            Some("kept.txt:1:needle"),
+            "{result:?}"
         );
     }
 

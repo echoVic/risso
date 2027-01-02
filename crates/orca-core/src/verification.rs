@@ -124,6 +124,11 @@ fn build_verifier_command(shell: &ShellSpec, script: &str) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // A verifier runs the project's own checks: it gets none of Risso's
+    // credentials.
+    for name in orca_platform::process::CREDENTIAL_ENV_VARS {
+        command.env_remove(name);
+    }
     #[cfg(unix)]
     {
         command.process_group(0);
@@ -371,6 +376,28 @@ mod tests {
     /// A folder of its own for one verifier run, removed when dropped.
     fn verifier_folder() -> tempfile::TempDir {
         tempfile::tempdir().expect("create a folder for the verifier")
+    }
+
+    /// A verifier does not inherit Risso's provider keys.
+    #[test]
+    fn a_verifier_gets_none_of_the_provider_keys() {
+        let shell = ShellResolver::new(
+            HostPlatform::new(OperatingSystem::Linux, Architecture::X86_64),
+            |name| (name == "sh").then(|| PathBuf::from("/bin/sh")),
+        )
+        .resolve(None)
+        .expect("resolve sh");
+
+        let command = build_verifier_command(&shell, "true");
+        let removed = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        for name in orca_platform::process::CREDENTIAL_ENV_VARS {
+            assert!(removed.iter().any(|removed| removed == name), "{name}");
+        }
     }
 
     #[test]
