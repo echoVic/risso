@@ -2163,7 +2163,8 @@ mod tests {
                 git_dir.join("modules"),
                 git_dir.join("commondir"),
                 git_dir.join("worktrees"),
-                git_dir.join("objects/info"),
+                git_dir.join("objects/info/alternates"),
+                git_dir.join("objects/info/http-alternates"),
             ]
         );
         assert!(

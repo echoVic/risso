@@ -121,8 +121,9 @@ pub(crate) fn git_dir_writable_in_overlay(
 /// code run outside the sandbox later lives here (hooks, and config's
 /// fsmonitor, hooksPath, pager, aliases, and filters; `modules` holds each
 /// submodule's own; `commondir` and `worktrees` decide where git reads
-/// config and hooks from; `objects/info` names other object stores), and a
-/// commit or merge never writes them. Names missing at launch stay missing:
+/// config and hooks from; `objects/info/alternates` and
+/// `objects/info/http-alternates` name other object stores), and a commit or
+/// merge never writes them. Names missing at launch stay missing:
 /// macOS's sandbox refuses to create them, and on Linux Risso removes any the
 /// command made once it has ended.
 pub(crate) fn read_only_git_metadata(git_dir: &Path) -> Vec<PathBuf> {
@@ -133,7 +134,8 @@ pub(crate) fn read_only_git_metadata(git_dir: &Path) -> Vec<PathBuf> {
         "modules",
         "commondir",
         "worktrees",
-        "objects/info",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
     ]
     .iter()
     .map(|name| git_dir.join(name))

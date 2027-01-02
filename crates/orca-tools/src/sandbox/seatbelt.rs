@@ -1448,12 +1448,17 @@ mod tests {
         std::fs::create_dir_all(workspace.join(".git/objects")).unwrap();
         let git_dir = workspace.join(".git").canonicalize().unwrap();
         // The runtime's list for a granted `.git`; none of these exist yet.
-        let read_only =
-            ["commondir", "worktrees", "objects/info", "modules"].map(|name| git_dir.join(name));
+        let read_only = [
+            "commondir",
+            "worktrees",
+            "objects/info/alternates",
+            "modules",
+        ]
+        .map(|name| git_dir.join(name));
 
         let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
             pinned_root: None,
-            command: "printf ok > .git/probe; printf ../x > .git/commondir; mkdir -p .git/worktrees/w .git/objects/info .git/modules/m; true",
+            command: "printf ok > .git/probe; printf ../x > .git/commondir; mkdir -p .git/worktrees/w .git/objects/info .git/modules/m; printf ../x > .git/objects/info/alternates; printf ok > .git/objects/info/packs; true",
             cwd: &workspace,
             readable_roots: &[],
             additional_roots: &[],
@@ -1480,6 +1485,11 @@ mod tests {
         for path in &read_only {
             assert!(!path.exists(), "{} was created", path.display());
         }
+        // What `git gc` writes beside them stays writable.
+        assert_eq!(
+            std::fs::read_to_string(git_dir.join("objects/info/packs")).unwrap(),
+            "ok"
+        );
     }
 
     #[test]
