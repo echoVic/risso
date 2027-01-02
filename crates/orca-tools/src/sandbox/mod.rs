@@ -1301,7 +1301,7 @@ mod platform {
             let workspace = workspace.canonicalize().unwrap();
             let outside = outside.canonicalize().unwrap();
             let sub = workspace.join("sub");
-            let mut command = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+            let context = WorkspaceWriteSandboxCommandContext {
                 pinned_root: Some(&workspace),
                 command: "echo planted > planted.txt",
                 cwd: &sub,
@@ -1314,7 +1314,12 @@ mod platform {
                 exclude_tmpdir_env_var: true,
                 exclude_slash_tmp: true,
                 allowed_unix_socket_roots: &[],
-            });
+            };
+            if !bubblewrap_runs(&context) {
+                eprintln!("skipped: bubblewrap does not run commands here");
+                return;
+            }
+            let mut command = workspace_write_bash_command(context);
             // The swap lands between the check and bubblewrap's own lookup.
             std::fs::remove_dir(&sub).unwrap();
             std::os::unix::fs::symlink(&outside, &sub).unwrap();
