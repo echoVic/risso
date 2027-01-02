@@ -1292,6 +1292,7 @@ mod tests {
     fn repository_excludes_apply_when_the_workspace_is_a_subdirectory() {
         let fixture = crate::workspace_tempdir().unwrap();
         let cwd = fixture.path().join("src");
+        crate::mark_repository(fixture.path());
         let info = fixture.path().join(".git/info");
         fs::create_dir_all(&info).unwrap();
         fs::create_dir(&cwd).unwrap();
