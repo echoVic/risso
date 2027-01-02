@@ -152,6 +152,107 @@ pub(crate) fn read_project_head(folder: &Path) -> Result<ProjectHead, WorktreeEr
     Ok(ProjectHead { git, commit })
 }
 
+/// The folders the repository at `root` keeps for its linked worktrees, each
+/// with the worktree folder it names: from the repository's own records,
+/// `<common>/worktrees/<id>`, whose `gitdir` names the worktree's `.git`.
+/// Git reads a managed worktree through these, never through the `.git`
+/// file in the worktree's folder, which is in a folder the session's
+/// commands may be able to change.
+pub(crate) fn worktree_admin_dirs(root: &Path) -> Result<Vec<(PathBuf, PathBuf)>, WorktreeError> {
+    let common = location_git_stdout(root, &["rev-parse", "--git-common-dir"])
+        .map_err(WorktreeError::Git)?;
+    let common = Path::new(trim_git_newline(&common));
+    let common = if common.is_absolute() {
+        common.to_path_buf()
+    } else {
+        root.join(common)
+    };
+    Ok(admin_dirs_in(&common))
+}
+
+/// [`worktree_admin_dirs`] of the repository whose common git folder is
+/// `common`.
+fn admin_dirs_in(common: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let admin = entry.path();
+            let named = fs::read_to_string(admin.join("gitdir")).ok()?;
+            let named = Path::new(named.lines().next()?.trim());
+            let dot_git = if named.is_absolute() {
+                named.to_path_buf()
+            } else {
+                admin.join(named)
+            };
+            Some((canonical_path(dot_git.parent()?), canonical_path(&admin)))
+        })
+        .collect()
+}
+
+fn admin_dir_of(admins: &[(PathBuf, PathBuf)], worktree: &Path) -> Option<PathBuf> {
+    let folder = canonical_path(worktree);
+    admins
+        .iter()
+        .find(|(named, _)| *named == folder)
+        .map(|(_, admin)| admin.clone())
+}
+
+/// Whether the `.git` of the worktree at `worktree`, of the project whose
+/// main checkout is `root`, is a file that leads to the folder the
+/// project's repository keeps for that worktree, and back: only then is the
+/// worktree's repository the one its folder claims. Read from the files
+/// alone, without git.
+pub(crate) fn worktree_git_file_is_recorded(root: &Path, worktree: &Path) -> bool {
+    let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir());
+    let is_file = |path: &Path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    let common = root.join(".git");
+    if !is_dir(&common) || !is_file(&worktree.join(".git")) {
+        return false;
+    }
+    let Some(named) = orca_tools::git_guard::own_git_dir(worktree) else {
+        return false;
+    };
+    admin_dir_of(&admin_dirs_in(&common), worktree)
+        .is_some_and(|admin| admin == canonical_path(&named))
+}
+
+/// The changes in the worktree at `path`, read through `admin`, the folder
+/// its repository keeps for it.
+fn worktree_changed_files(admin: &Path, path: &Path) -> Result<usize, WorktreeError> {
+    let git_dir = format!("--git-dir={}", git_argument(admin)?);
+    let work_tree = format!("--work-tree={}", git_argument(path)?);
+    let status = location_git_stdout(
+        path,
+        &[
+            &git_dir,
+            &work_tree,
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+        ],
+    )
+    .map_err(WorktreeError::Git)?;
+    Ok(status.lines().count())
+}
+
+/// `path` as git takes it in an option: on Windows without the `\\?\`
+/// prefix a resolved path has.
+fn git_argument(path: &Path) -> Result<String, WorktreeError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| git_error("status", "the worktree path is not valid UTF-8"))?;
+    #[cfg(windows)]
+    return orca_platform::fs::ordinary_windows_path(text)
+        .map(|path| path.into_owned())
+        .map_err(|error| git_error("status", error));
+    #[cfg(not(windows))]
+    Ok(text.to_owned())
+}
+
 pub(crate) fn changed_files(folder: &Path) -> Result<usize, WorktreeError> {
     let status = location_git_stdout(
         folder,
@@ -317,6 +418,7 @@ fn describe_worktree(
     name: String,
     worktree: GitWorktree,
     branches: &BTreeSet<String>,
+    admins: &[(PathBuf, PathBuf)],
 ) -> Result<OrcaWorktree, WorktreeError> {
     let missing = worktree.prunable || !worktree.path.is_dir();
     let mut branch = worktree.branch;
@@ -330,7 +432,13 @@ fn describe_worktree(
     let changed = if missing {
         0
     } else {
-        changed_files(&worktree.path)?
+        let admin = admin_dir_of(admins, &worktree.path).ok_or_else(|| {
+            git_error(
+                "status",
+                "the repository keeps no record of this worktree's folder",
+            )
+        })?;
+        worktree_changed_files(&admin, &worktree.path)?
     };
     let commits = match &branch {
         Some(branch) => commits_ahead(root, &format!("refs/heads/{branch}"))?,
@@ -361,8 +469,9 @@ pub(crate) fn read_worktrees(project: &Path) -> Result<ProjectWorktrees, Worktre
     let dirs = worktree_dirs(&root);
     let branches = local_branches(&root)?;
     let taken = taken_names(&dirs, &branches)?.into_iter().collect();
+    let admins = worktree_admin_dirs(&root)?;
     let worktrees = managed_worktrees(&root, &dirs)?
-        .map(|(name, worktree)| describe_worktree(&root, name, worktree, &branches))
+        .map(|(name, worktree)| describe_worktree(&root, name, worktree, &branches, &admins))
         .collect::<Result<_, _>>()?;
     Ok(ProjectWorktrees {
         root,
@@ -464,7 +573,15 @@ pub(crate) fn create_worktree(project: &Path, name: &str) -> Result<OrcaWorktree
         },
     );
     let (result, may_have_created_branch) = match addition {
-        Ok(output) if location_write_succeeded(&output) => (changed_files(&path), true),
+        Ok(output) if location_write_succeeded(&output) => (
+            worktree_admin_dirs(&root).and_then(|admins| {
+                let admin = admin_dir_of(&admins, &path).ok_or_else(|| {
+                    git_error(OP, "the repository keeps no record of the new worktree")
+                })?;
+                worktree_changed_files(&admin, &path)
+            }),
+            true,
+        ),
         Ok(output) => {
             let exists = format!("fatal: a branch named '{branch}' already exists");
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -560,7 +677,8 @@ pub(crate) fn remove_worktree(
     }
     let branches = local_branches(&root)?;
     let branch = managed_branch(&name, worktree.branch.as_deref(), &branches);
-    let worktree = describe_worktree(&root, name, worktree, &branches)?;
+    let admins = worktree_admin_dirs(&root)?;
+    let worktree = describe_worktree(&root, name, worktree, &branches, &admins)?;
     if worktree.changed != 0 && !force {
         return Ok(Removal::NeedsConfirmation {
             changed: worktree.changed,
@@ -571,7 +689,10 @@ pub(crate) fn remove_worktree(
         write_worktree(&root, "worktree prune", GitWrite::PruneWorktrees)?;
     } else {
         let path = git_path(&worktree.path, OP)?;
-        write_worktree(&root, OP, GitWrite::RemoveWorktree { path, force })?;
+        // Its changes were counted above through the repository's record of
+        // it, and the person confirmed any: git's own check would read the
+        // worktree through the `.git` file in its folder.
+        write_worktree(&root, OP, GitWrite::RemoveWorktree { path, force: true })?;
     }
     let kept_branch_commits = branch
         .as_deref()
@@ -665,6 +786,50 @@ mod tests {
             "*"
         );
         assert_eq!(repo_git(root, &["status", "--porcelain"]), "");
+    }
+
+    /// A managed worktree is read through the folder its repository keeps
+    /// for it: a `.git` file in the worktree's folder that names another
+    /// repository changes neither what is counted nor whether Risso starts a
+    /// conversation there.
+    #[test]
+    fn a_managed_worktree_is_read_through_the_repository_s_record_of_it() {
+        let Some(repo) = init() else { return };
+        let root = repo.path();
+        fs::write(root.join("notes.txt"), "notes\n").unwrap();
+        commit(root, "first", None);
+        let worktree = create_worktree(root, "wt-record").unwrap();
+        assert!(worktree_git_file_is_recorded(root, &worktree.path));
+        let elsewhere = tempfile::tempdir().unwrap();
+        let planted = elsewhere.path().join("planted-git");
+        repo_git(
+            &worktree.path,
+            &["init", "-q", "--bare", planted.to_str().unwrap()],
+        );
+        repo_git(
+            &worktree.path,
+            &[
+                &format!("--git-dir={}", planted.display()),
+                "config",
+                "core.bare",
+                "false",
+            ],
+        );
+        fs::write(
+            worktree.path.join(".git"),
+            format!("gitdir: {}\n", planted.display()),
+        )
+        .unwrap();
+
+        let listed = read_worktrees(root).unwrap();
+
+        let described = listed
+            .worktrees
+            .iter()
+            .find(|described| described.name == "wt-record")
+            .unwrap();
+        assert_eq!(described.changed, 0, "{described:?}");
+        assert!(!worktree_git_file_is_recorded(root, &worktree.path));
     }
 
     #[test]

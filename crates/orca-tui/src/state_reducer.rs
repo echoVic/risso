@@ -1797,6 +1797,7 @@ impl AppState {
                 self.model_name = model;
                 self.reasoning_effort = reasoning_effort;
                 self.approval_mode = approval_mode;
+                self.session_settings_known = true;
                 if approval_mode == ApprovalMode::FullAuto {
                     self.full_access_confirmation = None;
                 }

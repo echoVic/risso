@@ -603,6 +603,9 @@ pub struct AppState {
     /// The git folder of `workspace_path` as the session took it when it
     /// accepted the folder ([`crate::git_gate::accepted_git_dir`]).
     pub(crate) accepted_git_dir: Option<std::path::PathBuf>,
+    /// Whether the session in view has reported its settings: until an
+    /// attached session's daemon has, `approval_mode` is this window's own.
+    pub(crate) session_settings_known: bool,
     pub(crate) surface_session: SurfaceSessionProjectionState,
     pub(crate) main_session_behind_child: SurfaceSessionProjectionState,
     pub(crate) side_conversation: Option<SideConversationUiState>,
@@ -1261,6 +1264,7 @@ impl AppState {
             workspace_path: cwd.clone(),
             git_trust_config: None,
             accepted_git_dir: None,
+            session_settings_known: false,
             cwd,
             surface_session: SurfaceSessionProjectionState::default(),
             main_session_behind_child: SurfaceSessionProjectionState::default(),

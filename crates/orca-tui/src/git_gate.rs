@@ -2,15 +2,16 @@
 //! reads and writes and the work location's run what the repository's
 //! configuration names (its content filters, its hooks), so in a session
 //! whose commands run in a sandbox they run only for a repository those
-//! commands could not have made or changed ([`GitTrust::repository`]), as
-//! the runtime's own git outside the sandbox does.
+//! commands could not have made or changed
+//! ([`orca_tools::git_guard::GitTrust::repository`]), as the runtime's own git
+//! outside the sandbox does.
 
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use orca_core::approval_types::ApprovalMode;
-use orca_tools::git_guard::GitTrust;
+use orca_core::config::RunConfig;
 
 use crate::surface_actions::TuiHostActions;
 use crate::types::AppState;
@@ -19,7 +20,7 @@ const UNTRUSTED: &str = "Git does not run here: this folder is not trusted, and 
 const ATTACHED: &str = "Git does not run here in an attached session: its commands run in the daemon's sandbox, whose approvals this window does not see. Use Git in a terminal, or give the session full access.";
 const UNKNOWN: &str = "Git does not run here: this session's settings are not known.";
 const REFUSED_PREFIX: &str = "refusing to run git outside the sandbox: ";
-const WORK_TREE_TIMEOUT: Duration = Duration::from_secs(2);
+const REPOSITORY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What decides whether git may run for a folder: taken on the TUI's
 /// thread when the work starts, and checked on the worker before git runs.
@@ -28,19 +29,29 @@ pub(crate) enum GitGate {
     /// Git runs as before: the session's commands run without a sandbox and
     /// can already run anything.
     Open,
-    /// The session's commands run in a sandbox: git runs for a repository
-    /// this trust lets git run in.
-    Checked(GitTrust),
+    /// The session's settings decide, for the session's own folder: git runs
+    /// for a repository the trust they give lets git run in.
+    Session {
+        config: Arc<Mutex<RunConfig>>,
+        /// The folder the session works in, whose commands' sandbox decides
+        /// what they can write.
+        folder: PathBuf,
+        /// That folder's own git folder as the session accepted it.
+        accepted_git_dir: Option<PathBuf>,
+    },
     /// Git does not run, for this reason.
     Closed(String),
 }
 
 impl GitGate {
-    /// The gate for git in `folder` in the session `state` shows.
-    pub(crate) fn for_state(state: &AppState, folder: &Path) -> Self {
+    /// The gate for git that the session `state` shows runs for the person.
+    pub(crate) fn for_state(state: &AppState) -> Self {
         let Some(config) = &state.git_trust_config else {
             if state.attached_session {
-                return if state.approval_mode == ApprovalMode::FullAuto {
+                // The daemon's mode, once it has said it.
+                return if state.session_settings_known
+                    && state.approval_mode == ApprovalMode::FullAuto
+                {
                     Self::Open
                 } else {
                     Self::Closed(ATTACHED.into())
@@ -53,38 +64,43 @@ impl GitGate {
                 Self::Closed(UNKNOWN.into())
             };
         };
+        Self::Session {
+            config: Arc::clone(config),
+            folder: PathBuf::from(&state.workspace_path),
+            accepted_git_dir: state.accepted_git_dir.clone(),
+        }
+    }
+
+    /// `Ok` when git may run in `folder`: the gate is open, there is no
+    /// repository there (git then runs nothing a repository names, and the
+    /// caller's own reads say so), or the repository git finds there is one
+    /// the session lets git run in. Otherwise why not.
+    pub(crate) fn check(&self, folder: &Path) -> Result<(), String> {
+        let (config, session_folder, accepted_git_dir) = match self {
+            Self::Open => return Ok(()),
+            Self::Closed(reason) => return Err(reason.clone()),
+            Self::Session {
+                config,
+                folder,
+                accepted_git_dir,
+            } => (config, folder, accepted_git_dir),
+        };
         let config = config
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let mut trust = TuiHostActions::git_trust(&config, folder);
+        let mut trust = TuiHostActions::git_trust(&config, session_folder);
         let Some(roots) = &trust.writable_roots else {
-            return Self::Open;
+            return Ok(());
         };
         crate::git_command::note_guard_roots(roots);
-        // The workspace's own repository as the session accepted it, not as
-        // the runtime's copy of the settings may have it.
-        trust.accepted_git_dir = state
-            .accepted_git_dir
-            .clone()
-            .filter(|_| !trust.folder_untrusted);
-        Self::Checked(trust)
-    }
-
-    /// `Ok` when git may run in `folder`: the gate is open, `folder` is in
-    /// no work tree (git then runs nothing the repository names, and the
-    /// caller's own reads say so), or the repository git finds there is one
-    /// the session lets git run in. Otherwise why not.
-    pub(crate) fn check(&self, folder: &Path) -> Result<(), String> {
-        let trust = match self {
-            Self::Open => return Ok(()),
-            Self::Closed(reason) => return Err(reason.clone()),
-            Self::Checked(trust) => trust,
-        };
         if trust.folder_untrusted {
             return Err(UNTRUSTED.into());
         }
-        if !inside_work_tree(folder)? {
+        // The workspace's own repository as the session accepted it, not as
+        // the runtime's copy of the settings may have it.
+        trust.accepted_git_dir.clone_from(accepted_git_dir);
+        if !in_repository(folder)? {
             return Ok(());
         }
         trust.repository(folder).map(|_| ()).map_err(|reason| {
@@ -96,21 +112,21 @@ impl GitGate {
     }
 }
 
-/// Whether `folder` is in a work tree, asked with a read that runs nothing
-/// the repository names.
-fn inside_work_tree(folder: &Path) -> Result<bool, String> {
+/// Whether git finds a repository from `folder`, asked with a read that runs
+/// nothing the repository names.
+fn in_repository(folder: &Path) -> Result<bool, String> {
     let output = crate::git_command::run_git(
         folder,
-        &["rev-parse", "--is-inside-work-tree"],
+        &["rev-parse", "--git-dir"],
         "tui:git-gate",
-        WORK_TREE_TIMEOUT,
-        64,
+        REPOSITORY_TIMEOUT,
+        4096,
     )
     .map_err(|error| format!("Git could not check the repository: {error}"))?;
     if output.timed_out || output.cancelled {
         return Err("Git timed out while checking the repository.".into());
     }
-    Ok(output.success && output.stdout.trim_ascii() == b"true")
+    Ok(output.success)
 }
 
 /// The workspace's own git folder as a session accepting `workspace` now
@@ -145,27 +161,27 @@ mod tests {
         state.workspace_path = workspace.path().display().to_string();
 
         session(&mut state, ApprovalMode::Suggest);
-        let refused = GitGate::for_state(&state, workspace.path()).check(workspace.path());
+        let refused = GitGate::for_state(&state).check(workspace.path());
         assert_eq!(refused, Err(UNTRUSTED.to_string()));
 
         session(&mut state, ApprovalMode::FullAuto);
-        assert!(matches!(
-            GitGate::for_state(&state, workspace.path()),
-            GitGate::Open
-        ));
+        assert_eq!(GitGate::for_state(&state).check(workspace.path()), Ok(()));
 
         state.git_trust_config = None;
         state.attached_session = true;
         state.approval_mode = ApprovalMode::AutoEdit;
         assert_eq!(
-            GitGate::for_state(&state, workspace.path()).check(workspace.path()),
+            GitGate::for_state(&state).check(workspace.path()),
             Err(ATTACHED.to_string())
         );
         state.approval_mode = ApprovalMode::FullAuto;
-        assert!(matches!(
-            GitGate::for_state(&state, workspace.path()),
-            GitGate::Open
-        ));
+        assert_eq!(
+            GitGate::for_state(&state).check(workspace.path()),
+            Err(ATTACHED.to_string()),
+            "the daemon has not said its mode yet"
+        );
+        state.session_settings_known = true;
+        assert!(matches!(GitGate::for_state(&state), GitGate::Open));
     }
 
     /// A repository the session's commands could have made, whose

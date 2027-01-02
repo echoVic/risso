@@ -461,7 +461,7 @@ fn start_work(state: &mut AppState) {
     if state.review_work.is_some() || state.review_write.is_some() {
         return;
     }
-    let gate = crate::git_gate::GitGate::for_state(state, Path::new(&state.workspace_path));
+    let gate = crate::git_gate::GitGate::for_state(state);
     let Some(review) = state.console.as_mut().map(|console| &mut console.review) else {
         return;
     };
@@ -640,7 +640,7 @@ fn start_preparation(
     let Some(events) = state.console_event_tx.clone() else {
         return;
     };
-    let gate = crate::git_gate::GitGate::for_state(state, Path::new(&state.workspace_path));
+    let gate = crate::git_gate::GitGate::for_state(state);
     let review = &mut state.console.as_mut().unwrap().review;
     let token = NEXT_REVIEW_ID.fetch_add(1, Ordering::Relaxed);
     let workspace = state.workspace_path.clone();
@@ -795,7 +795,7 @@ fn start_write(state: &mut AppState, action: ReviewWrite) {
     };
     let token = NEXT_REVIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let workspace = state.workspace_path.clone();
-    let gate = crate::git_gate::GitGate::for_state(state, Path::new(&workspace));
+    let gate = crate::git_gate::GitGate::for_state(state);
     let review = &state.console.as_ref().unwrap().review;
     let deadlines = review.deadlines;
     let status = match action {
