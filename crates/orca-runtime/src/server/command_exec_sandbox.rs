@@ -134,7 +134,8 @@ pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::g
         };
     }
     // As many folders as a command of the session can write, and more: the
-    // workspace, the temporary folders, and every folder granted.
+    // workspace, the temporary folders, and every folder granted, by the
+    // settings or by an approval in any turn of this process.
     let mut roots = vec![cwd.to_path_buf()];
     roots.extend(config.tools.workspace_read_root.clone());
     roots.extend(
@@ -145,6 +146,7 @@ pub(crate) fn git_trust_for_cwd(config: &RunConfig, cwd: &Path) -> orca_tools::g
     );
     roots.extend(config.runtime_workspace_roots.iter().flatten().cloned());
     roots.extend(orca_tools::git_guard::temporary_roots());
+    roots.extend(crate::runtime_permission::write_opened_by_approvals());
     let mut opened_metadata = crate::runtime_permission::metadata_opened_by_approvals();
     if let Some(sandbox) = sandbox {
         roots.extend(sandbox.additional_writable_roots);
@@ -1110,6 +1112,42 @@ mod write_tool_tests {
         );
         let roots = trust.writable_roots.expect("a sandbox has writable roots");
         assert!(roots.contains(&approved.join(".git")), "{roots:?}");
+    }
+
+    /// An ordinary folder a `request_permissions` approval opened for
+    /// writing counts as one the session's commands can change, for git
+    /// outside the sandbox, also once the turn it was given for is over.
+    #[test]
+    fn git_trust_counts_the_folders_an_approval_opened_for_writing() {
+        let _home = crate::history::isolated_test_orca_home();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let granted = root.join("granted");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&granted).unwrap();
+        let mut sandboxed = config(ApprovalMode::AutoEdit, None);
+        crate::command::config::accept_workspace(&mut sandboxed, &workspace).unwrap();
+        let roots = |config: &RunConfig| {
+            git_trust_for_cwd(config, &workspace)
+                .writable_roots
+                .expect("a sandbox has writable roots")
+        };
+        assert!(!roots(&sandboxed).contains(&granted));
+
+        let mut overlay = crate::runtime_permission::TurnPermissionOverlay::default();
+        overlay.merge_permissions(&protocol::RequestPermissionProfile {
+            file_system: Some(protocol::RequestFileSystemPermissions {
+                read: None,
+                write: Some(vec![granted.clone()]),
+                entries: None,
+            }),
+            network: None,
+        });
+        drop(overlay);
+        let roots = roots(&sandboxed);
+        assert!(roots.contains(&granted), "{roots:?}");
+        assert!(crate::surface::RuntimeSurfaceHostHandle::opened_folders().contains(&granted));
     }
 
     #[test]

@@ -287,6 +287,23 @@ impl RuntimeSurfaceHostHandle {
         orca_core::config::folder_trust::set_trust(path, level)
     }
 
+    /// What the session with `config` lets git run in outside the sandbox
+    /// for `cwd` (see [`crate::server::git_trust_for_cwd`]), for git a
+    /// surface runs for the person in the session's workspace.
+    pub fn git_trust(config: &RunConfig, cwd: &Path) -> orca_tools::git_guard::GitTrust {
+        crate::server::git_trust_for_cwd(config, cwd)
+    }
+
+    /// The folders approvals and permission profiles opened for the
+    /// session's commands to write in this process so far, protected ones
+    /// included: a program a surface runs outside the sandbox is not looked
+    /// up in them.
+    pub fn opened_folders() -> Vec<PathBuf> {
+        let mut folders = crate::runtime_permission::write_opened_by_approvals();
+        folders.extend(crate::runtime_permission::metadata_opened_by_approvals());
+        folders
+    }
+
     pub fn save_api_key(api_key: &str) -> Result<PathBuf, String> {
         orca_core::config::file::save_api_key_checked(api_key).map_err(|error| error.to_string())
     }
