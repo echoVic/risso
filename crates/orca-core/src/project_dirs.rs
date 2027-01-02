@@ -27,15 +27,16 @@ pub fn project_state_dirs_for_read(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether `dot_git` is an empty folder, not a repository's git folder or
-/// `.git` file. git passes over an empty `.git` folder when it looks for
-/// the repository a folder is in, and Risso does the same: on Linux and
+/// Whether `dot_git` is a folder without a `HEAD`, not a repository's git
+/// folder or `.git` file. git passes over such a `.git` folder when it looks
+/// for the repository a folder is in, and Risso does the same: on Linux and
 /// Windows the sandbox keeps an empty, read-only `.git` (and `.agents` and
-/// `.codex`) in a workspace that has none, and a workspace inside a
-/// repository still belongs to that repository.
+/// `.codex`) in a workspace that has none, which a file manager may still
+/// put a file of its own in, and a workspace inside a repository still
+/// belongs to that repository.
 pub fn is_empty_git_folder(dot_git: &Path) -> bool {
     std::fs::symlink_metadata(dot_git).is_ok_and(|metadata| metadata.is_dir())
-        && std::fs::read_dir(dot_git).is_ok_and(|mut entries| entries.next().is_none())
+        && std::fs::symlink_metadata(dot_git.join("HEAD")).is_err()
 }
 
 /// Whether `folder` holds a `.git` that marks a repository: one that
@@ -67,6 +68,11 @@ mod tests {
         assert!(!is_empty_git_folder(&dot_git));
 
         std::fs::create_dir(&dot_git).unwrap();
+        assert!(is_empty_git_folder(&dot_git));
+        assert!(!has_git_marker(root.path()));
+
+        // A file a file manager leaves in it does not make it a repository.
+        std::fs::write(dot_git.join(".DS_Store"), "").unwrap();
         assert!(is_empty_git_folder(&dot_git));
         assert!(!has_git_marker(root.path()));
 
