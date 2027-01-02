@@ -172,6 +172,7 @@ mod tests {
     /// configuration names a content filter: at the end of a turn Review
     /// runs no git for it, so the filter does not run. With full access
     /// Review reads it as before, and the filter runs.
+    #[cfg(unix)]
     #[test]
     fn review_at_the_end_of_a_turn_runs_no_filter_of_a_repository_the_session_did_not_accept() {
         use crate::console::review::{ReviewState, refresh, with_worker};
