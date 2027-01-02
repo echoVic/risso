@@ -284,7 +284,7 @@ impl PathPolicy {
         path: &Path,
         access_mode: u32,
     ) -> Result<VerifiedPath, PlatformError> {
-        self.open_no_follow_pinned(path, access_mode)
+        windows::open_no_follow(path, self, access_mode, windows::PINNED_SHARE_MODE, false)
     }
 
     /// Holds the opened path in place by excluding delete sharing.

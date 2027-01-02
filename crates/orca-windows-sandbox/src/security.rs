@@ -259,17 +259,33 @@ fn appcontainer_sid() -> Result<LocalSid, WindowsSandboxError> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     const ERROR_ALREADY_EXISTS_HRESULT: i32 = 0x8007_00b7_u32 as i32;
+    // Another process making the profile at the same moment can make the
+    // call fail for a while with ERROR_BAD_ENVIRONMENT.
+    const ERROR_BAD_ENVIRONMENT_HRESULT: i32 = 0x8007_000a_u32 as i32;
+    const ATTEMPTS: u32 = 20;
     let name = wide(PROFILE_NAME);
     let mut sid = std::ptr::null_mut();
-    let created = unsafe {
-        CreateAppContainerProfile(
-            name.as_ptr(),
-            name.as_ptr(),
-            name.as_ptr(),
-            std::ptr::null(),
-            0,
-            &mut sid,
-        )
+    let mut attempt = 0;
+    let created = loop {
+        attempt += 1;
+        let created = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                std::ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if created != ERROR_BAD_ENVIRONMENT_HRESULT || attempt == ATTEMPTS {
+            break created;
+        }
+        if !sid.is_null() {
+            unsafe { FreeSid(sid) };
+            sid = std::ptr::null_mut();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     };
     if created >= 0 && !sid.is_null() {
         return Ok(LocalSid::from_appcontainer(sid));
