@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.9";
+export const releaseVersion = "v0.6.10";
 
 export const releases = [
+  {
+    version: "v0.6.10",
+    date: "2027-01-02",
+    title: ".git stays protected where it is missing, Review runs git only where it may",
+    body: "Where commands run in the sandbox, .git, .agents and .codex now stay protected on Linux and Windows where they are missing too, and on Windows a sandboxed command writes only the folders its own sandbox gives it and never these. A .git write approved for one command leaves where git reads its configuration as it was, folders a grant opened for writing stay counted for the rest of the session, hooks and external tools start outside the folders commands can write, and the terminal UI's Review and Work location run git only for a repository the session's commands could not have made or changed. The computer tool keeps an element's number across observations, and glob skips what grep skips.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.10",
+  },
   {
     version: "v0.6.9",
     date: "2026-12-28",
