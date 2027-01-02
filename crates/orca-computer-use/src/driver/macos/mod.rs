@@ -53,6 +53,8 @@ pub struct MacDriver {
     hello_complete: bool,
     pub(crate) element_tables: HashMap<(i32, u32), ElementTable>,
     accessibility_enabled: HashSet<i32>,
+    next_snapshot: u64,
+    next_element_id: u32,
 }
 
 pub(crate) struct StopSignal {
@@ -77,6 +79,8 @@ impl MacDriver {
             hello_complete: false,
             element_tables: HashMap::new(),
             accessibility_enabled: HashSet::new(),
+            next_snapshot: 0,
+            next_element_id: 1,
         }
     }
 
@@ -95,6 +99,7 @@ impl MacDriver {
         let pid = app
             .pid
             .ok_or_else(|| error(ErrorKind::AppNotFound, "The app is not running"))?;
+        let generation = apps::process_generation(pid)?;
         let application = AxElement::application(pid)?;
         if self.accessibility_enabled.insert(pid) {
             let _ = application.set_bool("AXManualAccessibility", true);
@@ -134,11 +139,13 @@ impl MacDriver {
             image_size,
         };
         let tree::CollectedTree {
-            elements,
+            mut elements,
             entries,
             omitted,
             no_element_tree,
             truncated,
+            truncated_reason,
+            truncated_subtrees,
         } = tree::collect(
             &ax_window,
             geometry,
@@ -152,6 +159,49 @@ impl MacDriver {
             },
             None => false,
         };
+        if apps::process_generation(pid)? != generation {
+            return Err(error(
+                ErrorKind::Stale,
+                "The app restarted while it was being observed; observe again",
+            ));
+        }
+        // Element ids are session-scoped and never reused. An element that is
+        // still the same native object keeps its id across observations; a
+        // removed element's id is retired, so a stale reference can never
+        // silently resolve to a different element.
+        let mut remap = HashMap::new();
+        let mut table_entries = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.into_iter().enumerate() {
+            let previous = self
+                .element_tables
+                .get(&(pid, window.id))
+                .filter(|table| table.generation == generation)
+                .and_then(|table| {
+                    table
+                        .entries
+                        .iter()
+                        .find(|(_, old)| old.element == entry.element)
+                        .map(|(id, _)| *id)
+                });
+            let id = previous.unwrap_or_else(|| {
+                let id = self.next_element_id;
+                self.next_element_id = self.next_element_id.saturating_add(1);
+                id
+            });
+            remap.insert(index as u32 + 1, id);
+            table_entries.push((id, entry));
+        }
+        for element in &mut elements {
+            if let Some(id) = remap.get(&element.id) {
+                element.id = *id;
+            }
+        }
+        let truncated_subtrees: Vec<u32> = truncated_subtrees
+            .into_iter()
+            .filter_map(|id| remap.get(&id).copied())
+            .collect();
+        self.next_snapshot = self.next_snapshot.saturating_add(1);
+        let snapshot = self.next_snapshot;
         self.element_tables.insert(
             (pid, window.id),
             ElementTable {
@@ -159,7 +209,8 @@ impl MacDriver {
                 window_id: window.id,
                 window_frame,
                 geometry,
-                entries,
+                entries: table_entries,
+                generation,
             },
         );
         Ok(Observation {
@@ -174,6 +225,9 @@ impl MacDriver {
             omitted,
             no_element_tree,
             truncated,
+            truncated_reason,
+            truncated_subtrees,
+            snapshot,
             focused_secure,
             screenshot,
         })
@@ -181,11 +235,7 @@ impl MacDriver {
 }
 
 pub(super) fn error(kind: ErrorKind, message: impl Into<String>) -> DriverError {
-    DriverError {
-        kind,
-        message: message.into(),
-        candidates: vec![],
-    }
+    DriverError::new(kind, message)
 }
 
 impl DriverHandler for MacDriver {

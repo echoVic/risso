@@ -53,11 +53,10 @@ pub fn serve(
                 Err(error) => {
                     output.send(&DriverLine::Response(ResponseLine {
                         id: 0,
-                        result: Err(DriverError {
-                            kind: ErrorKind::Failed,
-                            message: format!("Invalid request line: {error}"),
-                            candidates: vec![],
-                        }),
+                        result: Err(DriverError::new(
+                            ErrorKind::Failed,
+                            format!("Invalid request line: {error}"),
+                        )),
                     }))?;
                     continue;
                 }

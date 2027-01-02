@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RequestLine {
@@ -94,6 +94,116 @@ pub enum Target {
     Point { point: [f64; 2] },
 }
 
+/// What the driver knows about whether an action reached the app.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// Nothing was sent; repeating the call cannot double an effect.
+    #[default]
+    NotDelivered,
+    /// Input was sent but not confirmed by reading the app back.
+    DeliveredUnverified,
+    /// Input was sent and read back from the app.
+    DeliveredVerified,
+    /// Input may have partly landed (a failure after dispatch began).
+    DeliveryUncertain,
+}
+
+impl Delivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotDelivered => "not_delivered",
+            Self::DeliveredUnverified => "delivered_unverified",
+            Self::DeliveredVerified => "delivered_verified",
+            Self::DeliveryUncertain => "delivery_uncertain",
+        }
+    }
+}
+
+/// Whether repeating the call is safe after this result.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retry {
+    #[default]
+    Safe,
+    Unsafe,
+}
+
+impl Retry {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Unsafe => "unsafe",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Disposition {
+    pub delivery: Delivery,
+    pub retry: Retry,
+}
+
+impl Disposition {
+    pub fn not_delivered() -> Self {
+        Self {
+            delivery: Delivery::NotDelivered,
+            retry: Retry::Safe,
+        }
+    }
+
+    pub fn delivered_unverified() -> Self {
+        Self {
+            delivery: Delivery::DeliveredUnverified,
+            retry: Retry::Unsafe,
+        }
+    }
+
+    pub fn delivered_verified() -> Self {
+        Self {
+            delivery: Delivery::DeliveredVerified,
+            retry: Retry::Unsafe,
+        }
+    }
+
+    pub fn uncertain() -> Self {
+        Self {
+            delivery: Delivery::DeliveryUncertain,
+            retry: Retry::Unsafe,
+        }
+    }
+
+    pub fn line(self) -> String {
+        format!(
+            "disposition: delivery={} retry={}",
+            self.delivery.as_str(),
+            self.retry.as_str()
+        )
+    }
+}
+
+/// Why an observation's tree is not complete.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncationReason {
+    /// The traversal ran out of its read budget.
+    Time,
+    /// The accessibility tree went deeper than the walker follows.
+    Depth,
+    /// A subtree disappeared or failed to read while walking it.
+    Unreadable,
+}
+
+impl TruncationReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Time => "time_limit",
+            Self::Depth => "depth_limit",
+            Self::Unreadable => "unreadable_subtree",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Button {
@@ -128,6 +238,9 @@ pub enum DriverEvent {
 }
 
 /// One line the driver writes: a response, or an event at any time.
+// Each line is parsed and handed on at once, so no one holds many of them;
+// boxing the larger response would only add an allocation per line.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum DriverLine {
@@ -198,6 +311,14 @@ pub struct Observation {
     pub no_element_tree: bool,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default)]
+    pub truncated_reason: Option<TruncationReason>,
+    /// Element ids whose own subtree was cut short or unreadable.
+    #[serde(default)]
+    pub truncated_subtrees: Vec<u32>,
+    /// Monotonic id of this observation within the driver session.
+    #[serde(default)]
+    pub snapshot: u64,
     pub focused_secure: bool,
     pub screenshot: Option<Screenshot>,
 }
@@ -226,6 +347,8 @@ pub struct ActOutcome {
     pub note: Option<String>,
     pub scroll_position: Option<f64>, // 0.0–1.0 when known
     pub observation: Option<Observation>,
+    #[serde(default)]
+    pub disposition: Disposition,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -233,6 +356,24 @@ pub struct DriverError {
     pub kind: ErrorKind,
     pub message: String,
     pub candidates: Vec<AppInfo>,
+    #[serde(default)]
+    pub disposition: Disposition,
+}
+
+impl DriverError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            candidates: vec![],
+            disposition: Disposition::not_delivered(),
+        }
+    }
+
+    pub fn with_disposition(mut self, disposition: Disposition) -> Self {
+        self.disposition = disposition;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -251,6 +392,7 @@ pub enum ErrorKind {
     /// The window is one of the user's own; Orca asks before using it.
     UserWindow,
     ScreenLocked,
+    TextDropped,
     Failed,
 }
 
@@ -320,6 +462,19 @@ mod tests {
     }
 
     #[test]
+    fn older_driver_results_default_to_safe_dispositions_and_complete_trees() {
+        let error: DriverError =
+            serde_json::from_str(r#"{"kind":"failed","message":"x","candidates":[]}"#).unwrap();
+        assert_eq!(error.disposition, Disposition::not_delivered());
+        let outcome: ActOutcome = serde_json::from_str(
+            r#"{"foreground_used":false,"note":null,"scroll_position":null,"observation":null}"#,
+        )
+        .unwrap();
+        assert_eq!(outcome.disposition.delivery, Delivery::NotDelivered);
+        assert_eq!(outcome.disposition.retry, Retry::Safe);
+    }
+
+    #[test]
     fn window_info_from_an_older_driver_reads_as_not_minimized() {
         let window: WindowInfo = serde_json::from_str(r#"{"id":7,"title":"Doc"}"#).unwrap();
         assert_eq!(
@@ -334,7 +489,7 @@ mod tests {
 
     #[test]
     fn every_request_and_action_round_trips() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(PROTOCOL_VERSION, 4);
         let actions = [
             Action::Click {
                 target: Target::Element { element: 12 },
@@ -419,6 +574,9 @@ mod tests {
             omitted: 3,
             no_element_tree: false,
             truncated: false,
+            truncated_reason: None,
+            truncated_subtrees: vec![],
+            snapshot: 9,
             focused_secure: true,
             screenshot: Some(Screenshot {
                 png_base64: "abc".into(),
@@ -455,6 +613,7 @@ mod tests {
                     note: Some("note".into()),
                     scroll_position: Some(0.5),
                     observation: Some(observation),
+                    disposition: Disposition::delivered_unverified(),
                 },
             },
             Reply::Done,
@@ -477,6 +636,7 @@ mod tests {
             ErrorKind::NeedsSecureApproval,
             ErrorKind::UserWindow,
             ErrorKind::ScreenLocked,
+            ErrorKind::TextDropped,
             ErrorKind::Failed,
         ] {
             round_trip(DriverLine::Response(ResponseLine {
@@ -485,6 +645,7 @@ mod tests {
                     kind,
                     message: "failure".into(),
                     candidates: vec![app.clone()],
+                    disposition: Disposition::not_delivered(),
                 }),
             }));
         }

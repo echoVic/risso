@@ -175,8 +175,19 @@ fn prepare(
         RiskTier::Warning(text) => Some(format!("warning: {} {text}", app.name)),
         RiskTier::Normal => None,
     };
-    let secure = match &call {
-        ComputerCall::Act { window, action, .. } => {
+    // The window this call uses, as execution picks it: the one named, or for
+    // an action the latest observed one. One of the user's own windows needs
+    // an approval of its own (none in full-auto).
+    let window = match &call {
+        ComputerCall::Observe { window, .. } => *window,
+        ComputerCall::Act { window, .. } | ComputerCall::Batch { window, .. } => {
+            window.or_else(|| service.latest_window(&app.bundle_id))
+        }
+        _ => None,
+    };
+    let mut secure = false;
+    if matches!(&call, ComputerCall::Act { .. } | ComputerCall::Batch { .. }) {
+        for action in call.actions() {
             let target = match action {
                 Action::Type { target, .. } => Some(target),
                 Action::Key { target, keys }
@@ -186,28 +197,16 @@ fn prepare(
                 }
                 _ => None,
             };
-            // Match execution: explicit windows win, otherwise use the latest observation.
-            let window = window.or_else(|| service.latest_window(&app.bundle_id));
-            match target {
+            let action_secure = match target {
                 Some(Some(Target::Element { element })) => {
                     service.is_secure(&app.bundle_id, window, *element)
                 }
                 Some(None) => service.focused_secure(&app.bundle_id, window),
                 _ => false,
-            }
+            };
+            secure |= action_secure;
         }
-        _ => false,
-    };
-    // The window this call uses, as execution picks it: the one named, or for
-    // an action the latest observed one. One of the user's own windows needs
-    // an approval of its own (none in full-auto).
-    let window = match &call {
-        ComputerCall::Observe { window, .. } => *window,
-        ComputerCall::Act { window, .. } => {
-            window.or_else(|| service.latest_window(&app.bundle_id))
-        }
-        _ => None,
-    };
+    }
     let user_window = match (windows, window) {
         (Some(windows), Some(id)) if config.approval_mode != ApprovalMode::FullAuto => windows
             .user_windows(service, &app.bundle_id)
@@ -231,10 +230,22 @@ fn prepare(
         ),
         None => format!("{} ({})", app.name, app.bundle_id),
     };
+    let summary = match &call {
+        ComputerCall::Batch { actions, .. } => format!(
+            "batch of {} actions: {}",
+            actions.len(),
+            actions
+                .iter()
+                .map(action_preview)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => call.action_name().to_string(),
+    };
     let mut preview = if secure {
-        format!("{} into a password field in {place}", call.action_name())
+        format!("{summary} into a password field in {place}")
     } else {
-        format!("{} in {place}", call.action_name())
+        format!("{summary} in {place}")
     };
     if let ComputerCall::LaunchApp { open, .. } = &call {
         for path in open {
@@ -249,6 +260,24 @@ fn prepare(
     }
     invocation.approval_preview = Some(preview);
     Ok(())
+}
+
+fn action_preview(action: &Action) -> String {
+    let target = match action {
+        Action::Click { target, .. } | Action::Scroll { target, .. } => Some(*target),
+        Action::Type { target, .. } | Action::Key { target, .. } => *target,
+    };
+    let target = match target {
+        Some(Target::Element { element }) => format!("[{element}]"),
+        Some(Target::Point { point: [x, y] }) => format!("({x},{y})"),
+        None => "focused".into(),
+    };
+    match action {
+        Action::Click { .. } => format!("click {target}"),
+        Action::Type { .. } => format!("type {target}"),
+        Action::Key { .. } => format!("key {target}"),
+        Action::Scroll { .. } => format!("scroll {target}"),
+    }
 }
 
 /// Enforce the provider's availability predicate again at the execution boundary.

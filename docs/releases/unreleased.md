@@ -2,6 +2,8 @@
 
 ## Changes
 
+- **Computer use reliability contracts.** The `computer` tool keeps an element's number for the same accessibility element across observations and retires the number of an element that disappears, so a stale reference fails with `stale` instead of acting on another element. Action results end with `disposition: delivery=... retry=...`, truncated trees name the reason and mark the affected subtrees, typed text is read back, and a tail that did not arrive is reported as `TextDropped` with the number of characters that did (it is not retyped, so nothing lands twice), and macOS checks the app's process generation before and after observing or acting. Observations returned after an action list only changed, new and removed elements; `action` accepts `batch` (up to 16 steps) and `wait_for`; action results label targets as semantic, visual or keyboard.
+
 - **`glob` skips what `grep` skips.** It no longer lists `.git` or files your ignore rules exclude, and it lists hidden files and folders only when the pattern names them, such as `.github/**` or `**/.env`, or a `!` rule re-includes them. On Windows, files and folders with the hidden attribute count as hidden too; a `!` rule re-includes them. Before, a pattern such as `**/*` listed Git's objects and ignored build output, which filled the output limit before the files you were looking for. `*` still matches across folders.
 
 ## Fixes
@@ -26,6 +28,7 @@
 
 ## Compatibility
 
+- The `computer` tool definition adds `batch`, `steps` and `wait_for`, changing the cached request prefix once per session after upgrading. The computer-use driver protocol is version 4; a driver from an older Risso is rejected with the existing version-mismatch guidance.
 - Risso now checks type lists and `null` branches before calling MCP and external tools. It rejects values of the wrong type, such as `"10"` for a nullable integer. A `oneOf` with a `null` branch now accepts values matching the other branch. Even when the validator does not recognize a type name, it still checks the declared structure of objects and arrays, including `required`, `additionalProperties` and `items`.
 - A `glob` that relied on finding hidden or ignored files now returns fewer paths: name the hidden part in the pattern, or read an ignored file by its path.
 - The updated definitions of `task_read_output`, `glob`, `grep` and, in sessions that enable it, `apply_patch` change the cached request prefix once per session after upgrading.

@@ -2,10 +2,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::ax::AxElement;
+
 use crate::{
     geometry::CaptureGeometry,
     observation::filter_elements,
-    protocol::{DriverError, Element},
+    protocol::{DriverError, Element, TruncationReason},
 };
 
 // The table is retained for Task 7's stale checks and native actions.
@@ -15,7 +16,10 @@ pub(crate) struct ElementTable {
     pub window_id: u32,
     pub window_frame: [f64; 4],
     pub geometry: CaptureGeometry,
-    pub entries: Vec<TableEntry>,
+    /// Stable element ids paired with their entries; ids are never reused.
+    pub entries: Vec<(u32, TableEntry)>,
+    /// Process launch time when this table was built; a restart invalidates it.
+    pub generation: u64,
 }
 #[allow(dead_code)]
 pub(crate) struct TableEntry {
@@ -258,16 +262,39 @@ struct WalkBudget {
     deadline: Instant,
     full_deadline: Instant,
     truncated: bool,
+    reason: Option<TruncationReason>,
+    subtrees: Vec<u32>,
 }
 impl WalkBudget {
+    fn mark(&mut self, reason: TruncationReason) {
+        self.truncated = true;
+        if self.reason.is_none() {
+            self.reason = Some(reason);
+        }
+    }
+    fn incomplete(&mut self, reason: TruncationReason, parent: Option<u32>) {
+        self.mark(reason);
+        if let Some(id) = parent
+            && !self.subtrees.contains(&id)
+        {
+            self.subtrees.push(id);
+        }
+    }
     fn expired(&mut self) -> bool {
         if Instant::now() >= self.deadline {
-            self.truncated = true;
+            self.mark(TruncationReason::Time);
             true
         } else {
             false
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct WalkDetails {
+    pub truncated: bool,
+    pub reason: Option<TruncationReason>,
+    pub subtrees: Vec<u32>,
 }
 fn walk<N: TreeNode>(
     element: N,
@@ -276,14 +303,28 @@ fn walk<N: TreeNode>(
     deadline: Instant,
     elements: &mut Vec<Element>,
     entries: &mut Vec<N::Entry>,
-) -> Result<bool, DriverError> {
+) -> Result<WalkDetails, DriverError> {
     let mut budget = WalkBudget {
         deadline,
         full_deadline: Instant::now() + FULL_TREE_WALK_BUDGET,
         truncated: false,
+        reason: None,
+        subtrees: vec![],
     };
-    walk_until(element, depth, geometry, &mut budget, elements, entries)?;
-    Ok(budget.truncated)
+    walk_until(
+        element,
+        depth,
+        geometry,
+        &mut budget,
+        elements,
+        entries,
+        None,
+    )?;
+    Ok(WalkDetails {
+        truncated: budget.truncated,
+        reason: budget.reason,
+        subtrees: budget.subtrees,
+    })
 }
 fn walk_until<N: TreeNode>(
     element: N,
@@ -292,11 +333,10 @@ fn walk_until<N: TreeNode>(
     budget: &mut WalkBudget,
     elements: &mut Vec<Element>,
     entries: &mut Vec<N::Entry>,
+    parent_id: Option<u32>,
 ) -> Result<(), DriverError> {
-    if depth.ax >= 30 {
-        budget.truncated = true;
-    }
-    if depth.ax > 30 || budget.expired() {
+    if budget.expired() {
+        budget.incomplete(TruncationReason::Time, parent_id);
         return Ok(());
     }
     let mut child_depth = Depth {
@@ -305,11 +345,12 @@ fn walk_until<N: TreeNode>(
     };
     let retained = match element.retained(geometry, budget.deadline) {
         Err(failure) if depth.ax > 0 && failure.kind == crate::protocol::ErrorKind::Stale => {
-            budget.truncated = true;
+            budget.incomplete(TruncationReason::Unreadable, parent_id);
             return Ok(());
         }
         result => result?,
     };
+    let mut nearest = parent_id;
     if let Some((mut retained, entry)) = retained {
         // Once real content appears, complete this walk with its independent budget.
         if N::is_content(&entry) {
@@ -318,57 +359,76 @@ fn walk_until<N: TreeNode>(
         retained.id = elements.len() as u32 + 1;
         retained.depth = depth.retained;
         child_depth.retained += 1;
+        nearest = Some(retained.id);
         elements.push(retained);
         entries.push(entry);
     }
-    if depth.ax < 30 && !budget.expired() {
-        let children = match element.children_until(budget.deadline) {
-            Err(failure) if depth.ax > 0 && failure.kind == crate::protocol::ErrorKind::Stale => {
-                budget.truncated = true;
-                return Ok(());
-            }
-            result => result?,
-        };
-        for child in children {
-            if budget.expired() {
-                break;
-            }
-            walk_until(child, child_depth, geometry, budget, elements, entries)?;
+    if depth.ax >= 30 {
+        budget.incomplete(TruncationReason::Depth, nearest);
+        return Ok(());
+    }
+    if budget.expired() {
+        budget.incomplete(TruncationReason::Time, nearest);
+        return Ok(());
+    }
+    let children = match element.children_until(budget.deadline) {
+        Err(failure) if depth.ax > 0 && failure.kind == crate::protocol::ErrorKind::Stale => {
+            budget.incomplete(TruncationReason::Unreadable, nearest);
+            return Ok(());
         }
-        budget.expired();
+        result => result?,
+    };
+    for child in children {
+        if budget.expired() {
+            break;
+        }
+        walk_until(
+            child,
+            child_depth,
+            geometry,
+            budget,
+            elements,
+            entries,
+            nearest,
+        )?;
+    }
+    if budget.expired() {
+        budget.incomplete(TruncationReason::Time, nearest);
     }
     Ok(())
 }
 
 fn poll<E>(
     deadline: Instant,
-    mut traversal: impl FnMut(Instant, &mut Vec<Element>, &mut Vec<E>) -> Result<bool, DriverError>,
+    mut traversal: impl FnMut(
+        Instant,
+        &mut Vec<Element>,
+        &mut Vec<E>,
+    ) -> Result<WalkDetails, DriverError>,
     ready: impl Fn(&[E]) -> bool,
-) -> Result<(Vec<Element>, Vec<E>, bool), DriverError> {
+) -> Result<(Vec<Element>, Vec<E>, WalkDetails), DriverError> {
     let mut elements = vec![];
     let mut entries = vec![];
-    let mut truncated = false;
+    let mut details = WalkDetails::default();
     loop {
         // In particular, don't start a retry after the final capped sleep.
         if Instant::now() >= deadline {
-            return Ok((elements, entries, truncated));
+            return Ok((elements, entries, details));
         }
         // Each retry is a fresh snapshot, not an append to the frame controls
         // from the previous traversal. Keep the last nonempty snapshot if the
         // budget expires before a retry can retain any elements.
         let mut next_elements = vec![];
         let mut next_entries = vec![];
-        let next_truncated = traversal(deadline, &mut next_elements, &mut next_entries)?;
+        let next_details = traversal(deadline, &mut next_elements, &mut next_entries)?;
         let is_ready = ready(&next_entries);
-        if !next_elements.is_empty() {
+        if elements.is_empty() || !next_elements.is_empty() {
             elements = next_elements;
             entries = next_entries;
-            truncated = next_truncated;
-        } else {
-            truncated |= next_truncated;
+            details = next_details;
         }
         if is_ready || Instant::now() >= deadline {
-            return Ok((elements, entries, truncated));
+            return Ok((elements, entries, details));
         }
         thread::sleep(
             Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
@@ -386,6 +446,8 @@ pub(super) struct CollectedTree {
     pub omitted: u32,
     pub no_element_tree: bool,
     pub truncated: bool,
+    pub truncated_reason: Option<TruncationReason>,
+    pub truncated_subtrees: Vec<u32>,
 }
 
 pub(super) fn collect(
@@ -395,7 +457,7 @@ pub(super) fn collect(
     max_elements: u32,
 ) -> Result<CollectedTree, DriverError> {
     let deadline = Instant::now() + EMPTY_TREE_RETRY_BUDGET;
-    let (mut elements, entries, truncated) = poll(
+    let (elements, entries, details) = poll(
         deadline,
         |deadline, elements, entries| {
             walk(
@@ -409,6 +471,16 @@ pub(super) fn collect(
         },
         has_element_tree,
     )?;
+    Ok(select_tree(elements, entries, details, query, max_elements))
+}
+
+fn select_tree(
+    mut elements: Vec<Element>,
+    entries: Vec<TableEntry>,
+    details: WalkDetails,
+    query: Option<&str>,
+    max_elements: u32,
+) -> CollectedTree {
     let no_element_tree = !has_element_tree(&entries);
     if let Some(query) = query {
         elements = filter_elements(&elements, query);
@@ -417,23 +489,22 @@ pub(super) fn collect(
         .len()
         .saturating_sub(max_elements.min(1000) as usize) as u32;
     elements.truncate(max_elements.min(1000) as usize);
-    let mut entries: Vec<_> = entries.into_iter().map(Some).collect();
-    let mut selected = Vec::with_capacity(elements.len());
-    for (index, element) in elements.iter_mut().enumerate() {
-        selected.push(
-            entries[element.id as usize - 1]
-                .take()
-                .expect("unique collected element ID"),
-        );
-        element.id = index as u32 + 1;
-    }
-    Ok(CollectedTree {
+    // Keep walk ids until the driver maps them to session ids. Filters
+    // select output only, so all live entries still participate in identity.
+    let truncated_subtrees = details
+        .subtrees
+        .into_iter()
+        .filter(|id| elements.iter().any(|element| element.id == *id))
+        .collect();
+    CollectedTree {
         elements,
-        entries: selected,
+        entries,
         omitted,
         no_element_tree,
-        truncated,
-    })
+        truncated: details.truncated,
+        truncated_reason: details.reason,
+        truncated_subtrees,
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +534,46 @@ mod regression_tests {
         }
     }
 
+    fn filtered_tree(query: Option<&str>, limit: u32) -> CollectedTree {
+        let elements = vec![button(1, "A"), button(2, "Wanted"), button(3, "Wanted 2")];
+        let entries = elements
+            .iter()
+            .map(|item| TableEntry {
+                element: AxElement::application(i32::MAX - item.id as i32).unwrap(),
+                role: "AXButton".into(),
+                label: item.label.clone(),
+                secure: false,
+                window_frame_control: false,
+            })
+            .collect();
+        select_tree(
+            elements,
+            entries,
+            WalkDetails {
+                truncated: true,
+                reason: Some(TruncationReason::Unreadable),
+                subtrees: vec![2, 3],
+            },
+            query,
+            limit,
+        )
+    }
+
+    #[test]
+    fn filtering_preserves_the_windows_identity_table() {
+        for tree in [filtered_tree(Some("Wanted"), 3), filtered_tree(None, 1)] {
+            assert_eq!(tree.entries.len(), 3);
+            assert_eq!(tree.entries[0].label.as_deref(), Some("A"));
+        }
+    }
+
+    #[test]
+    fn filtered_markers_follow_the_selected_element() {
+        let tree = filtered_tree(Some("Wanted"), 1);
+        assert_eq!(tree.elements[0].label.as_deref(), Some("Wanted"));
+        assert_eq!(tree.truncated_subtrees, [tree.elements[0].id]);
+    }
+
     #[test]
     fn frame_buttons_are_retried_until_content_arrives_without_duplicates() {
         let mut calls = 0;
@@ -476,7 +587,7 @@ mod regression_tests {
                     elements.push(button(2, "Content"));
                     entries.push(false);
                 }
-                Ok(false)
+                Ok(WalkDetails::default())
             },
             |entries| entries.iter().any(|frame: &bool| !frame),
         )
@@ -503,7 +614,7 @@ mod regression_tests {
                 calls += 1;
                 elements.push(button(1, "Close"));
                 entries.push(true);
-                Ok(false)
+                Ok(WalkDetails::default())
             },
             |entries| entries.iter().any(|frame: &bool| !frame),
         )
@@ -523,13 +634,43 @@ mod regression_tests {
                 calls += 1;
                 elements.push(button(1, "Content"));
                 entries.push(false);
-                Ok(false)
+                Ok(WalkDetails::default())
             },
             |entries| entries.iter().any(|frame: &bool| !frame),
         )
         .unwrap();
         assert_eq!(calls, 1);
         assert_eq!(entries, [false]);
+    }
+
+    #[test]
+    fn discarded_empty_poll_cannot_change_truncation() {
+        let mut first = true;
+        let (_, entries, details) = poll(
+            Instant::now() + Duration::from_secs(2),
+            |_, elements, entries| {
+                if !std::mem::replace(&mut first, false) {
+                    return Ok(WalkDetails {
+                        truncated: true,
+                        reason: Some(TruncationReason::Time),
+                        subtrees: vec![],
+                    });
+                }
+                elements.push(button(1, "Close"));
+                entries.push(1);
+                Ok(WalkDetails {
+                    truncated: true,
+                    reason: Some(TruncationReason::Unreadable),
+                    subtrees: vec![1],
+                })
+            },
+            |entries| entries.is_empty(),
+        )
+        .unwrap();
+        assert_eq!(entries, [1]);
+        assert!(details.truncated);
+        assert_eq!(details.reason, Some(TruncationReason::Unreadable));
+        assert_eq!(details.subtrees, [1]);
     }
 
     #[test]
@@ -546,7 +687,7 @@ mod regression_tests {
                 } else {
                     thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 }
-                Ok(false)
+                Ok(WalkDetails::default())
             },
             |entries| entries.iter().any(|frame: &bool| !frame),
         )
@@ -667,7 +808,7 @@ mod regression_tests {
                 on_children,
             };
             let mut elements = vec![];
-            let truncated = walk(
+            let details = walk(
                 tree.clone(),
                 Depth::default(),
                 geometry(),
@@ -676,7 +817,7 @@ mod regression_tests {
                 &mut vec![],
             )
             .unwrap();
-            assert!(truncated, "a skipped stale subtree is incomplete");
+            assert!(details.truncated, "a skipped stale subtree is incomplete");
             assert!(elements.iter().any(|e| e.label.as_deref() == Some("First")));
             assert!(elements.iter().any(|e| e.label.as_deref() == Some("Last")));
             assert_eq!(
@@ -716,13 +857,64 @@ mod regression_tests {
     }
 
     #[test]
+    fn depth_cutoff_marks_the_nearest_visible_node() {
+        for retained in [true, false] {
+            let mut child = Node::group(vec![Node::control("Too deep")]);
+            if retained {
+                child.label = Some("Cutoff");
+            }
+            let root = Node {
+                children: vec![child],
+                ..Node::control("Parent")
+            };
+            let details = walk(
+                root,
+                Depth {
+                    ax: 29,
+                    retained: 0,
+                },
+                geometry(),
+                Instant::now() + Duration::from_secs(1),
+                &mut vec![],
+                &mut vec![],
+            )
+            .unwrap();
+            assert_eq!(details.reason, Some(TruncationReason::Depth));
+            assert_eq!(details.subtrees, [if retained { 2 } else { 1 }]);
+        }
+    }
+
+    #[test]
+    fn stale_descendant_marks_parent_across_skipped_groups() {
+        let root = FaultNode {
+            node: Node {
+                children: vec![Node::group(vec![Node::control("Bad")])],
+                ..Node::control("Parent")
+            },
+            kind: crate::protocol::ErrorKind::Stale,
+            on_children: false,
+        };
+        let details = walk(
+            root,
+            Depth::default(),
+            geometry(),
+            Instant::now() + Duration::from_secs(1),
+            &mut vec![],
+            &mut vec![],
+        )
+        .unwrap();
+        assert_eq!(details.reason, Some(TruncationReason::Unreadable));
+        assert_eq!(details.subtrees, [1]);
+    }
+
+    #[test]
     fn a_depth_limited_tree_does_not_certify_unseen_descendants() {
         let mut tree = Node::control("Password");
         for _ in 0..31 {
             tree = Node::group(vec![tree]);
         }
         let mut elements = vec![];
-        let truncated = walk(
+        let details = walk(
             tree,
             Depth::default(),
             geometry(),
@@ -732,7 +924,30 @@ mod regression_tests {
         )
         .unwrap();
         assert!(elements.is_empty());
-        assert!(truncated, "a skipped deep subtree is incomplete");
+        assert!(details.truncated, "a skipped deep subtree is incomplete");
+    }
+
+    #[test]
+    fn a_depth_limited_walk_records_the_depth_reason() {
+        let mut tree = Node::control("Password");
+        for _ in 0..31 {
+            tree = Node::group(vec![tree]);
+        }
+        let mut elements = vec![];
+        let details = walk(
+            tree,
+            Depth::default(),
+            geometry(),
+            Instant::now() + Duration::from_secs(1),
+            &mut elements,
+            &mut vec![],
+        )
+        .unwrap();
+        assert!(details.truncated);
+        assert_eq!(
+            details.reason,
+            Some(crate::protocol::TruncationReason::Depth)
+        );
     }
 
     #[test]
@@ -847,7 +1062,7 @@ mod regression_tests {
             |deadline, _, _| {
                 assert!(Instant::now() < deadline, "retry began after the deadline");
                 calls += 1;
-                Ok(false)
+                Ok(WalkDetails::default())
             },
             |entries| !entries.is_empty(),
         )
@@ -874,6 +1089,8 @@ mod regression_tests {
                 deadline: start + Duration::from_millis(5),
                 full_deadline: start + Duration::from_millis(budget_ms),
                 truncated: false,
+                reason: None,
+                subtrees: vec![],
             };
             let mut elements = vec![];
             walk_until(
@@ -883,6 +1100,7 @@ mod regression_tests {
                 &mut budget,
                 &mut elements,
                 &mut vec![],
+                None,
             )
             .unwrap();
             assert_eq!(budget.truncated, expected_cutoff);

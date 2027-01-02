@@ -38,6 +38,7 @@ struct ServiceState {
     generation: u64,
     version_mismatch: Option<DriverError>,
     observations: HashMap<(String, u32), SecureObservation>,
+    last_observations: HashMap<(String, u32), Observation>,
     latest_window: HashMap<String, u32>,
     turn_cancel: Option<CancelToken>,
     turn_generation: Option<u64>,
@@ -96,6 +97,7 @@ impl ServiceState {
         self.driver = None;
         self.turn_generation = None;
         self.observations.clear();
+        self.last_observations.clear();
         self.latest_window.clear();
     }
 
@@ -294,8 +296,9 @@ impl ComputerUseService {
         state
             .latest_window
             .insert(observation.bundle_id.clone(), observation.window.id);
+        let key = (observation.bundle_id.clone(), observation.window.id);
         state.observations.insert(
-            (observation.bundle_id.clone(), observation.window.id),
+            key.clone(),
             SecureObservation {
                 elements: observation
                     .elements
@@ -306,6 +309,42 @@ impl ComputerUseService {
                 focused: observation.focused_secure,
             },
         );
+        // Keep the shape of the last observation for diff rendering; the
+        // screenshot is the expensive field and diffs never repeat it.
+        let mut shape = observation.clone();
+        shape.screenshot = None;
+        // A partial observation did not reach every element: keep the ones it
+        // missed, so a later complete observation can still report them gone.
+        if (shape.omitted > 0 || shape.truncated)
+            && let Some(previous) = state.last_observations.get(&key)
+        {
+            let unreached: Vec<_> = previous
+                .elements
+                .iter()
+                .filter(|old| !shape.elements.iter().any(|now| now.id == old.id))
+                .cloned()
+                .collect();
+            // An unreached element keeps its subtree marker too; the current
+            // observation decides the markers of what it reached.
+            let markers: Vec<u32> = unreached
+                .iter()
+                .map(|element| element.id)
+                .filter(|id| previous.truncated_subtrees.contains(id))
+                .collect();
+            shape.truncated_subtrees.extend(markers);
+            shape.elements.extend(unreached);
+        }
+        state.last_observations.insert(key, shape);
+    }
+
+    /// The previous observation of the same window, for rendering a diff.
+    pub(crate) fn previous_observation(&self, bundle_id: &str, window: u32) -> Option<Observation> {
+        self.state
+            .lock()
+            .expect("computer-use service lock poisoned")
+            .last_observations
+            .get(&(bundle_id.to_owned(), window))
+            .cloned()
     }
 
     /// Remembers an app's risk warning for its first result this session.
@@ -836,6 +875,63 @@ mod tests {
         service.reset();
         assert!(!service.is_secure("com.apple.TextEdit", None, 14));
         assert!(!service.focused_secure("com.apple.TextEdit", Some(1)));
+    }
+
+    #[test]
+    fn a_partial_observation_keeps_unreached_elements_in_the_diff_baseline() {
+        let service =
+            ComputerUseService::new(Arc::new(FakeLauncher::new(FakeDesktop::with_textedit())));
+        let Reply::Observed { mut observation } = service
+            .call(
+                Request::Observe(ObserveParams {
+                    app: "com.apple.TextEdit".into(),
+                    window: None,
+                    query: None,
+                    max_elements: 300,
+                    include_screenshot: false,
+                    user_windows: vec![],
+                }),
+                Duration::from_secs(30),
+            )
+            .unwrap()
+        else {
+            panic!("observation")
+        };
+        observation.snapshot = 1;
+        let unreached = observation.elements.last().unwrap().id;
+        observation.truncated_subtrees = vec![unreached];
+        service.record_observation(&observation);
+        let mut partial = observation.clone();
+        partial.snapshot = 2;
+        partial.elements.pop();
+        partial.truncated_subtrees.clear();
+        partial.omitted = 1;
+        service.record_observation(&partial);
+        let baseline = service
+            .previous_observation("com.apple.TextEdit", observation.window.id)
+            .unwrap();
+        assert!(
+            baseline
+                .elements
+                .iter()
+                .any(|element| element.id == unreached),
+            "{baseline:?}"
+        );
+        assert_eq!(baseline.truncated_subtrees, vec![unreached]);
+        let mut complete = partial.clone();
+        complete.snapshot = 3;
+        complete.omitted = 0;
+        service.record_observation(&complete);
+        let baseline = service
+            .previous_observation("com.apple.TextEdit", observation.window.id)
+            .unwrap();
+        assert!(
+            !baseline
+                .elements
+                .iter()
+                .any(|element| element.id == unreached),
+            "{baseline:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]
