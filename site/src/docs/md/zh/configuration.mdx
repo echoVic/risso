@@ -225,7 +225,7 @@ export RISSO_API_KEY="sk-..."
 凭据值。
 
 智能体运行的 shell 和命令不会继承 `RISSO_API_KEY`（或 `ORCA_API_KEY`）、`DEEPSEEK_API_KEY` 或
-`BRAVE_SEARCH_API_KEY`，所以打印环境变量的命令也看不到它们。如果你自己项目的测试要读
+`BRAVE_SEARCH_API_KEY`，所以打印环境变量的命令也看不到它们。hook、`--verifier` 命令以及你选择更新时 Risso 启动的安装程序也不会继承。如果你自己项目的测试要读
 其中某个变量，请换一种方式提供，比如项目的 `.env` 文件或另一个名字的变量。
 
 ## 环境变量覆盖
