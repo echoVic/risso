@@ -209,6 +209,9 @@ pub(super) fn read_snapshot(
                     "--porcelain=v1",
                     "-z",
                     "--untracked-files=all",
+                    // A submodule's commit, not its work tree: git would
+                    // run in it with its own configuration.
+                    "--ignore-submodules=dirty",
                     "--",
                     ".",
                 ],
@@ -225,6 +228,7 @@ pub(super) fn read_snapshot(
             "diff",
             "--no-ext-diff",
             "--no-textconv",
+            "--ignore-submodules=dirty",
             "--relative",
             "--numstat",
             "-z",
@@ -250,6 +254,7 @@ pub(super) fn read_snapshot(
                 "--quiet",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--ignore-submodules=dirty",
                 "--no-relative",
                 "--",
             ],
@@ -750,6 +755,7 @@ pub(super) fn read_diff(
         "--full-index",
         "--no-ext-diff",
         "--no-textconv",
+        "--ignore-submodules=dirty",
         "--relative",
         "--src-prefix=a/",
         "--dst-prefix=b/",

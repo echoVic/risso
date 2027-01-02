@@ -153,8 +153,16 @@ pub(crate) fn read_project_head(folder: &Path) -> Result<ProjectHead, WorktreeEr
 }
 
 pub(crate) fn changed_files(folder: &Path) -> Result<usize, WorktreeError> {
-    let status = location_git_stdout(folder, &["status", "--porcelain", "--untracked-files=all"])
-        .map_err(WorktreeError::Git)?;
+    let status = location_git_stdout(
+        folder,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+        ],
+    )
+    .map_err(WorktreeError::Git)?;
     Ok(status.lines().count())
 }
 
