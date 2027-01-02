@@ -277,7 +277,15 @@ fn run_git_write_inner(
             )
         }
     };
-    let mut command = git_command(workspace, &args)?;
+    // No bare repository found by searching and no file system monitor
+    // program, as for reads; the hooks of a repository the person writes
+    // to run as they do for their own git.
+    let guarded: Vec<&str> = orca_tools::git_guard::GUARD_ARGS
+        .iter()
+        .copied()
+        .chain(args.iter().copied())
+        .collect();
+    let mut command = git_command(workspace, &guarded)?;
     if let Some(index) = index {
         set_git_index_file(&mut command, index)?;
     }
@@ -431,10 +439,44 @@ fn git_program(workspace: &Path) -> io::Result<PathBuf> {
 
 /// [`git_program`] on the search path `path`.
 fn git_program_on(workspace: &Path, path: Option<&OsStr>) -> io::Result<PathBuf> {
+    orca_tools::git_guard::git_program_in(path, &lookup_roots(workspace))
+        .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))
+}
+
+/// The folders a session's sandboxed commands may have written that the
+/// TUI has learned of so far ([`note_guard_roots`]): the ones the session's
+/// settings give them, beyond the workspace and the temporary folders.
+static GUARD_ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `roots`, folders a session's sandboxed commands can write, to those
+/// no git the TUI runs is looked up in. They stay for as long as the TUI
+/// runs: what was writable once may already hold a planted program.
+pub(crate) fn note_guard_roots(roots: &[PathBuf]) {
+    let mut known = GUARD_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for root in roots {
+        if !known.contains(root) {
+            known.push(root.clone());
+        }
+    }
+}
+
+/// The folders git is not looked up in for `workspace`: the workspace, the
+/// temporary folders, the ones [`note_guard_roots`] added, and the ones an
+/// approval or a permission profile opened in this process.
+fn lookup_roots(workspace: &Path) -> Vec<PathBuf> {
     let mut roots = vec![workspace.to_path_buf()];
     roots.extend(orca_tools::git_guard::temporary_roots());
-    orca_tools::git_guard::git_program_in(path, &roots)
-        .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))
+    roots.extend(
+        GUARD_ROOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned(),
+    );
+    roots.extend(crate::surface_actions::TuiHostActions::opened_folders());
+    roots
 }
 
 fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
@@ -1077,6 +1119,64 @@ mod tests {
             let through_a_link = git_program_on(workspace.path(), Some(linked.as_os_str()));
             assert!(through_a_link.is_err(), "{through_a_link:?}");
         }
+    }
+
+    /// A folder a session's settings or an approval gave its sandboxed
+    /// commands to write is passed over when the TUI looks git up, as the
+    /// workspace is, for as long as the TUI runs.
+    #[test]
+    fn git_is_not_looked_up_in_a_folder_a_session_was_given() {
+        let workspace = tempfile::tempdir().unwrap();
+        let given = PathBuf::from("/risso-test-folder-a-session-was-given");
+        assert!(!lookup_roots(workspace.path()).contains(&given));
+
+        note_guard_roots(std::slice::from_ref(&given));
+
+        assert!(lookup_roots(workspace.path()).contains(&given));
+    }
+
+    /// A git write the TUI makes starts no file system monitor the
+    /// repository names, as its reads do not.
+    #[cfg(unix)]
+    #[test]
+    fn git_writes_start_no_file_system_monitor_a_repository_names() {
+        let repo = tempfile::tempdir().unwrap();
+        let workspace = repo.path().canonicalize().unwrap();
+        if !init_write_fixture(&workspace) {
+            return;
+        }
+        let marker = workspace.join("monitored");
+        let monitor = workspace.join("monitor.sh");
+        make_test_program(
+            &monitor,
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
+        std::fs::write(workspace.join("notes.txt"), "notes\n").unwrap();
+        let plain = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&workspace)
+                .output()
+                .unwrap()
+        };
+        assert!(
+            plain(&["config", "core.fsmonitor", monitor.to_str().unwrap()])
+                .status
+                .success()
+        );
+
+        let staged = run_git_write(
+            &workspace,
+            GitWrite::Stage(&["notes.txt"]),
+            "test:git",
+            Duration::from_secs(10),
+        )
+        .unwrap();
+
+        assert!(staged.success, "{staged:?}");
+        assert!(!marker.exists(), "a TUI git write started the monitor");
+        plain(&["status", "--porcelain"]);
+        assert!(marker.exists(), "git starts the monitor unguarded");
     }
 
     #[cfg(unix)]

@@ -46,6 +46,14 @@ impl TuiHostActions {
         orca_runtime::surface::RuntimeSurfaceHostHandle::set_folder_trust(path, trusted)
     }
 
+    pub(crate) fn git_trust(config: &RunConfig, cwd: &Path) -> orca_tools::git_guard::GitTrust {
+        orca_runtime::surface::RuntimeSurfaceHostHandle::git_trust(config, cwd)
+    }
+
+    pub(crate) fn opened_folders() -> Vec<PathBuf> {
+        orca_runtime::surface::RuntimeSurfaceHostHandle::opened_folders()
+    }
+
     pub(crate) fn save_api_key(api_key: &str) -> Result<PathBuf, String> {
         orca_runtime::surface::RuntimeSurfaceHostHandle::save_api_key(api_key)
     }
